@@ -212,10 +212,16 @@ class DeepseekV41NativeDsparkDraft(nn.Module):
         self.main_norm = DeepseekV41RMSNorm(hidden, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(DeepseekV41DsparkBlock(config) for _ in range(scfg.num_draft_layers))
         self.norm = DeepseekV41RMSNorm(hidden, eps=config.rms_norm_eps)
-        self.markov_head = MarkovHead(
-            int(config.vocab_size), int(config.vocab_size), int(scfg.markov_rank), hidden_size=hidden
-        )
-        self.confidence_head = ConfidenceHead(hidden + int(scfg.markov_rank))
+        markov_rank = int(scfg.markov_rank)
+        # ``--dspark-markov-rank 0`` is documented as "disables MarkovHead";
+        # keep the generic-path invariant instead of constructing a rank-0 head.
+        if markov_rank > 0:
+            self.markov_head: Optional[MarkovHead] = MarkovHead(
+                int(config.vocab_size), int(config.vocab_size), markov_rank, hidden_size=hidden
+            )
+        else:
+            self.markov_head = None
+        self.confidence_head = ConfidenceHead(hidden + markov_rank)
         self.embed_tokens: nn.Module = nn.Embedding(config.vocab_size, hidden)
         self.lm_head: nn.Module = nn.Linear(hidden, config.vocab_size, bias=False)
 
@@ -268,21 +274,38 @@ class DeepseekV41NativeDsparkWrapper(DsparkWrapper):
         prev = next_tokens[:, -1]
         tokens = []
         confidence = []
-        markov_bias_module = self.draft.markov_head.markov_bias
-        tp_group = getattr(markov_bias_module, "tp_group", None)
+        markov_head = self.draft.markov_head
+        markov_bias_module = markov_head.markov_bias if markov_head is not None else None
+        markov_tp_group = getattr(markov_bias_module, "tp_group", None)
+        # The draft lm_head can emit local V/TP logits even when the Markov head is
+        # disabled; its gather group (or the one recorded at shard time) restores
+        # the full vocab.
+        logits_tp_group = getattr(self.draft.lm_head, "tp_group", None)
+        if logits_tp_group is None:
+            logits_tp_group = getattr(self.draft, "lm_head_tp_group", None)
+        if logits_tp_group is None:
+            logits_tp_group = markov_tp_group
         for idx in range(block):
             local_logits = logits_b[:, idx]
-            if tp_group is not None and local_logits.shape[-1] != self.hf_config.vocab_size:
-                logits = tp_group.all_gather(local_logits, dim=-1)[..., : self.hf_config.vocab_size]
+            if local_logits.shape[-1] != self.hf_config.vocab_size:
+                if logits_tp_group is None:
+                    raise ValueError("Native DSpark requires a TP group to gather sharded draft logits")
+                logits = logits_tp_group.all_gather(local_logits, dim=-1)[..., : self.hf_config.vocab_size]
             else:
                 logits = local_logits
-            markov_embed, bias, _ = self.draft.markov_head(prev, hidden_b[:, idx], None)
-            if bias.shape[-1] != logits.shape[-1]:
-                if tp_group is None:
-                    raise ValueError("Native DSpark requires full-vocabulary Markov bias")
-                bias = tp_group.all_gather(bias, dim=-1)[..., : logits.shape[-1]]
-            logits = logits + bias
-            confidence_input = torch.cat([hidden_b[:, idx], markov_embed], dim=-1)
+            if markov_head is not None:
+                markov_embed, bias, _ = markov_head(prev, hidden_b[:, idx], None)
+                if bias.shape[-1] != logits.shape[-1]:
+                    bias_tp_group = markov_tp_group if markov_tp_group is not None else logits_tp_group
+                    if bias_tp_group is None:
+                        raise ValueError("Native DSpark requires full-vocabulary Markov bias")
+                    bias = bias_tp_group.all_gather(bias, dim=-1)[..., : logits.shape[-1]]
+                logits = logits + bias
+                confidence_input = torch.cat([hidden_b[:, idx], markov_embed], dim=-1)
+            else:
+                # Markov head disabled: proposal logits are the plain target logits
+                # and the confidence head consumes the draft hidden state only.
+                confidence_input = hidden_b[:, idx]
             confidence.append(self.draft.confidence_head(confidence_input).squeeze(-1))
             prev = torch.argmax(logits, dim=-1)
             tokens.append(prev)

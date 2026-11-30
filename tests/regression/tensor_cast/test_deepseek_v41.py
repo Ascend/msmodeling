@@ -43,6 +43,7 @@ from tensor_cast.layers.deepseek_v41_dspark import (
     DeepseekV41DsparkAttention,
     DeepseekV41DsparkBlock,
     DeepseekV41NativeDsparkDraft,
+    DeepseekV41NativeDsparkWrapper,
     build_deepseek_v41_native_dspark,
 )
 from tensor_cast.layers.mla import MultiheadLatentAttentionBase
@@ -1491,6 +1492,35 @@ def test_native_dspark_build_shares_weights_and_executes_prefill_decode():
             build_deepseek_v41_native_dspark(ModelWrapperBase(target), DsparkConfig(num_draft_layers=2), config)
 
 
+def test_native_dspark_markov_rank_zero_disables_head_and_decodes():
+    """``--dspark-markov-rank 0`` must build and sample without a Markov head."""
+    config = _tiny_config()
+    scfg = DsparkConfig(dspark_block_size=6, num_draft_layers=3, markov_rank=0)
+    with torch.device("meta"):
+        target = _Target(config)
+        wrapper = build_deepseek_v41_native_dspark(ModelWrapperBase(target), scfg, config)
+        assert wrapper.draft.markov_head is None
+        assert wrapper.draft.confidence_head.proj.in_features == config.hidden_size
+        moe_config = MoEConfig(module_name="DeepseekV41MoE", gate_router=route_deepseek_v41_gate)
+        for layer in wrapper.draft.layers:
+            _patch_moe_expert_helper(SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41")), layer.mlp)
+            layer.mlp = MoELayer(moe_config, layer.mlp)
+        ids = torch.empty(2, 4, dtype=torch.long)
+        positions = torch.empty_like(ids)
+        state = DeepseekV41SharedAttentionState()
+        logits, _ = wrapper(ids, positions, sampling_metadata=SamplingMetadata(), csa2_state=state)
+        assert logits.shape == (2, 4, 64)
+        proposals, verified, confidence = wrapper(
+            ids[:, :1],
+            positions[:, :1],
+            sampling_metadata=SamplingMetadata(selected_token_indices=None),
+            attention_meta=SimpleNamespace(start_pos=32),
+            csa2_state=state,
+        )
+        assert proposals.shape == confidence.shape == (2, 5)
+        assert verified.shape[0] == 2
+
+
 def test_dspark_ring_window_consumes_prefill_and_two_decode_updates():
     config = _tiny_config()
     config.sliding_window = 4
@@ -1568,6 +1598,86 @@ def test_text_config_native_dspark_tp_shards_projections_experts_and_markov():
         experts = wrapper.draft.layers[0].mlp.fused_moe.experts
         assert hasattr(experts.experts[0].gate_proj, "tp_size")
         assert experts.experts[0].gate_proj.tp_size == 2
+
+
+def test_text_config_native_dspark_tp_markov_rank_zero_skips_markov_sharding():
+    from tensor_cast.layers.deepseek_v41_dspark import build_deepseek_v41_native_dspark
+    from tensor_cast.layers.moe_layer import MoELayer
+    from tensor_cast.layers.utils import ModelWrapperBase
+    from tensor_cast.model_config import DsparkConfig, MlaConfig, ModelConfig, MoEConfig, ParallelConfig, QuantConfig
+    from tensor_cast.parallel_group import ParallelGroupManager
+    from tensor_cast.transformers.builtin_model.deepseek_v41 import route_deepseek_v41_gate
+    from tensor_cast.transformers.transformations import _patch_moe_expert_helper, shard_model_by_tp
+
+    config = _tiny_config()
+    config.o_groups = 2
+    scfg = DsparkConfig(dspark_block_size=6, num_draft_layers=3, markov_rank=0)
+    parallel = ParallelConfig(world_size=2, rank=0, tensor_parallel_size=2, moe_tensor_parallel_size=2)
+    with torch.device("meta"):
+        target = _Target(config)
+        wrapper = build_deepseek_v41_native_dspark(ModelWrapperBase(target), scfg, config)
+        moe_config = MoEConfig(module_name="DeepseekV41MoE", gate_router=route_deepseek_v41_gate)
+        for layer in wrapper.draft.layers:
+            _patch_moe_expert_helper(SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41")), layer.mlp)
+            layer.mlp = MoELayer(moe_config, layer.mlp)
+
+        host = SimpleNamespace(
+            _inner=wrapper,
+            hf_config=config,
+            text_config=config,
+            is_vl_model=False,
+            model_config=ModelConfig(
+                hf_config=config,
+                parallel_config=parallel,
+                quant_config=QuantConfig(),
+                dspark_config=scfg,
+                moe_config=moe_config,
+                mla_config=MlaConfig(module_name="DeepseekV41SparseAttention", mla_cls=DeepseekV4SparseAttention),
+            ),
+            parallel_group_manager=ParallelGroupManager(parallel),
+        )
+
+        def replace(name, module):
+            parts = name.split(".")
+            parent = wrapper.get_submodule(".".join(parts[:-1])) if len(parts) > 1 else wrapper
+            setattr(parent, parts[-1], module)
+
+        host._replace_module = replace
+        shard_model_by_tp(host)
+        assert wrapper.draft.markov_head is None
+        assert wrapper.draft.lm_head_tp_group is not None
+        assert wrapper.draft.layers[0].attn.q_b_proj.weight.shape == (32, 16)
+
+
+def test_native_dspark_rank_zero_sampling_gathers_sharded_logits():
+    class _GatherGroup:
+        """Simulate TP=2 draft logits: the peer rank owns the high vocab half."""
+
+        def all_gather(self, tensor, dim=-1):
+            peer = torch.full_like(tensor, -1000.0)
+            peer[..., 5] = 1000.0
+            return torch.cat([tensor, peer], dim=dim)
+
+    hidden, vocab, block = 8, 64, 2
+    stub = SimpleNamespace(
+        draft=SimpleNamespace(
+            markov_head=None,
+            lm_head=SimpleNamespace(tp_group=_GatherGroup()),
+            confidence_head=torch.nn.Linear(hidden, 1),
+        ),
+        hf_config=SimpleNamespace(vocab_size=vocab),
+    )
+    tokens, confidence = DeepseekV41NativeDsparkWrapper._sample_sequential(
+        stub,
+        torch.zeros(1, block, hidden),
+        torch.zeros(1, block, vocab // 2),
+        1,
+        block,
+        torch.zeros(1, 1, dtype=torch.long),
+    )
+    # Full-vocab gather must map the peer shard index 5 to global token 32 + 5.
+    assert tokens.tolist() == [[vocab // 2 + 5] * block]
+    assert confidence.shape == (1, block)
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode", "image"])

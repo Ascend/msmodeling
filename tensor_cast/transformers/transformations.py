@@ -1208,21 +1208,29 @@ def shard_model_by_tp(
                         "global_tp_group": tp_group,
                         "head_num": config_info.num_attention_heads,
                     }
-                    tp_plan.update(
-                        {
-                            f"{draft_prefix}.*.attn.q_b_proj": (COLWISE_LINEAR, q_params),
-                            f"{draft_prefix}.*.attn.kv_a_proj_with_mqa": (
-                                COLWISE_LINEAR,
-                                {**q_params, "head_num": 1, "is_replicable": True},
-                            ),
-                            f"{draft_prefix}.*.attn.wo_a": (
-                                COLWISE_LINEAR,
-                                {**q_params, "head_num": int(config_info.o_groups)},
-                            ),
-                            f"{draft_prefix}.*.attn.o_proj": (ROWWISE_LINEAR, o_params),
-                            "draft.markov_head.markov_bias": (COLWISE_LINEAR, params),
-                        }
-                    )
+                    native_draft_plan = {
+                        f"{draft_prefix}.*.attn.q_b_proj": (COLWISE_LINEAR, q_params),
+                        f"{draft_prefix}.*.attn.kv_a_proj_with_mqa": (
+                            COLWISE_LINEAR,
+                            {**q_params, "head_num": 1, "is_replicable": True},
+                        ),
+                        f"{draft_prefix}.*.attn.wo_a": (
+                            COLWISE_LINEAR,
+                            {**q_params, "head_num": int(config_info.o_groups)},
+                        ),
+                        f"{draft_prefix}.*.attn.o_proj": (ROWWISE_LINEAR, o_params),
+                    }
+                    # ``--dspark-markov-rank 0`` leaves no markov_bias to shard; keep
+                    # the plan aligned with the generic DSpark branch above.
+                    draft_module = getattr(self._inner, "draft", None)
+                    if getattr(draft_module, "markov_head", None) is not None:
+                        native_draft_plan["draft.markov_head.markov_bias"] = (COLWISE_LINEAR, params)
+                    tp_plan.update(native_draft_plan)
+                    # The draft lm_head may alias the local V/TP inner weight; record the
+                    # lm_head gather group so proposal sampling can rebuild full-vocab
+                    # logits with or without a Markov head.
+                    if draft_module is not None:
+                        draft_module.lm_head_tp_group = params.get("tp_group")
                     draft_moe_params = {
                         "tp_group": moe_tp_group,
                         "global_tp_group": moe_tp_group if not self.model_config.parallel_config.has_ep() else tp_group,
