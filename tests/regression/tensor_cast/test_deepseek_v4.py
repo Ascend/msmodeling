@@ -66,7 +66,7 @@ from tensor_cast.layers.mla import (
 from tensor_cast.model_config import LinearQuantConfig, MlaConfig
 from tensor_cast.performance_model.bound_analyzer import StatsKey
 from tensor_cast.performance_model.op_invoke_info import is_hif8_op_from_info, OpInvokeInfo
-from tensor_cast.quantize_utils import LinearQuantType
+from tensor_cast.quantize_utils import LinearQuantType, QuantGranularity, QuantScheme
 from tensor_cast.utils import SimFormat
 from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
 from tensor_cast.performance_model.utils import is_hif8_op
@@ -1070,6 +1070,341 @@ class TestDeepseekV4SparseAttention(unittest.TestCase):
         assert weight.shape == (inner.wo_a.qweight.shape[0], inner.wo_a.qweight.shape[1] * 2)
         assert inner.wo_a.qweight.shape[-1] * 2 == weight.shape[-1]
         weight.reshape(inner.n_groups, inner.o_lora_rank, inner.num_heads * inner.head_dim // inner.n_groups)
+
+    def test_w8a8_wo_a_exposes_int8_qparams_for_fused_batched_matmul(self):
+        """Issue #694: W8A8 wo_a must feed the fused matmul, not an fp16 copy.
+
+        The fused path consumes the int8 weight directly, so the layer never
+        materializes a floating-point copy of this constant weight per step.
+        """
+        inner = self._create_tiny_forward_inner_module()
+        inner.wo_a = TensorCastQuantLinear(
+            inner.wo_a,
+            LinearQuantConfig(
+                quant_type=LinearQuantType.W8A8,
+                weight_scale=torch.tensor(1.0),
+                dynamic_quant_granularity=QuantGranularity.PER_SAMPLE,
+            ),
+        )
+        mla_config = MlaConfig(module_name="DeepseekV4SparseAttention")
+        with patch(
+            "tensor_cast.layers.mla.MultiheadLatentAttentionTensorCast.__init__",
+            _stub_mla_tensor_cast_init,
+        ):
+            wrapper = DeepseekV4SparseAttention(mla_config, inner, self._mock_tp_group())
+        wrapper._n_local_groups = inner.n_groups
+        wrapper._o_lora_rank = inner.o_lora_rank
+
+        qparams = wrapper._extract_w8a8_qparams(inner.wo_a)
+
+        assert qparams is not None
+        (
+            qweight,
+            weight_scale,
+            _weight_offset,
+            activation_scale,
+            _activation_offset,
+            granularity,
+            scheme,
+        ) = qparams
+        assert qweight.dtype == torch.int8
+        assert weight_scale is inner.wo_a.weight_scale
+        assert activation_scale is None  # dynamic recipe: the fused op builds the scale
+        assert granularity == QuantGranularity.PER_SAMPLE
+        assert scheme is QuantScheme.SYMMETRIC
+        per_group_in_dim = inner.num_heads * inner.head_dim // inner.n_groups
+        fused_weight = wrapper._group_wo_a_weight(qweight, per_group_in_dim)
+        # Stored (G * R, D) -> fused (G, K=D, N=R): the operator contracts over
+        # the per-group input width and emits the group's lora rank.
+        assert fused_weight.shape == (inner.n_groups, per_group_in_dim, inner.o_lora_rank)
+
+    def test_wo_a_fused_path_only_applies_to_w8a8(self):
+        """BF16 and packed/int4 weights keep the eager grouped einsum."""
+        inner = self._create_tiny_forward_inner_module()
+        mla_config = MlaConfig(module_name="DeepseekV4SparseAttention")
+        with patch(
+            "tensor_cast.layers.mla.MultiheadLatentAttentionTensorCast.__init__",
+            _stub_mla_tensor_cast_init,
+        ):
+            wrapper = DeepseekV4SparseAttention(mla_config, inner, self._mock_tp_group())
+
+        assert wrapper._extract_w8a8_qparams(inner.wo_a) is None
+
+        inner.wo_a = TensorCastQuantLinear(
+            inner.wo_a,
+            LinearQuantConfig(quant_type=LinearQuantType.W4A8, weight_scale=torch.tensor(1.0)),
+        )
+        assert wrapper._extract_w8a8_qparams(inner.wo_a) is None
+
+    def test_w8a8_wo_a_unsupported_granularity_keeps_eager_path(self):
+        """PER_GROUP/PER_CHANNEL must not degrade silently to per-tensor billing."""
+        inner = self._create_tiny_forward_inner_module()
+        inner.wo_a = TensorCastQuantLinear(
+            inner.wo_a,
+            LinearQuantConfig(
+                quant_type=LinearQuantType.W8A8,
+                weight_scale=torch.tensor(1.0),
+                dynamic_quant_granularity=QuantGranularity.PER_GROUP,
+            ),
+        )
+        mla_config = MlaConfig(module_name="DeepseekV4SparseAttention")
+        with patch(
+            "tensor_cast.layers.mla.MultiheadLatentAttentionTensorCast.__init__",
+            _stub_mla_tensor_cast_init,
+        ):
+            wrapper = DeepseekV4SparseAttention(mla_config, inner, self._mock_tp_group())
+
+        assert wrapper._extract_w8a8_qparams(inner.wo_a) is None
+
+    def test_w8a8_wo_a_forward_bills_fused_batched_matmul_without_weight_cast(self):
+        """Issue #694: W8A8 wo_a forward must consume int8, not an fp16 copy."""
+        inner = self._create_tiny_forward_inner_module()
+        inner.wo_a = TensorCastQuantLinear(
+            inner.wo_a,
+            LinearQuantConfig(
+                quant_type=LinearQuantType.W8A8,
+                weight_scale=torch.tensor(1.0),
+                dynamic_quant_granularity=QuantGranularity.PER_SAMPLE,
+            ),
+        )
+        mla_config = MlaConfig(module_name="DeepseekV4SparseAttention")
+        with patch(
+            "tensor_cast.layers.mla.MultiheadLatentAttentionTensorCast.__init__",
+            _stub_mla_tensor_cast_init,
+        ):
+            wrapper = DeepseekV4SparseAttention(mla_config, inner, self._mock_tp_group())
+        wrapper.layer_idx = 0
+        wrapper._n_local_groups = inner.n_groups
+        wrapper._o_lora_rank = inner.o_lora_rank
+
+        hidden_states = torch.randn(1, 5, 8)
+        cos = torch.ones(1, 5, 2)
+        sin = torch.zeros(1, 5, 2)
+        attention_meta = AttentionMetadataTensorCast(
+            query_start_loc=torch.tensor([0, 5], dtype=torch.long),
+            seq_lens=torch.tensor([5], dtype=torch.long),
+            query_lens=torch.tensor([5], dtype=torch.long),
+            slot_mapping=torch.tensor([0, 1, 2, 3, 4], dtype=torch.long),
+        )
+        kv_cache = torch.randn(2, 4, 4)
+        fused_calls = []
+        einsum_calls = []
+        real_einsum = torch.einsum
+
+        def _fused(x, w, w_scale, w_offset, x_scale, x_offset, bias, out_dtype):
+            fused_calls.append((x, w, w_scale, w_offset, x_scale, out_dtype))
+            return torch.empty((x.shape[0], x.shape[1], w.shape[2]), dtype=out_dtype)
+
+        def _dynamic_quantize_symmetric(x, *_args, **_kwargs):
+            return torch.empty_like(x, dtype=torch.int8), torch.ones(1, dtype=torch.float32)
+
+        def _einsum(*args, **kwargs):
+            einsum_calls.append(args)
+            return real_einsum(*args, **kwargs)
+
+        with (
+            patch("torch.ops.tensor_cast.rms_norm", side_effect=lambda x, *_a, **_k: x),
+            patch("torch.ops.tensor_cast.apply_rope_inplace", side_effect=lambda *_a, **_k: None),
+            patch("torch.ops.tensor_cast.dynamic_quantize_symmetric", side_effect=_dynamic_quantize_symmetric),
+            patch("torch.ops.tensor_cast.scatter_nd_update_mla", side_effect=lambda *_a, **_k: kv_cache),
+            patch("torch.ops.tensor_cast.sparse_attn_sharedkv", side_effect=lambda q, *_a, **_k: q),
+            patch("torch.ops.tensor_cast.batch_matmul_quant", side_effect=_fused),
+            patch("torch.einsum", side_effect=_einsum),
+        ):
+            result, cache = wrapper(
+                hidden_states,
+                (cos, sin),
+                attention_mask=None,
+                attention_meta=attention_meta,
+                kv_cache_by_layers={0: kv_cache},
+            )
+
+        assert result.shape == hidden_states.shape
+        assert cache is None
+        assert len(fused_calls) == 1
+        assert einsum_calls == []
+        x, w, w_scale, _w_offset, x_scale, out_dtype = fused_calls[0]
+        per_group_in_dim = inner.num_heads * inner.head_dim // inner.n_groups
+        # The operator receives the int8 weight (no fp16 materialization) and one
+        # activation scale per token (PER_SAMPLE).
+        assert w.dtype == torch.int8
+        assert w.shape == (inner.n_groups, per_group_in_dim, inner.o_lora_rank)
+        assert w_scale is inner.wo_a.weight_scale
+        assert x.dtype == torch.int8
+        assert x.shape == (inner.n_groups, 5, per_group_in_dim)
+        assert x_scale is not None
+        assert out_dtype == hidden_states.dtype
+
+    def test_w8a8_static_wo_a_forward_reuses_activation_scale(self):
+        """W8A8_STATIC keeps its fixed scale/offset; no dynamic reduction for wo_a."""
+        inner = self._create_tiny_forward_inner_module()
+        static_scale = torch.tensor(2.0)
+        static_offset = torch.tensor(3.0)
+        inner.wo_a = TensorCastQuantLinear(
+            inner.wo_a,
+            LinearQuantConfig(
+                quant_type=LinearQuantType.W8A8,
+                weight_scale=torch.tensor(1.0),
+                activation_scale=static_scale,
+                activation_offset=static_offset,
+            ),
+        )
+        mla_config = MlaConfig(module_name="DeepseekV4SparseAttention")
+        with patch(
+            "tensor_cast.layers.mla.MultiheadLatentAttentionTensorCast.__init__",
+            _stub_mla_tensor_cast_init,
+        ):
+            wrapper = DeepseekV4SparseAttention(mla_config, inner, self._mock_tp_group())
+        wrapper.layer_idx = 0
+        wrapper._n_local_groups = inner.n_groups
+        wrapper._o_lora_rank = inner.o_lora_rank
+
+        hidden_states = torch.randn(1, 5, 8)
+        cos = torch.ones(1, 5, 2)
+        sin = torch.zeros(1, 5, 2)
+        attention_meta = AttentionMetadataTensorCast(
+            query_start_loc=torch.tensor([0, 5], dtype=torch.long),
+            seq_lens=torch.tensor([5], dtype=torch.long),
+            query_lens=torch.tensor([5], dtype=torch.long),
+            slot_mapping=torch.tensor([0, 1, 2, 3, 4], dtype=torch.long),
+        )
+        kv_cache = torch.randn(2, 4, 4)
+        fused_calls = []
+        quantize_calls = []
+        dynamic_calls = []
+        per_group_in_dim = inner.num_heads * inner.head_dim // inner.n_groups
+        grouped_act_shape = (inner.n_groups, 5, per_group_in_dim)
+
+        def _fused(x, w, w_scale, w_offset, x_scale, x_offset, bias, out_dtype):
+            fused_calls.append((x, w, x_scale, x_offset, out_dtype))
+            return torch.empty((x.shape[0], x.shape[1], w.shape[2]), dtype=out_dtype)
+
+        def _quantize(x, scale, offset, out_dtype=torch.int8):
+            quantize_calls.append((x, scale, offset, out_dtype))
+            return torch.empty_like(x, dtype=out_dtype)
+
+        def _dynamic_quantize(x, *_args, **_kwargs):
+            # Other projections in the block legitimately quantize dynamically;
+            # only the grouped wo_a activation must be absent from this stream.
+            dynamic_calls.append(tuple(x.shape))
+            return torch.empty_like(x, dtype=torch.int8), torch.ones(1)
+
+        with (
+            patch("torch.ops.tensor_cast.rms_norm", side_effect=lambda x, *_a, **_k: x),
+            patch("torch.ops.tensor_cast.apply_rope_inplace", side_effect=lambda *_a, **_k: None),
+            patch("torch.ops.tensor_cast.dynamic_quantize_symmetric", side_effect=_dynamic_quantize),
+            patch("torch.ops.tensor_cast.dynamic_quantize_asymmetric", side_effect=_dynamic_quantize),
+            patch("torch.ops.tensor_cast.scatter_nd_update_mla", side_effect=lambda *_a, **_k: kv_cache),
+            patch("torch.ops.tensor_cast.sparse_attn_sharedkv", side_effect=lambda q, *_a, **_k: q),
+            patch("torch.ops.tensor_cast.batch_matmul_quant", side_effect=_fused),
+            patch("torch.ops.tensor_cast.quantize", side_effect=_quantize),
+        ):
+            result, _cache = wrapper(
+                hidden_states,
+                (cos, sin),
+                attention_mask=None,
+                attention_meta=attention_meta,
+                kv_cache_by_layers={0: kv_cache},
+            )
+
+        assert result.shape == hidden_states.shape
+        # A static recipe must not emit a dynamic reduction for wo_a.
+        assert grouped_act_shape not in dynamic_calls
+        # The fixed activation scale/offset are consumed as-is, with an int8 payload.
+        assert len(quantize_calls) == 1
+        qx, qscale, qoffset, qdtype = quantize_calls[0]
+        assert qscale is static_scale
+        assert qoffset is static_offset
+        assert qdtype == torch.int8
+        assert qx.shape == grouped_act_shape
+        assert len(fused_calls) == 1
+        x, _w, x_scale, x_offset, _out_dtype = fused_calls[0]
+        assert x.dtype == torch.int8
+        assert x_scale is static_scale
+        # Dropping the dequantization offset here would silently change the
+        # denominator of an asymmetric static recipe.
+        assert x_offset is static_offset
+
+    def test_w8a8_wo_a_asymmetric_dynamic_bills_asymmetric_reduction(self):
+        """An asymmetric dynamic recipe must keep its offset, not turn symmetric."""
+        inner = self._create_tiny_forward_inner_module()
+        inner.wo_a = TensorCastQuantLinear(
+            inner.wo_a,
+            LinearQuantConfig(
+                quant_type=LinearQuantType.W8A8,
+                weight_scale=torch.tensor(1.0),
+                dynamic_quant_granularity=QuantGranularity.PER_SAMPLE,
+                dynamic_quant_scheme=QuantScheme.ASYMMETRIC,
+            ),
+        )
+        mla_config = MlaConfig(module_name="DeepseekV4SparseAttention")
+        with patch(
+            "tensor_cast.layers.mla.MultiheadLatentAttentionTensorCast.__init__",
+            _stub_mla_tensor_cast_init,
+        ):
+            wrapper = DeepseekV4SparseAttention(mla_config, inner, self._mock_tp_group())
+        wrapper.layer_idx = 0
+        wrapper._n_local_groups = inner.n_groups
+        wrapper._o_lora_rank = inner.o_lora_rank
+        assert wrapper._extract_w8a8_qparams(inner.wo_a)[6] is QuantScheme.ASYMMETRIC
+
+        hidden_states = torch.randn(1, 5, 8)
+        cos = torch.ones(1, 5, 2)
+        sin = torch.zeros(1, 5, 2)
+        attention_meta = AttentionMetadataTensorCast(
+            query_start_loc=torch.tensor([0, 5], dtype=torch.long),
+            seq_lens=torch.tensor([5], dtype=torch.long),
+            query_lens=torch.tensor([5], dtype=torch.long),
+            slot_mapping=torch.tensor([0, 1, 2, 3, 4], dtype=torch.long),
+        )
+        kv_cache = torch.randn(2, 4, 4)
+        asymmetric_offset = torch.tensor(0.5)
+        asymmetric_calls = []
+        symmetric_calls = []
+        fused_calls = []
+        per_group_in_dim = inner.num_heads * inner.head_dim // inner.n_groups
+        grouped_act_shape = (inner.n_groups, 5, per_group_in_dim)
+
+        def _asymmetric(x, dims, **_kwargs):
+            asymmetric_calls.append((x, dims))
+            return torch.empty_like(x, dtype=torch.int8), torch.ones(1), asymmetric_offset
+
+        def _symmetric(x, dims, **_kwargs):
+            # Other projections in the block legitimately quantize symmetrically.
+            symmetric_calls.append(tuple(x.shape))
+            return torch.empty_like(x, dtype=torch.int8), torch.ones(1)
+
+        def _fused(x, w, w_scale, w_offset, x_scale, x_offset, bias, out_dtype):
+            fused_calls.append((x, x_scale, x_offset, out_dtype))
+            return torch.empty((x.shape[0], x.shape[1], w.shape[2]), dtype=out_dtype)
+
+        with (
+            patch("torch.ops.tensor_cast.rms_norm", side_effect=lambda x, *_a, **_k: x),
+            patch("torch.ops.tensor_cast.apply_rope_inplace", side_effect=lambda *_a, **_k: None),
+            patch("torch.ops.tensor_cast.dynamic_quantize_symmetric", side_effect=_symmetric),
+            patch("torch.ops.tensor_cast.dynamic_quantize_asymmetric", side_effect=_asymmetric),
+            patch("torch.ops.tensor_cast.scatter_nd_update_mla", side_effect=lambda *_a, **_k: kv_cache),
+            patch("torch.ops.tensor_cast.sparse_attn_sharedkv", side_effect=lambda q, *_a, **_k: q),
+            patch("torch.ops.tensor_cast.batch_matmul_quant", side_effect=_fused),
+        ):
+            result, _cache = wrapper(
+                hidden_states,
+                (cos, sin),
+                attention_mask=None,
+                attention_meta=attention_meta,
+                kv_cache_by_layers={0: kv_cache},
+            )
+
+        assert result.shape == hidden_states.shape
+        # An asymmetric recipe must not bill its grouped activation as symmetric.
+        assert grouped_act_shape not in symmetric_calls
+        assert len(asymmetric_calls) == 1
+        assert asymmetric_calls[0][1] == [-1]  # PER_SAMPLE keeps one scale per token
+        assert len(fused_calls) == 1
+        x, x_scale, x_offset, _out_dtype = fused_calls[0]
+        assert x.dtype == torch.int8
+        assert x_scale is not None
+        assert x_offset is asymmetric_offset
 
 
 class TestDeepseekV4Helpers(unittest.TestCase):

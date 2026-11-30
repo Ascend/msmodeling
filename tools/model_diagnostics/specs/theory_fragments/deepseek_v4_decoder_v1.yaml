@@ -161,7 +161,9 @@ stages:
     modules:
       - name: o_group_projection
         tensors:
-          INPUT[0]: {shape: "[Log, T, Lh * Dh / Log]", dtype: ACT}
+          # W8A8 wo_a feeds the fused quantized matmul an int8 activation
+          # (LINEAR_IN); the BF16 path keeps the activation dtype.
+          INPUT[0]: {shape: "[Log, T, Lh * Dh / Log]", dtype: LINEAR_IN}
           OUTPUT[0]: {shape: "[Log, T, Or / Log]", dtype: ACT}
       - name: o_projection
         tensors:
@@ -170,7 +172,9 @@ stages:
           INPUT[0]: {shape: "[T, Or]", dtype: ACT}
           OUTPUT[0]: {shape: "[T, H]", dtype: OUT}
     runtime:
-      boundary_operators: [bmm]
+      # W8A8 wo_a is billed through the fused quantized batched matmul instead
+      # of a dequantized bmm (issue #694); both spellings open this stage.
+      boundary_operators: [bmm, tensor_cast.batch_matmul_quant.default]
       ignored_operator_groups: [slice_select, collective_communication, quantization, dtype_cast, layout_permute, shape_views, tensor_storage, broadcast_shapes]
       ignored_operators:
         - slice_scatter

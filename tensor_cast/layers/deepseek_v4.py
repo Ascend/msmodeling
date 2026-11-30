@@ -11,6 +11,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+import logging
 from typing import Optional
 
 import torch
@@ -18,6 +19,7 @@ import torch.nn.functional as F
 
 from ..model_config import MlaConfig
 from ..parallel_group import ParallelGroup, ParallelGroupManager
+from ..quantize_utils import QuantScheme
 from ..utils import exact_division
 from .attention import AttentionMetadataBase
 from . import COLWISE_LINEAR, ROWWISE_LINEAR
@@ -29,6 +31,8 @@ from .mla import (
 from .mtp import MultiTokenPredictorLayer
 from .quant_linear import TensorCastQuantLinear
 from .utils import apply_static_quant_linear, ModelWrapperBase
+
+logger = logging.getLogger(__name__)
 
 
 def _write_v4_paged_kv(
@@ -45,6 +49,10 @@ def _write_v4_paged_kv(
 # ============================================================
 # V4 MoE gate routing helpers
 # ============================================================
+
+# Activation granularities the fused quantized batched matmul can rebuild:
+# one scale per token (PER_SAMPLE) or one scale per tile (PER_TENSOR).
+_FUSED_ACTIVATION_GRANULARITIES = ("PER_TENSOR", "PER_SAMPLE")
 
 
 def has_deepseek_v4_hash_routing(gate: torch.nn.Module, moe_layer_idx: Optional[int]) -> bool:
@@ -382,6 +390,62 @@ class DeepseekV4SparseAttention(DeepseekSparseAttention):
             return unpacked
         weight, _, _ = MultiheadLatentAttentionTensorCast.extract_qparams(module)
         return weight
+
+    @staticmethod
+    def _extract_w8a8_qparams(module: torch.nn.Module):
+        """Return the qparams the fused quantized batched matmul can consume.
+
+        ``(qweight, weight_scale, weight_offset, activation_scale,
+        activation_offset, granularity, scheme)``, or ``None`` when this layer
+        must keep the eager grouped einsum. Only an int8 weight with int8
+        activation quantization is expressible: packed (MXFP4/MXFP8), int4 and
+        HIF8 weights return ``None``, and so does an activation granularity the
+        operator cannot represent (see below).
+        """
+        target = module._inner if hasattr(module, "_inner") else module
+        if not isinstance(target, TensorCastQuantLinear):
+            return None
+        quant_config = getattr(target, "quant_config", None)
+        if quant_config is None or quant_config.quant_type.name != "W8A8":
+            return None
+        qweight = getattr(target, "qweight", None)
+        if qweight is None:
+            return None
+        activation_scale = getattr(target, "activation_scale", None)
+        granularity = quant_config.dynamic_quant_granularity
+        if activation_scale is None:
+            # Dynamic activation quantization: the fused op builds one scale per
+            # token (PER_SAMPLE) or one per tile (PER_TENSOR). PER_GROUP and
+            # PER_CHANNEL are not expressible, and degrading them to per-tensor
+            # would silently change the quantization granularity relative to
+            # TensorCastQuantLinear.forward, so keep the eager path instead.
+            granularity_name = str(getattr(granularity, "name", "PER_TENSOR"))
+            if granularity_name not in _FUSED_ACTIVATION_GRANULARITIES:
+                logger.warning(
+                    "wo_a fused quantized matmul cannot express %s activation granularity; "
+                    "keeping the eager grouped einsum for layer %s.",
+                    granularity_name,
+                    getattr(target, "name", type(target).__name__),
+                )
+                return None
+        return (
+            qweight,
+            target.weight_scale,
+            target.weight_offset,
+            activation_scale,
+            getattr(target, "activation_offset", None),
+            granularity,
+            quant_config.dynamic_quant_scheme,
+        )
+
+    def _group_wo_a_weight(self, qweight: torch.Tensor, per_group_in_dim: int) -> torch.Tensor:
+        """Lay the int8 ``wo_a`` weight out as ``(G, K, N)`` for the batched matmul.
+
+        The stored layout is ``(G * R, D)``; the fused operator contracts over
+        ``D`` and produces ``R`` per group, hence the ``(G, D, R)`` view.
+        """
+        grouped = qweight.reshape(self._n_local_groups, self._o_lora_rank, per_group_in_dim)
+        return grouped.transpose(1, 2)
 
     @classmethod
     def build_tp_plan_extras(cls, prefix: str, params: dict, config_info) -> dict[str, tuple[str, dict]]:
@@ -1382,15 +1446,75 @@ class DeepseekV4SparseAttention(DeepseekSparseAttention):
         o_grouped = o_view.reshape(batch_size, seq_length, self._n_local_groups, per_group_in_dim)
         # `wo_a` is already sharded by the transformation pass using the
         # dedicated o-projection TP group, so the runtime only needs to reshape
-        # the local shard into per-group blocks before the grouped einsum.
-        wo_a_weight = self._extract_logical_linear_weight(self._inner.wo_a)
-        # MXFP4 qweight uses a packed layout (strides may be non-contiguous), so
-        # use reshape instead of view when grouping for the per-group einsum.
-        wo_a_grouped = wo_a_weight.reshape(self._n_local_groups, self._o_lora_rank, per_group_in_dim).to(
-            o_grouped.dtype
-        )
-        # bsgd, grd -> bsgr
-        o_grouped = torch.einsum("bsgd,grd->bsgr", o_grouped, wo_a_grouped)
+        # the local shard into per-group blocks before the grouped contraction.
+        wo_a_qparams = self._extract_w8a8_qparams(self._inner.wo_a)
+        if wo_a_qparams is not None:
+            # Issue #694: consume the int8 weight through the quantized batched
+            # matmul instead of materializing a floating-point copy of this
+            # constant weight on every forward. The runtime kernel folds the
+            # dequantization into the matmul, so billing a per-step ``.to()``
+            # cast charged a ghost dequantization that never happens. This is
+            # the same operator contract #600 established for the quantized MLA
+            # Q absorption.
+            qweight, weight_scale, weight_offset, static_scale, static_offset, granularity, scheme = wo_a_qparams
+            grouped_weight = self._group_wo_a_weight(qweight, per_group_in_dim)  # (G, D, R)
+            # (B, S, G, D) -> (G, B * S, D): groups become the batch axis.
+            grouped_act = o_grouped.reshape(batch_size * seq_length, self._n_local_groups, per_group_in_dim)
+            grouped_act = grouped_act.transpose(0, 1)
+            # Quantize the activation exactly as the layer itself would: a fixed
+            # scale/offset when the recipe ships them, otherwise a scale built
+            # per token (PER_SAMPLE) or per tile (PER_TENSOR), symmetric or
+            # asymmetric as the recipe declares.
+            if static_scale is not None:
+                # Static recipe: reuse the shipped activation scale and offset,
+                # exactly like TensorCastQuantLinear.forward. No absmax
+                # reduction is emitted.
+                quantized = torch.ops.tensor_cast.quantize(
+                    grouped_act,
+                    static_scale,
+                    static_offset,
+                    torch.int8,
+                )
+                activation_scale, activation_offset = static_scale, static_offset
+            else:
+                dims = [-1] if str(getattr(granularity, "name", "")) == "PER_SAMPLE" else []
+                if scheme == QuantScheme.ASYMMETRIC:
+                    quantized, activation_scale, activation_offset = torch.ops.tensor_cast.dynamic_quantize_asymmetric(
+                        grouped_act,
+                        dims,
+                        scale_dtype=weight_scale.dtype,
+                        out_dtype=torch.int8,
+                    )
+                else:
+                    quantized, activation_scale = torch.ops.tensor_cast.dynamic_quantize_symmetric(
+                        grouped_act,
+                        dims,
+                        scale_dtype=weight_scale.dtype,
+                        out_dtype=torch.int8,
+                    )
+                    activation_offset = None
+            o_grouped = torch.ops.tensor_cast.batch_matmul_quant(
+                quantized,
+                grouped_weight,
+                weight_scale,
+                weight_offset,
+                activation_scale,
+                activation_offset,
+                None,
+                o_grouped.dtype,
+            )  # (G, B * S, R)
+            o_grouped = o_grouped.transpose(0, 1).reshape(
+                batch_size, seq_length, self._n_local_groups, self._o_lora_rank
+            )
+        else:
+            wo_a_weight = self._extract_logical_linear_weight(self._inner.wo_a)
+            # MXFP4 qweight uses a packed layout (strides may be non-contiguous), so
+            # use reshape instead of view when grouping for the per-group einsum.
+            wo_a_grouped = wo_a_weight.reshape(self._n_local_groups, self._o_lora_rank, per_group_in_dim).to(
+                o_grouped.dtype
+            )
+            # bsgd, grd -> bsgr
+            o_grouped = torch.einsum("bsgd,grd->bsgr", o_grouped, wo_a_grouped)
         # RowParallel wo_b owns the output all-reduce.
         attn_output = self.o_proj(o_grouped.flatten(2))  # wo_b
         # Cast back to hidden_states dtype: mirrors V3.2 behavior where the attention
