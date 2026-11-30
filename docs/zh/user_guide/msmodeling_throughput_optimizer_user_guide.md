@@ -622,7 +622,7 @@ Top 4 Aggregation Configurations:
 - `TP` / `DP`：推荐的并行策略。
 - `concurrency`：当前候选配置支持的并发请求数。
 - `batch size`：满足 SLO 约束下的批大小。
-- `TTFT` / `TPOT`：首 token 时间与每输出 token 时间。PD 分离 Prefill 行的 `TTFT` 为**请求加权排空平均**（整个候选批次同时到达、按 wave 依次排空时各请求完成时间的加权平均），随并发增长——并发越大排队越久，`--ttft-limit` 据此剪枝并发搜索。
+- `TTFT` / `TPOT`：首 token 延迟与每输出 token 时间。PD 分离 Prefill 行的 `TTFT` 为**请求加权排空平均**（整个候选批次同时到达、按 wave 依次排空时各请求完成时间的加权平均），随并发增长——并发越大排队越久，`--ttft-limit` 据此剪枝并发搜索。
 - `Throughput (token/s)`：当前阶段的 token 速率；PD 分离 Prefill 统计输入 token/s，Decode 和聚合模式统计输出 token/s。
 
 PD 分离 Prefill 在 PP=1 时，`token/s` 和 QPS 统一使用请求加权 TTFT 作为时间基准：`token/s = total_input_tokens ÷ TTFT × 1000`，`QPS = concurrency ÷ TTFT × 1000`。因此固定输入长度时，`QPS = token/s ÷ input_length`。整段 Prefill 的 `prefill_phase_makespan_ms` 仍保留作诊断，不用于 PP=1 的吞吐和 QPS。PP>1 继续使用稳态吞吐口径。
@@ -973,8 +973,8 @@ KV Cache Offload Options:
 | --decode-offload-buffer-multiplier | KV Cache Offload Options | 可选 | 热 buffer 容量 = multiplier × top-k。<br>1. 类型：Float。<br>2. 取值范围：≥ 1（buffer 须容纳至少一个完整 top-k 窗口，正命中率才可部署）。<br>3. 默认值：`2.0`（上游实测 2×top-k 命中率 80–90%）。 |
 | --decode-offload-hit-rate | KV Cache Offload Options | 可选 | 热 buffer 命中率，决定每步 miss 行回载量。<br>1. 类型：Float。<br>2. 取值范围：`[0, 1]`。<br>3. 默认值：`0.85`（保守下界）。<br>4. `hit_rate = 1` 时每步仍有新 KV 回写代价，卸载不免费。 |
 | --enable-prefill-kv-offload | KV Cache Offload Options | 可选 | 开启 Prefill 层级 KV Cache 卸载建模（N 层共享 B 个物理 buffer）。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. B/I 使用代码级默认（`B=2`、`I=0`，见 `ModelRunner._PREFILL_OFFLOAD_*`）；与 PP>1 互斥。 |
-| --host-memory-available-gb | KV Cache Offload Options | 可选 | offload KV 池的 host 内存预算（GB）。<br>1. 类型：Float。<br>2. 取值范围：≥ 0。<br>3. 默认值：`0`（不做容量检查）。<br>4. >0 时，卸载池超预算的候选折入 OOM 提前停止路径（搜索收缩并保留可行解），不产出不可部署结果。 |
-| --performance-model | Performance Model Options | 可选 | 指定性能模型类型。<br>1. 类型：Str。<br>2. 参考值：`analytic`、`profiling`。<br>3. 默认值：`analytic`。<br>4. `profiling` 模式需配合 --profiling-database-path 使用。 |
+| --host-memory-available-gb | KV Cache Offload Options | 可选 | offload KV 池的 host 内存预算（GB）。<br>1. 类型：Float。<br>2. 取值范围：≥ 0。<br>3. 默认值：`0`（不做容量检查）。<br>4. >0 时，卸载池超预算的候选并入 OOM 提前停止路径（搜索收缩并保留可行解），不产出不可部署结果。 |
+| --performance-model | Performance Model Options | 可选 | 指定性能模型类型。<br>1. 类型：Str。<br>2. 参考值：`analytic`、`profiling`。<br>3. 默认值：`analytic`。<br>4. `profiling` 模式需配合 `--profiling-database-path` 使用。 |
 | --profiling-database-path | Performance Model Options | 条件必选 | 指定 profiling 模式使用的实测算子 CSV 数据库目录。<br>1. 类型：Str。<br>2. 取值范围：数据库目录路径，例如 `tensor_cast/performance_model/profiling_database/data/ATLAS_800_A3_752T_128G_DIE/vllm_ascend/vllm0.18.0_torch2.9.0_cann8.5/`。<br>3. 默认值：`None`；使用 `--performance-model profiling` 时必填。 |
 | --chrome-trace-file | Debug Options | 可选 | 生成 Chrome Trace 文件，用于可视化分析算子级性能。<br>1. 类型：Str。<br>2. 参考值：Trace 文件路径，例如 `trace.json`。<br>3. 默认值：`None`，表示不生成 Chrome Trace 文件。 |
 | --ttft-limit | Service Options | 可选 | 指定 TTFT 约束，用于在约束内搜索最优吞吐。<br>1. 类型：Float。<br>2. 取值范围：正数，单位 ms。<br>3. 默认值：`None`，表示不限制 TTFT。<br>4. 兼容别名：`--ttft-limits`。 |

@@ -6,7 +6,7 @@
 
 ## 1. 插件支持
 
-服务化实测寻优支持用户自定义搜索参数配置以及测评工具，只需适配插件模式注册对应插件即可。内置插件随 `optix` 包发布，通过 `-e`/`-b` 直接选用；也可通过插件模式接入自定义插件。
+服务化实测寻优支持用户自定义搜索参数配置以及测评工具，只需适配插件模式并注册对应插件即可。内置插件随 `optix` 包发布，通过 `-e`/`-b` 直接选用；也可通过插件模式接入自定义插件。
 
 **内置插件**：
 
@@ -22,7 +22,7 @@
 |插件名称|类型|提供者|插件描述|插件目录|
 |---|---|---|---|---|
 |`custom_vllm`|服务框架（`-e`）|contrib 示例|通过 Docker + SSH 拉起本地与远端 vLLM 容器，演示自定义服务框架接入|`contrib/optix/vllm_msserviceprofiler/`|
-|`multihost_infer`|服务框架（`-e`）|小巧灵突击队|vLLM 多机混合部署插件，基于多节点 DP（Data Parallel）+ headless 方案，node 主节点对外提供 API、work 节点仅作工作节点|`contrib/optix/multihost_infer/`|
+|`multihost_infer`|服务框架（`-e`）|小巧灵突击队|vLLM 多机混合部署插件，基于多节点 DP（Data Parallelism）+ headless 方案，node 主节点对外提供 API、work 节点仅作工作节点|`contrib/optix/multihost_infer/`|
 |`vllm_pd`|服务框架（`-e`）|小巧灵突击队|vLLM PD（Prefill-Decode）分离部署集群插件，通过 SSH 远程管理多节点启停与健康检查|`contrib/optix/vllm_pd_simulator/`|
 |`evalscopeperf`|测评工具（`-b`）|小巧灵突击队|封装 `evalscope perf` 命令作为测评工具，演示自定义测评工具接入|`contrib/optix/evalscopeplugin/`|
 
@@ -129,7 +129,7 @@ Agent 模式下，工具不在内部运行 PSO，而是从 `[agent_optimizer].ru
 |`min_rounds`|`4`|收敛前至少完成的寻优轮数。|
 |`min_trials`|`4`|收敛前至少完成的 trial 数。Agent 模式每轮 1 个 trial，与 `min_rounds` 等价，取较大者生效。|
 
-推荐通过 **`optix-assistant` 寻优 skill** 使用 Agent 模式。该 skill 提供配置预检（config_preflight）、上下文采集（collect_context）、配置参数检查（check_search_space）与最优配置导出（export_best_config）等配套脚本，并对候选生成、失败分析与判优规则遵循统一的行为契约。典型使用流程：
+推荐通过 **`optix-assistant` 寻优 skill** 使用 Agent 模式。该 skill 提供配置预检（config_preflight）、上下文采集（collect_context）、配置参数检查（check_search_space）与最优配置导出（export_best_config）等配套脚本，并在候选生成、失败分析与判优规则上遵循统一的行为契约。典型使用流程：
 
 1. 按[环境准备与安装](#4-环境准备与安装)完成安装，并确认部署栈可用；
 2. 安装并启动 AI Agent 工具，推荐使用 [MindStudioAgent](https://gitcode.com/Ascend/msagent)，或按 [OpenCode 官方文档](https://dev.opencode.ai/v2/docs)安装 OpenCode 并配置模型服务。进入 msmodeling 仓库目录后，在 Agent 对话中输入“请读取本仓库的 `.agents/skills/optix-assistant/SKILL.md`，使用 optix-assistant 进行 Agent 模式寻优”，然后按提示选择全自动或交互式执行方式；

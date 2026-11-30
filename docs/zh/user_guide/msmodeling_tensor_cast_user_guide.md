@@ -374,7 +374,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | --moe-tp-size | Parallelism Options | 可选 | 指定 experts 的 TP 并行规模，可覆盖 `--tp-size`。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`None`。<br>4. 注意：启用 sequence parallel 或 dispatch_ffn_combine 编译选项时，EP 并行要求该值为 `1`（即 EP × moe_dp == tp × dp），否则配置解析阶段报错。 |
 | --moe-dp-size | Parallelism Options | 可选 | 指定 experts 的 DP 并行规模，可覆盖 `--dp-size`。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
 | --word-embedding-tp | Parallelism Options | 可选 | 启用 word embedding 张量并行并指定并行模式。<br>1. 类型：Str。<br>2. 参考值：`col`、`row`。<br>3. 默认值：`None`，表示不启用 embedding TP。 |
-| --enable-redundant-experts | Parallelism Options | 可选 | 启用冗余 expert 配置。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 单独启用时，每张设备会额外托管 1 个 redundant expert。<br>5. 与 --enable-external-shared-experts 同时启用时，分配逻辑与外置 shared experts 相同；若 routing experts 已在各设备间均匀分布、无需 redundant experts 填充，则每个托管 routing experts 的设备会额外托管 1 个 redundant expert。 |
+| --enable-redundant-experts | Parallelism Options | 可选 | 启用冗余 expert 配置。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 单独启用时，每张设备会额外托管 1 个 redundant expert。<br>5. 与 `--enable-external-shared-experts` 同时启用时，分配逻辑与外置 shared experts 相同；若 routing experts 已在各设备间均匀分布、无需 redundant experts 填充，则每个托管 routing experts 的设备会额外托管 1 个 redundant expert。 |
 | --enable-shared-expert-tp | Parallelism Options | 可选 | 启用 vLLM 风格的 shared experts 张量并行。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. shared experts 使用 dense MLP TP，并延迟执行 `down_proj` 规约。 |
 | --enable-external-shared-experts | Parallelism Options | 可选 | 启用外置 shared experts。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 启用后，设备按 `1:top_k` 的比例分配给 external shared experts 与 routing experts；如有需要，会使用 redundant experts 对 routing experts 进行填充。<br>5. 例如 `world_size=64`、`top_k=8`、routing experts 数量为 256 时，8 个设备托管 external shared experts，其余 56 个设备分布 256 个 routing experts：32 个设备各托管 5 个 routing experts，24 个设备各托管 4 个 routing experts 和 1 个 redundant expert。 |
 | --host-external-shared-experts | Parallelism Options | 可选 | 指定当前设备承载外置 shared experts。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
@@ -383,7 +383,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | --image-height | MultiModal Options | 可选 | 指定输入图像高度。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`None`。 |
 | --image-width | MultiModal Options | 可选 | 指定输入图像宽度。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`None`。 |
 | --remote-source | Options | 可选 | 指定远端模型来源。<br>1. 类型：Str。<br>2. 参考值：`huggingface`、`modelscope`。<br>3. 默认值：`huggingface`。 |
-| --performance-model | Options | 可选 | 指定性能模型，可重复指定一个或多个模型。<br>1. 类型：List[Str]。<br>2. 参考值：`analytic`、`calibrated`、`profiling`。<br>3. 默认值：未指定时使用 `analytic`。<br>4. `analytic` 为 Roofline 模型，无需 profiling 数据；`calibrated` 为由 --analytic-calibration-profile 校准的解析模型；`profiling` 为基于 profiling CSV 数据库的经验性能模型，需配合 --profiling-database-path 使用。 |
+| --performance-model | Options | 可选 | 指定性能模型，可重复指定一个或多个模型。<br>1. 类型：List[Str]。<br>2. 参考值：`analytic`、`calibrated`、`profiling`。<br>3. 默认值：未指定时使用 `analytic`。<br>4. `analytic` 为 Roofline 模型，无需 profiling 数据；`calibrated` 为由 `--analytic-calibration-profile` 校准的解析模型；`profiling` 为基于 profiling CSV 数据库的经验性能模型，需配合 `--profiling-database-path` 使用。 |
 | --profiling-database-path | Options | 可选 | 使用 `profiling` 性能模型时指定 profiling 数据库路径。<br>1. 类型：Str。<br>2. 取值范围：包含 `op_mapping.yaml` 和各 kernel 类型 CSV 文件的目录路径。<br>3. 默认值：`None`。 |
 | --disable-profiling-interpolation | Options | 可选 | 禁用 profiling 插值，仅使用精确和部分匹配。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 需配合 `--performance-model profiling` 使用。 |
 | --analytic-calibration-profile | Options | 可选 | 指定用于校准解析模型的 SQLite profile。<br>1. 类型：Str。<br>2. 取值范围：SQLite 文件路径。<br>3. 默认值：`None`。<br>4. 校准 analytic 延迟，无需 profiling OP mapping。 |
@@ -647,7 +647,7 @@ Run a simulated diffusion transformer forward and dump perf stats.
 | --attention-backend | Attention Options | 可选 | 选择 attention 后端。<br>1. 类型：Str。<br>2. 参考值：`dense`、`block_sparse_attention`。<br>3. 默认值：`dense`。<br>4. 取值大小写及下划线/连字符写法均可，例如 `block_sparse_attention` 与 `block-sparse-attention`。 |
 | --attention-block-size | Attention Options | 可选 | 设置 BSA block size。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`128`。 |
 | --attention-sparsity | Attention Options | 可选 | 设置 BSA 跳过的 KV block 比例。<br>1. 类型：Float。<br>2. 取值范围：`[0.0, 1.0)`。<br>3. 默认值：`0.0`。 |
-| --num-devices | Parallel Options | 可选 | 指定参与分布式仿真的总设备数。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。<br>4. 必须等于 --ulysses-size；启用 --cfg-parallel 时必须等于 `2 * --ulysses-size`。 |
+| --num-devices | Parallel Options | 可选 | 指定参与分布式仿真的总设备数。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。<br>4. 必须等于 `--ulysses-size`；启用 `--cfg-parallel` 时必须等于 `2 * --ulysses-size`。 |
 | --ulysses-size | Parallel Options | 可选 | 指定 Ulysses 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
 | --cfg-parallel | Parallel Options | 可选 | 启用 CFG 并行策略。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 需要同时启用 `--use-cfg`；此时 `--num-devices` 必须等于 `2 * --ulysses-size`。 |
 | --compile | Optimization Options | 可选 | 在仿真前编译主 transformer。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 使用 `dynamic=False, fullgraph=True`；启用 DiT cache 时，cache transformer 使用相同策略。 |
@@ -671,7 +671,7 @@ BSA 行为与限制：
 - dense backend 只接受 BSA-only 参数的默认值（`--attention-block-size 128` 和 `--attention-sparsity 0.0`），非默认 BSA-only 值会明确拒绝，不会静默忽略。
 - estimator 会按 `ceil` 向上取整 query 和 KV block 数。保留的 KV blocks 为 `max(1, ceil(KV_blocks * (1 - sparsity)))`。边界 block 按完整 `block_size x block_size` padded tile 计费，因此序列长度不能整除时，即使 sparsity 为 `0.0`，估算也可能高于 token-exact dense attention。route generation 会扫描完整 block-pair 空间。memory 使用 analytic approximation：Q、K、V 各完整读取一次，K/V bytes 不按 sparsity 缩放。
 
-> **说明：** 如果需要仿真官方原始 Tencent HunyuanVideo1.5 模型，Hugging Face 应使用 `tencent/HunyuanVideo-1.5/transformer/<t2v_variant>`，ModelScope 应使用 `Tencent-Hunyuan/HunyuanVideo-1.5/transformer/<t2v_variant>`。支持的 T2V variant 为 `480p_t2v`、`480p_t2v_distilled` 和 `720p_t2v`。
+> **说明：** 如果需要仿真官方原始 Tencent HunyuanVideo-1.5 模型，Hugging Face 应使用 `tencent/HunyuanVideo-1.5/transformer/<t2v_variant>`，ModelScope 应使用 `Tencent-Hunyuan/HunyuanVideo-1.5/transformer/<t2v_variant>`。支持的 T2V variant 为 `480p_t2v`、`480p_t2v_distilled` 和 `720p_t2v`。
 
 运行 `python -m cli.inference.video_generate --help` 查看详情。
 

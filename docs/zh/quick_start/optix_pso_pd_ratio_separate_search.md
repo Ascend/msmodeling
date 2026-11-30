@@ -256,7 +256,7 @@ others = "--tensor-parallel-size 8 --data-parallel-size 2 --trust-remote-code --
 others = "--tensor-parallel-size 8 --data-parallel-size 2 --trust-remote-code --enable-prefix-caching"
 ```
 
-EP、量化、MTP 等参数使用已验证的模型部署配置。按照插件的节点放置规则配置并行策略：全局 DP 是节点数的整数倍，每节点占用满足 `DP / 节点数 × TP × PP × PCP <= 每节点卡数`，TP、PP、PCP 组放在节点内。本文搜索期间固定这些参数，搜索批处理参数和并发。
+EP、量化、MTP 等参数使用已验证的模型部署配置。按照插件的节点放置规则配置并行策略：全局 DP 是节点数的整数倍，每节点占用满足 `DP / 节点数 × TP × PP × PCP <= 每节点卡数`，TP、PP、PCP 组放在节点内。本文搜索期间固定这些参数，只搜索批处理参数和并发。
 
 在 P 单元主节点执行：
 

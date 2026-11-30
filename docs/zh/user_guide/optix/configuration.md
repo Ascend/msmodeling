@@ -63,7 +63,7 @@ benchmark_run_count = 2
 `REQUESTRATE=0` 表示不限速，因此“最大施压速率”按业务语义取值：范围包含 `0` 时取 `0`，否则取配置的数值 `max`。Agent 模式下该开关必须为 `false`，原因见[寻优模式：PSO 与 Agent](plugin_and_modes.md#6-寻优模式pso-与-agent)。
 
 > [!NOTE]
-> 用户可根据预估时间自行配置种子和迭代次数。单个种子使用时间为拉起服务 + 测试数据。比如用户拉起服务 + 完成测试需 15min，且愿意用 8 小时来进行寻优，则一共可跑约 50 个种子，建议配置 `n_particles=8`、`iters=4`（种子数为迭代次数的 2 倍左右）。
+> 用户可根据预估时间自行配置种子和迭代次数。单个种子耗时为拉起服务时间 + 测试数据时间。比如用户拉起服务 + 完成测试需 15min，且愿意用 8 小时来进行寻优，则一共可跑约 50 个种子，建议配置 `n_particles=8`、`iters=4`（种子数为迭代次数的 2 倍左右）。
 
 <a id="测评工具参数"></a>
 <a id="12-测评工具参数"></a>
@@ -100,7 +100,7 @@ benchmark_run_count = 2
 
 |参数|可选/必选|说明|
 |---|---|---|
-|`host`|必选|主机 ip，需与 `[vllm.command]` 中的 `host` 保持一致，可设为 `127.0.0.1`。|
+|`host`|必选|主机 IP，需与 `[vllm.command]` 中的 `host` 保持一致，可设为 `127.0.0.1`。|
 |`port`|必选|端口号，需与 `[vllm.command]` 中的 `port` 保持一致。|
 |`model`|必选|模型路径，需与 `[vllm.command]` 中的 `model` 保持一致。|
 |`served_model_name`|必选|模型名称，需与 `[vllm.command]` 中的 `served_model_name` 保持一致。|
@@ -135,7 +135,7 @@ others = ""
 
 |参数|可选/必选|说明|
 |---|---|---|
-|`host`|必选|主机 ip，需与 `[vllm_benchmark.command]` 中的 `host` 保持一致。|
+|`host`|必选|主机 IP，需与 `[vllm_benchmark.command]` 中的 `host` 保持一致。|
 |`port`|必选|端口号，需与 `[vllm_benchmark.command]` 中的 `port` 保持一致。|
 |`model`|必选|模型路径。|
 |`served_model_name`|必选|模型名称。|
@@ -469,7 +469,7 @@ io_error = []
 `tp`、`pp` 为可调参数，`dp` 由总卡数（16）自动推导（`dp = 16 ÷ (tp × pp)`）：
 
 > [!NOTE]
-> `ternary_factories` 要求各依赖字段的乘积能合法推出派生字段。对于 `dtype = "int"`，`product` 必须能被依赖字段乘积整除，否则会触发优先级修复。限制 `tp`、`pp` 的枚举候选使乘积可整除 `product` 是最佳实践。
+> `ternary_factories` 要求各依赖字段的乘积能合法推出派生字段。对于 `dtype = "int"`，`product` 必须能被依赖字段乘积整除，否则会触发优先级修复。限制 `tp`、`pp` 的枚举候选使乘积能整除 `product` 是最佳实践。
 
 ```toml
 # 方式一（最佳实践）：限制 tp 和 pp 的枚举候选值，保证 tp × pp ≤ 16

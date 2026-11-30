@@ -304,7 +304,7 @@ python -m cli.inference.model_adapter verify \
 | `STRUCTURE_SCAN_EMPTY` | 结构扫描未发现 attention 模块 | 检查模型构建路径与已安装源码 |
 | `EXPECTATION_DEGRADED`（warning） | case 启用了 MTP 或 PP，次数校验降级 | 用基础 case（无 MTP、pp_size=1）重跑严格校验 |
 
-注意：部分已正确适配的模型（如 DeepSeek V3.2）MoE gating 走标准 `torch.topk` 路径而非 tensor_cast 算子，此时验证依赖 doctor 的 MoE patch report 确认适配完整性，不视为问题。
+注意：部分已正确适配的模型（如 DeepSeek-V3.2）MoE gating 走标准 `torch.topk` 路径而非 tensor_cast 算子，此时验证依赖 doctor 的 MoE patch report 确认适配完整性，不视为问题。
 
 ## 12. 生成 ST Guardrail 用例
 

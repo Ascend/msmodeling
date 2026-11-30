@@ -624,7 +624,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
   --prefill-devices-per-instance 4 \
   --decode-devices-per-instance 4 \
   --ttft-limit 10000 \
-  --tpot-limit 3000 \
+  --tpot-limit 3000
 ```
 
 PD 配比的核心思想是分别计算 Prefill QPS 和 Decode QPS，再寻找更平衡的 Prefill / Decode 实例配比。
