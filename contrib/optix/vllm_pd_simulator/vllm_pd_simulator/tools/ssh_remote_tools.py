@@ -22,6 +22,8 @@ from fabric import Config as FabricConfig
 from fabric import Connection
 from loguru import logger
 
+from ..security import ssh_user_is_set, ssh_user_unset_error
+
 
 class SshRemote:
     """Remote executor that wraps SSH connection, file upload, and command execution.
@@ -35,14 +37,16 @@ class SshRemote:
         self,
         host: str,
         ssh_port: int = 22,
-        ssh_user: str = "root",
+        ssh_user: str = "",
         docker_container_id: Optional[str] = None,
         docker_use_sudo: bool = False,
         ssh_command_timeout: int = 30,
     ):
         self.host = host
         self.ssh_port = ssh_port
-        self.ssh_user = ssh_user
+        # Normalize here as well: nodes may be built programmatically (tests, agent,
+        # future shared runner) without going through the TOML loader.
+        self.ssh_user = ssh_user.strip() if isinstance(ssh_user, str) else ""
         self.docker_container_id = docker_container_id
         self._docker_use_sudo = docker_use_sudo
         self._ssh_command_timeout = ssh_command_timeout
@@ -52,6 +56,12 @@ class SshRemote:
     def conn(self) -> Connection:
         if self._conn is not None:
             return self._conn
+
+        # RFC #676: no implicit privileged account. Refuse to connect without an
+        # explicit user instead of silently connecting as root (or as the local user).
+        # A whitespace-only value is not a usable account either.
+        if not ssh_user_is_set(self.ssh_user):
+            raise ValueError(ssh_user_unset_error())
 
         # Cluster nodes are addressed explicitly by the plugin configuration.
         # Do not let unrelated controller-side OpenSSH directives (for example,
@@ -212,7 +222,7 @@ class SshRemote:
         return SshRemote(
             host=getattr(node, 'ssh_ip', None) or getattr(node, 'host', 'localhost'),
             ssh_port=getattr(node, 'ssh_port', 22),
-            ssh_user=getattr(node, 'ssh_user', None) or getattr(node, 'user_name', 'root'),
+            ssh_user=getattr(node, 'ssh_user', None) or getattr(node, 'user_name', None) or "",
             docker_container_id=getattr(node, 'docker_container_id', None),
             docker_use_sudo=getattr(node, 'docker_use_sudo', docker_use_sudo),
             ssh_command_timeout=ssh_command_timeout,

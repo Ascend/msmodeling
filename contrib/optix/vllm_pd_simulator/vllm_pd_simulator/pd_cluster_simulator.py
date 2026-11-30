@@ -1755,7 +1755,7 @@ class PdClusterSimulator(SimulatorInterface):
                 label = info["label"]
 
                 logger.info(
-                    f"[{label}] {getattr(node, 'ssh_user', 'root')}@{node.ssh_ip}:{node.ssh_port} "
+                    f"[{label}] {getattr(node, 'ssh_user', '') or '<unset>'}@{node.ssh_ip}:{node.ssh_port} "
                     f"bind={info['bind_ip']}:{info['port']}"
                 )
 

@@ -106,7 +106,13 @@ def generate_config(experiment, context, candidate, output):
 
     service_params = {name: value for name, value in params.items() if name not in {*CONCURRENCYS, *REQUESTRATES}}
     config.target_field = resolve_execution_fields(service_params, config.target_field, context)
-    document["vllm_pd"] = tomlkit.item(config.model_dump(mode="json", exclude_none=True))
+    plugin_dump = config.model_dump(mode="json", exclude_none=True)
+    # Do not round-trip the synthesized placeholder proxy when the base config has
+    # none: it carries no SSH user, and serializing it would make the generated
+    # round config fail the #676 SSH user baseline on reload.
+    if not proxy_nodes and "proxy" not in document.get("vllm_pd", {}):
+        plugin_dump.pop("proxy", None)
+    document["vllm_pd"] = tomlkit.item(plugin_dump)
     document.setdefault("agent_optimizer", {})["run_dir"] = str(Path(output).parent.resolve())
     document["optimizer_strategy"] = "agent"
     document["use_request_rate_calibration"] = False

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import ClassVar, Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional, Set
 from pathlib import Path
 from loguru import logger
 
@@ -27,11 +27,29 @@ except ImportError:
         import tomli as tomllib
     except ImportError:
         tomllib = None
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 
 # Import OptimizerConfigField from the core module to ensure compatibility
 from optix.config.config import OptimizerConfigField
+
+from .security import (
+    KNOWN_CREDENTIAL_KEYS,
+    SECURITY_GUIDE_PATH,
+    credential_fields_warning,
+    proxy_omitted_warning,
+    ssh_user_is_set,
+    ssh_user_required_error,
+)
+
+
+class PdConfigError(ValueError):
+    """Actionable PD deployment configuration error.
+
+    Unlike generic parsing failures, this error must not degrade into the
+    all-localhost fallback: a deployment config that cannot name the SSH login user
+    is unsafe to run remotely (RFC #676). ``load_pd_config`` re-raises it as-is.
+    """
 
 
 class SshConnectable(BaseModel):
@@ -40,9 +58,18 @@ class SshConnectable(BaseModel):
     model_config = ConfigDict(extra='allow')
     ssh_ip: str = Field(default="localhost")
     ssh_port: int = Field(default=22)
-    ssh_user: str = Field(default="root")
+    # Required for remote deployment but intentionally has no privileged default:
+    # an unset value stays empty and is rejected at config load / connect time
+    # (RFC #676). Do not reintroduce a "root" default here.
+    ssh_user: str = Field(default="", description="SSH 用户名（必填；非 root 普通用户，需免密登录）")
     docker_container_id: Optional[str] = Field(default=None, description="Docker 容器 ID（走 docker exec）")
     docker_use_sudo: bool = Field(default=False, description="docker 命令是否需要 sudo")
+
+    @field_validator("ssh_user", mode="before")
+    @classmethod
+    def _strip_ssh_user(cls, value):
+        """Normalize surrounding whitespace; blank values stay blank and are rejected later."""
+        return value.strip() if isinstance(value, str) else value
 
 
 class HostConfig(SshConnectable):
@@ -53,11 +80,21 @@ class HostConfig(SshConnectable):
     network_interface: str = Field(default="lo")
 
 
-def _resolve_host_ref(node_data: dict, hosts_map: Dict[str, HostConfig]):
+def _resolve_host_ref(
+    node_data: dict,
+    hosts_map: Dict[str, HostConfig],
+    unresolved_refs: Optional[Dict[int, str]] = None,
+    inherited: Optional[Set[int]] = None,
+):
     """Resolve the hosts reference in node/proxy into host fields, filling node_data.
 
     New format: node/proxy contains hosts = "id"; host fields are taken from [[cluster.hosts]].
     Old format: no hosts field; host info is inline and left unchanged.
+
+    ``unresolved_refs`` records ``id(node_data) -> host_id`` for references that do not
+    exist, so validation can report the real cause instead of blaming ``ssh_user``.
+    ``inherited`` records nodes whose SSH fields came from a host, so the root warning
+    counts each configured host once instead of host + every inheriting node.
     """
     host_id = node_data.pop("hosts", None) or node_data.pop("vllm_hosts", None)
     if host_id is None:
@@ -65,6 +102,8 @@ def _resolve_host_ref(node_data: dict, hosts_map: Dict[str, HostConfig]):
     host = hosts_map.get(host_id)
     if host is None:
         logger.warning(f"Host id '{host_id}' not found in [[cluster.hosts]]")
+        if unresolved_refs is not None:
+            unresolved_refs[id(node_data)] = host_id
         return
     node_data["ssh_ip"] = host.ssh_ip
     node_data["ssh_port"] = host.ssh_port
@@ -76,6 +115,8 @@ def _resolve_host_ref(node_data: dict, hosts_map: Dict[str, HostConfig]):
     node_data["network_interface"] = host.network_interface
     node_data["bind_ip"] = host.service_ip
     node_data["hccl_if_ip"] = host.service_ip or host.ssh_ip
+    if inherited is not None:
+        inherited.add(id(node_data))
 
 
 def _normalize_node_fields(node_data: dict):
@@ -163,6 +204,9 @@ class VLLMPDDisaggConfig(BaseModel):
     )
     prefill_groups: List[PDGroup] = Field(default_factory=list)
     decode_groups: List[PDGroup] = Field(default_factory=list)
+    # Placeholder used when [vllm_pd.proxy] is absent. ssh_user stays unset on
+    # purpose (no implicit root); SshRemote refuses to connect until the config
+    # provides a real login user.
     proxy: ClusterNodeConfig = Field(default_factory=lambda: ClusterNodeConfig(role="proxy", service_port=8000))
     target_field: List[OptimizerConfigField] = Field(default_factory=list)
     nodes: List[ClusterNodeConfig] = Field(
@@ -195,6 +239,168 @@ def _normalize_proxy_fields(proxy_data: dict):
         proxy_data["service_port"] = proxy_data["proxy_port"]
 
 
+def _normalized_ssh_user(data: dict, *, scope: str) -> str:
+    """Return the stripped ``ssh_user`` of one host/node, or raise an actionable error."""
+    user = data.get("ssh_user")
+    if not ssh_user_is_set(user):
+        raise PdConfigError(ssh_user_required_error(scope))
+    user = user.strip()
+    data["ssh_user"] = user
+    return user
+
+
+def _host_ref_error(host_id: str, scope: str) -> str:
+    """Error used when a node references a host that does not exist."""
+    return (
+        f"节点引用的 host id {host_id!r} 未在 [[cluster.hosts]] 中定义（{scope}），"
+        f"且该节点没有自己的 ssh_user。请修正 hosts 引用，或为该节点补充 ssh_user；"
+        f"安全要求参见 {SECURITY_GUIDE_PATH} 的「运行用户建议」。"
+    )
+
+
+def _require_table_list(value, key: str) -> List[dict]:
+    """Validate a TOML table array, treating an absent/None value as empty."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise PdConfigError(f"{key} 必须是 table 数组，实际是 {type(value).__name__}；请使用 [[...]] 语法。")
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise PdConfigError(f"{key} 第 {index} 项必须是 table，实际是 {type(item).__name__}。")
+    return value
+
+
+def _explicit_hosts_list(toml_data: dict) -> List[dict]:
+    """Return configured hosts after validating every explicitly provided source.
+
+    The legacy lookup order (``cluster.hosts`` → ``vllm_hosts`` → ``hosts``) uses
+    truthiness to pick the first populated source. Validating the raw values first
+    keeps a malformed explicit value (scalar or single table instead of a table array)
+    from being skipped as falsy and silently degrading to "no hosts".
+    """
+    cluster = toml_data.get("cluster")
+    if cluster is not None and not isinstance(cluster, dict):
+        raise PdConfigError("[cluster] 必须是 table 配置，不能是数组或标量。")
+    if isinstance(cluster, dict) and "hosts" in cluster:
+        _require_table_list(cluster["hosts"], "[[cluster.hosts]]")
+    if "vllm_hosts" in toml_data:
+        _require_table_list(toml_data["vllm_hosts"], "[[vllm_hosts]]")
+    if "hosts" in toml_data:
+        _require_table_list(toml_data["hosts"], "[[hosts]]")
+    return (cluster or {}).get("hosts", []) or toml_data.get("vllm_hosts", []) or toml_data.get("hosts", [])
+
+
+def _validate_deployment_structure(plugin_data: dict, hosts_list) -> None:
+    """Reject malformed deployment containers before the SSH user baseline.
+
+    A malformed structure used to escape ``_iter_deployment_nodes`` and fail later in
+    model construction, where non-strict loading silently degraded to the all-localhost
+    default cluster. Treat absent/None as empty, but any present non-table value is a
+    hard configuration error.
+    """
+    _require_table_list(hosts_list, "[[cluster.hosts]]")
+    _require_table_list(plugin_data.get("nodes"), "[[vllm_pd.nodes]]")
+    for group_key in ("prefill_groups", "decode_groups"):
+        groups = _require_table_list(plugin_data.get(group_key), f"[[vllm_pd.{group_key}]]")
+        for group_index, group in enumerate(groups, start=1):
+            _require_table_list(
+                group.get("nodes"),
+                f"[[vllm_pd.{group_key}]] 第 {group_index} 组的 nodes",
+            )
+    if "proxy" in plugin_data and not isinstance(plugin_data["proxy"], dict):
+        raise PdConfigError("[vllm_pd.proxy] 必须是 table，不能是数组或标量。")
+
+
+def _has_flat_proxy_node(plugin_data: dict) -> bool:
+    """Return True when the flat node pool already declares the proxy role.
+
+    In the flat-nodes style, ``[[vllm_pd.nodes]]`` entries carry ``role`` and
+    ``pd_cluster_simulator._apply_ep_split()`` promotes the ``role = "proxy"`` node to
+    ``config.proxy``. That config has no ``[vllm_pd.proxy]`` table by design, so the
+    placeholder warning would be a false positive.
+    """
+    return any(isinstance(node, dict) and node.get("role") == "proxy" for node in plugin_data.get("nodes") or [])
+
+
+def _iter_deployment_nodes(plugin_data: dict):
+    """Yield (scope, node-dict) for every configured deployment node/proxy.
+
+    Structure is validated by :func:`_validate_deployment_structure` first, so this
+    iterator never silently skips a malformed entry. A present but empty
+    ``[vllm_pd.proxy]`` table is still yielded so the required-user check rejects it.
+    """
+    for index, node in enumerate(plugin_data.get("nodes") or [], start=1):
+        yield f"[[vllm_pd.nodes]] 第 {index} 项", node
+    for group_key, role_label in (("prefill_groups", "P"), ("decode_groups", "D")):
+        for group_index, group in enumerate(plugin_data.get(group_key) or [], start=1):
+            for node_index, node in enumerate(group.get("nodes") or [], start=1):
+                yield (
+                    f"{role_label} 组 {group_index} 第 {node_index} 个节点（[[vllm_pd.{group_key}.nodes]]）",
+                    node,
+                )
+    if "proxy" in plugin_data:
+        yield "[vllm_pd.proxy]", plugin_data["proxy"]
+
+
+def _validate_ssh_users(
+    plugin_data: dict,
+    hosts_list,
+    *,
+    inherited: Optional[Set[int]] = None,
+    unresolved_refs: Optional[Dict[int, str]] = None,
+) -> None:
+    """Enforce the #676 baseline: every host/node/proxy must name an SSH user.
+
+    Explicit ``root`` is still accepted (privileged containers / test rigs) but
+    reported once with a pointer to SECURITY.md; missing or empty values raise
+    ``PdConfigError`` so the caller cannot silently fall back to either root or the
+    all-localhost default cluster.
+
+    ``inherited`` holds nodes whose SSH fields came from a host: their root status is
+    already reported through that host, so they are not counted again. An unresolved
+    ``hosts`` reference is reported as such instead of as a missing ``ssh_user``.
+    """
+    root_scopes: List[str] = []
+    for index, host in enumerate(hosts_list or [], start=1):
+        if not isinstance(host, dict):
+            continue
+        host_id = host.get("id")
+        scope = f"[[cluster.hosts]] 第 {index} 项" + (f"（id={host_id!r}）" if host_id else "")
+        if _normalized_ssh_user(host, scope=scope) == "root":
+            root_scopes.append(scope)
+    for scope, node in _iter_deployment_nodes(plugin_data):
+        unresolved = unresolved_refs.get(id(node)) if unresolved_refs else None
+        if unresolved is not None and not ssh_user_is_set(node.get("ssh_user")):
+            raise PdConfigError(_host_ref_error(unresolved, scope))
+        if _normalized_ssh_user(node, scope=scope) == "root":
+            if inherited is None or id(node) not in inherited:
+                root_scopes.append(scope)
+    if root_scopes:
+        preview = "、".join(root_scopes[:5])
+        more = f" 等 {len(root_scopes)} 处" if len(root_scopes) > 5 else ""
+        logger.warning(
+            f"检测到 ssh_user 显式配置为 'root'：{preview}{more}。root 权限过大，"
+            f"仅建议用于特权容器/测试场景；生产环境请改用非 root 普通用户，"
+            f"参见 {SECURITY_GUIDE_PATH} 的「运行用户建议」。"
+        )
+
+
+def _credential_hits(data: dict) -> Set[str]:
+    """Return credential-looking keys, case-insensitively, preserving their spelling."""
+    return {key for key in data if str(key).lower() in KNOWN_CREDENTIAL_KEYS}
+
+
+def _warn_credential_fields(plugin_data: dict, hosts_list) -> None:
+    """Warn once when credential-looking fields would be archived with the config."""
+    found: Set[str] = set()
+    for host in hosts_list or []:
+        found.update(_credential_hits(host))
+    for _, node in _iter_deployment_nodes(plugin_data):
+        found.update(_credential_hits(node))
+    if found:
+        logger.warning(credential_fields_warning(found))
+
+
 def _find_config_file() -> Path:
     """Resolve the config file: prefer -c (last toml_file), else plugin config.toml."""
     from optix.config.config import get_settings
@@ -209,7 +415,20 @@ def _find_config_file() -> Path:
 
 
 def load_pd_config(*, strict: bool = False) -> Optional[VLLMPDDisaggConfig]:
-    """Load the plugin config.toml, supporting both legacy format (inline host info) and new format ([[hosts]] reference)."""
+    """Load the plugin config.toml, supporting both legacy format (inline host info) and new format ([[hosts]] reference).
+
+    Raises:
+        PdConfigError: when a present ``[vllm_pd]`` deployment configuration cannot be
+            parsed, has an invalid container structure, or any host/node/proxy has a
+            missing or empty ``ssh_user``. These errors are never downgraded to the
+            all-localhost fallback, even with ``strict=False``: a deployment that cannot
+            be validated is unsafe to run silently (RFC #676 security baseline).
+
+        ``None`` is returned only when no deployment exists to validate: ``tomllib`` is
+        unavailable, the config file is missing, or the file has no ``[vllm_pd]`` key
+        (with ``strict=True`` that last case raises instead). An explicitly present but
+        empty or non-table ``[vllm_pd]`` value is a malformed configuration and raises.
+    """
     if tomllib is None:
         return None
 
@@ -222,49 +441,53 @@ def load_pd_config(*, strict: bool = False) -> Optional[VLLMPDDisaggConfig]:
         with open(config_file, "rb") as f:
             toml_data = tomllib.load(f)
 
-        plugin_data = toml_data.get("vllm_pd", {})
-        if not plugin_data:
+        if "vllm_pd" not in toml_data:
             if strict:
                 raise ValueError("Missing [vllm_pd] deployment configuration")
             return None
+        plugin_data = toml_data["vllm_pd"]
+        if not isinstance(plugin_data, dict):
+            raise PdConfigError("[vllm_pd] 必须是 table 配置。")
+        if not plugin_data:
+            raise PdConfigError("[vllm_pd] 配置节为空：请移除该节（表示不使用 PD 部署）或补充部署配置。")
 
         # Check whether a [[hosts]] section exists (new format)
         # The [[hosts]] section may be referenced under both the flat nodes style
         # and the legacy prefill_groups/decode_groups/proxy style; resolve hosts
         # references uniformly.
-        hosts_list = (
-            (toml_data.get("cluster") or {}).get("hosts", [])
-            or toml_data.get("vllm_hosts", [])
-            or toml_data.get("hosts", [])
-        )
+        hosts_list = _explicit_hosts_list(toml_data)
+        _validate_deployment_structure(plugin_data, hosts_list)
         if strict:
-            host_ids = {h.get("id") for h in hosts_list}
-            referenced = [*plugin_data.get("nodes", []), plugin_data.get("proxy", {})]
+            host_ids = {h.get("id") for h in hosts_list or []}
+            referenced = [*(plugin_data.get("nodes") or []), plugin_data.get("proxy") or {}]
             for node in referenced:
                 ref = node.get("hosts") or node.get("vllm_hosts")
                 if ref and ref not in host_ids:
                     raise ValueError(f"Unknown deployment host reference: {ref}")
-        if hosts_list:
-            hosts_map: Dict[str, HostConfig] = {}
-            for h in hosts_list:
-                hc = HostConfig(**h)
-                if hc.id:
-                    hosts_map[hc.id] = hc
+        hosts_map: Dict[str, HostConfig] = {}
+        for h in hosts_list or []:
+            hc = HostConfig(**h)
+            if hc.id:
+                hosts_map[hc.id] = hc
 
-            for node_data in plugin_data.get("nodes", []):
-                _resolve_host_ref(node_data, hosts_map)
+        # Resolve hosts references for every node/proxy. This also runs without a
+        # [[cluster.hosts]] section so a dangling reference is reported as such.
+        inherited: Set[int] = set()
+        unresolved_refs: Dict[int, str] = {}
 
-            for group in plugin_data.get("prefill_groups", []):
-                for node_data in group.get("nodes", []):
-                    _resolve_host_ref(node_data, hosts_map)
+        for node_data in plugin_data.get("nodes") or []:
+            _resolve_host_ref(node_data, hosts_map, unresolved_refs, inherited)
 
-            for group in plugin_data.get("decode_groups", []):
-                for node_data in group.get("nodes", []):
-                    _resolve_host_ref(node_data, hosts_map)
+        for group in plugin_data.get("prefill_groups") or []:
+            for node_data in group.get("nodes") or []:
+                _resolve_host_ref(node_data, hosts_map, unresolved_refs, inherited)
 
-            proxy_data = plugin_data.get("proxy", {})
-            if proxy_data:
-                _resolve_host_ref(proxy_data, hosts_map)
+        for group in plugin_data.get("decode_groups") or []:
+            for node_data in group.get("nodes") or []:
+                _resolve_host_ref(node_data, hosts_map, unresolved_refs, inherited)
+
+        if "proxy" in plugin_data:
+            _resolve_host_ref(plugin_data["proxy"], hosts_map, unresolved_refs, inherited)
 
         # Map environment variables to env_prefill/env_decode/env_proxy, supporting two formats:
         # 1. [[vllm_pd.env]] array format (each entry may carry a role: prefill/decode/proxy)
@@ -320,24 +543,33 @@ def load_pd_config(*, strict: bool = False) -> Optional[VLLMPDDisaggConfig]:
         # Legacy config.toml compatibility: nodes in prefill_groups/decode_groups and
         # proxy may use host/port (node) or host/proxy_port (proxy) field names; map
         # them uniformly to ClusterNodeConfig.ssh_ip/service_port.
-        for group in plugin_data.get("prefill_groups", []):
-            for node_data in group.get("nodes", []):
+        for node_data in plugin_data.get("nodes") or []:
+            _normalize_node_fields(node_data)
+        for group in plugin_data.get("prefill_groups") or []:
+            for node_data in group.get("nodes") or []:
                 _normalize_node_fields(node_data)
-        for group in plugin_data.get("decode_groups", []):
-            for node_data in group.get("nodes", []):
+        for group in plugin_data.get("decode_groups") or []:
+            for node_data in group.get("nodes") or []:
                 _normalize_node_fields(node_data)
-        proxy_data = plugin_data.get("proxy", {})
-        if proxy_data:
-            _normalize_proxy_fields(proxy_data)
+        if "proxy" in plugin_data:
+            _normalize_proxy_fields(plugin_data["proxy"])
+            _normalize_node_fields(plugin_data["proxy"])
+
+        # RFC #676: every host and node must name a non-privileged SSH user before
+        # the model is built. Missing/empty values raise PdConfigError (never fall
+        # back to root); explicit root is accepted with one aggregated warning.
+        _validate_ssh_users(plugin_data, hosts_list, inherited=inherited, unresolved_refs=unresolved_refs)
+        _warn_credential_fields(plugin_data, hosts_list)
+        if "proxy" not in plugin_data and not _has_flat_proxy_node(plugin_data):
+            logger.warning(proxy_omitted_warning())
 
         return VLLMPDDisaggConfig(**plugin_data)
 
+    except PdConfigError as e:
+        # Keep the actionable message, but name the file so multi-config setups can
+        # tell which deployment TOML needs the fix.
+        raise PdConfigError(f"PD 部署配置校验失败（{config_file}）：{e}") from e
     except Exception as e:
-        if strict:
-            raise ValueError(f"Invalid PD deployment configuration {config_file}: {e}") from e
-        logger.warning(
-            f"Failed to load plugin config from {config_file}: {e}. "
-            f"Falling back to default VLLMPDDisaggConfig (all hosts = localhost). "
-            f"Check that the config.toml TOML syntax is valid and all required fields are present."
-        )
-        return None
+        # Any present deployment config that fails to parse/build is a hard error:
+        # degrading to the all-localhost default would hide a broken deployment.
+        raise PdConfigError(f"PD 部署配置无法解析（{config_file}）：{e}") from e

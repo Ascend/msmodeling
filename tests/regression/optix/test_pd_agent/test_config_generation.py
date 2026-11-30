@@ -37,8 +37,8 @@ def experiment(tmp_path):
         "vllm": {"command": {"model": "/models/model", "served_model_name": "model"}},
         "vllm_pd": {
             "nodes": [
-                {"role": "prefill", "ssh_ip": "a", "gpu_ids": [0, 1]},
-                {"role": "decode", "ssh_ip": "b", "gpu_ids": [0, 1]},
+                {"role": "prefill", "ssh_ip": "a", "ssh_user": "worker", "gpu_ids": [0, 1]},
+                {"role": "decode", "ssh_ip": "b", "ssh_user": "worker", "gpu_ids": [0, 1]},
             ]
         },
     }
@@ -155,4 +155,16 @@ def test_agent_rejects_unknown_host_reference_with_strict_plugin_loader(tmp_path
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="Unknown deployment host reference"):
+        load_plugin_config(base)
+
+
+def test_agent_rejects_empty_proxy_table_base(tmp_path):
+    document = {
+        "vllm": {"command": {"model": "/models/model", "served_model_name": "model"}},
+        "vllm_pd": {"proxy": {}},
+    }
+    base = tmp_path / "empty-proxy.toml"
+    base.write_text(tomlkit.dumps(document), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="vllm_pd.proxy"):
         load_plugin_config(base)

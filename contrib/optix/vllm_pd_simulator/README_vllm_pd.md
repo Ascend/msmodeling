@@ -66,6 +66,8 @@
 在开始部署前，请逐项确认以下环境已就绪：
 
 - 各节点 SSH 服务已启动，且可从主节点连通
+- 已准备执行部署的**非 root 普通用户**并配置免密 SSH；配置中的 `ssh_user` 为必填项，示例里的
+  `<your-user>` 必须替换为实际用户（安全要求见 [SECURITY.md](../../../docs/zh/legal/SECURITY.md) 的「运行用户建议」）
 - 各节点已安装 NPU 驱动，CANN 环境已加载
 - 各节点已安装 vLLM 与 vllm-ascend，模型文件已就位
 - 主节点已安装 Python 3.10+ 与 fabric（>= 2.0）
@@ -160,7 +162,7 @@ PD 分离部署依赖两个 Proxy 负载均衡脚本（来自 [vllm-ascend](http
 id = "rank0"
 ssh_ip = "192.0.2.10"             # 容器的 SSH IP
 ssh_port = 22222                    # 容器的 SSH 端口
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "127.0.0.1"
 network_interface = "eth0"
 
@@ -168,7 +170,7 @@ network_interface = "eth0"
 id = "rank1"
 ssh_ip = "192.0.2.11"
 ssh_port = 22222
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "127.0.0.1"
 network_interface = "eth0"
 
@@ -232,7 +234,7 @@ service_port = 8000
 id = "rank0"
 ssh_ip = "192.0.2.10"             # 宿主机的 SSH IP
 ssh_port = 22                       # 宿主机的 SSH 端口
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "127.0.0.1"
 network_interface = "eth0"
 docker_container_id = "pd-container-0"   # 容器 ID 或名称
@@ -242,7 +244,7 @@ docker_use_sudo = false                  # docker 命令是否需要 sudo
 id = "rank1"
 ssh_ip = "192.0.2.11"
 ssh_port = 22
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "127.0.0.1"
 network_interface = "eth0"
 docker_container_id = "pd-container-1"
@@ -318,15 +320,43 @@ service_port = 8000
 | `id` | 是 | - | 主机唯一标识，供节点 `hosts` 字段引用 |
 | `ssh_ip` | 是 | `localhost` | SSH 连接 IP |
 | `ssh_port` | 是 | `22` | SSH 端口 |
-| `ssh_user` | 是 | `root` | SSH 用户名（需已配置互信免密登录） |
+| `ssh_user` | 是 | 必填 | SSH 用户名（须为非 root 普通用户，需已配置互信免密登录；显式配置 `root` 会告警） |
 | `docker_container_id` | 否 | - | Docker 容器 ID 或名称，填写后通过 `docker exec` 操作（场景2） |
 | `docker_use_sudo` | 否 | `false` | docker 命令是否需要 sudo |
 | `service_ip` | 否 | `ssh_ip` | vLLM 服务绑定 IP |
 | `network_interface` | 否 | `lo` | 网卡名，用于 HCCL 通信 |
 
 插件使用上述字段中显式配置的 SSH IP、端口和用户，默认不加载控制节点的 `~/.ssh/config` 或
-`/etc/ssh/ssh_config`，避免 `Match final all` 等控制节点配置影响多机 PD 拉起。不配置 `password` 时，仍可使用
-SSH agent 或标准默认密钥完成免密认证；`Host` 别名、`ProxyJump` 和自定义 `IdentityFile` 不会从 SSH config 中继承。
+`/etc/ssh/ssh_config`，避免 `Match final all` 等控制节点配置影响多机 PD 拉起。SSH 认证仅支持免密方式
+（SSH agent 或标准默认密钥）：插件不会把 `password`、`private_key` 等凭据字段用于认证；**请勿在配置中写入凭据**
+——这些未知字段不会被剔除，会随配置原文与运行归档 `deployment.json` 一并落盘。需提前把密钥加载到 SSH agent 或完成
+互信；`Host` 别名、`ProxyJump` 和自定义 `IdentityFile` 不会从 SSH config 中继承。
+
+#### SSH 用户安全基线（Issue #676）
+
+远程插件不得提供隐式 `root` 默认值，`vllm_pd` 按以下语义执行：
+
+- **显式配置的部署目标必填**：`[[cluster.hosts]]`、`[[vllm_pd.nodes]]`、P/D 组节点，以及**显式配置的**
+  `[vllm_pd.proxy]`，缺省、空串或仅空白 `ssh_user` 时在加载阶段直接失败，报错会提示使用非 root 普通用户、
+  指向 [安全声明](../../../docs/zh/legal/SECURITY.md) 的「运行用户建议」，并给出旧配置迁移方式；不会静默回退到
+  root，也不会回退为「全部 localhost」的默认集群。
+- **未配置 `[vllm_pd.proxy]` 键、且扁平节点池中也没有 `role = "proxy"` 节点时**：加载会使用 localhost 占位
+  proxy（`ssh_user` 为空），**不会在加载期失败**；该占位仅用于结构兼容，执行层会拒绝建立连接。实际 PD 部署请
+  显式配置 `[vllm_pd.proxy]` 与 `ssh_user`（或在 `[[vllm_pd.nodes]]` 中配置 `role = "proxy"` 节点），加载期也会
+  输出一次 warning 提示该占位语义。扁平节点风格中的 `role = "proxy"` 节点由 `_apply_ep_split()` 提升为
+  `config.proxy`，不会触发上述占位告警；其 `ssh_user` 按扁平节点规则必填。**显式的空 `[vllm_pd.proxy]` 表视为
+  已配置**，缺少 `ssh_user` 时会按必填校验失败。
+- **结构非法同样失败**：`[[cluster.hosts]]`、`[[vllm_pd.nodes]]`、`prefill_groups`/`decode_groups` 必须是 table
+  数组；解析、结构或模型构建失败均抛 `PdConfigError`，`strict=False` 也不再回退「全部 localhost」的默认集群。
+- **凭据字段不参与认证**：检测到 `password`、`private_key` 等已知凭据字段（**大小写不敏感**）时加载期输出一次
+  warning；这些字段不会被剔除，会随配置原文与 `deployment.json` 落盘，请勿写入（字段拒绝/归档脱敏由 #604 统一处理）。
+- **显式 `root` 允许但告警**：为保留特权容器/测试场景，显式写 `ssh_user = "root"` 仍可加载，但会输出一次
+  warning；生产环境请改用普通用户。
+- **旧配置迁移**：旧内联节点的 `user_name` 仍会自动映射为 `ssh_user`（触发弃用告警）；使用
+  `[[cluster.hosts]]` 的配置需为每个 host 补充 `ssh_user`。依赖旧默认值、未填写 `ssh_user` 的配置需要补齐
+  用户名；显式配置 `ssh_user = "root"` 仍可加载，但会产生告警。
+- **执行层兜底**：即使绕过配置加载直接构造节点，未配置用户名时 `SshRemote` 会拒绝建立连接，而不是猜测
+  root 或当前系统用户。
 
 ### 节点段 `[[vllm_pd.prefill_groups.nodes]]` / `[[vllm_pd.decode_groups.nodes]]`
 
@@ -494,6 +524,10 @@ ms_serviceparam_optimizer optimizer -e vllm_pd -b evalscopeperf
 **config.toml 加载失败**
 
 插件优先读取优化器主配置 `model_eval_state.toml` 的 `[plugins.optimizer.vllm_pd]` 节，其次读插件本地 `config.toml`。确认至少有一个配置正确。
+
+若报错指向 `ssh_user` 缺失或为空，说明配置未通过 SSH 用户安全基线校验（插件不会回退到 `root` 或默认
+localhost 集群）：按提示为每个 `[[cluster.hosts]]` 补充非 root 普通用户，或把旧内联节点的 `user_name` 迁移为
+`ssh_user`。显式写 `root` 可以加载，但会输出告警。
 
 **ais_bench model 选择错误导致 tpot 指标缺失**
 

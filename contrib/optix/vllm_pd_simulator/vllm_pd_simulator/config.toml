@@ -8,13 +8,16 @@
 # ======================== 共享主机信息 ========================
 # [[cluster.hosts]] 定义集群中所有可用的主机节点。
 # node/proxy 通过 hosts = "id" 引用此处定义的主机；不再在两处重复定义。
+# ssh_user 为必填项：请填写执行部署的非 root 普通用户（需已配置免密 SSH），
+# 不要把示例占位符 "<your-user>" 直接用于运行；显式配置 root 会触发告警。
+# 参见 docs/zh/legal/SECURITY.md 的「运行用户建议」。
 # ---------------------------------------------------------------------------
 
 [[cluster.hosts]]
 id = "rank0"                              # 主机唯一标识，供 hosts 字段引用
 ssh_ip = "10.246.63.26"                   # SSH 连接 IP
 ssh_port = 30774                          # SSH 端口
-ssh_user = "root"                         # SSH 用户名
+ssh_user = "<your-user>"                  # SSH 用户名（必填，非 root 普通用户）
 service_ip = "127.0.0.1"                  # 服务绑定 IP（vLLM 对外服务地址）
 network_interface = "eth0"                # 网络接口名（用于 HCCL 通信）
 
@@ -22,7 +25,7 @@ network_interface = "eth0"                # 网络接口名（用于 HCCL 通信
 id = "rank1"
 ssh_ip = "10.246.63.26"
 ssh_port = 30775
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "127.0.0.1"
 network_interface = "eth0"
 
@@ -30,7 +33,7 @@ network_interface = "eth0"
 id = "rank2"
 ssh_ip = "10.246.63.26"
 ssh_port = 30775
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "127.0.0.1"
 network_interface = "eth0"
 
@@ -38,7 +41,7 @@ network_interface = "eth0"
 id = "rank3"
 ssh_ip = "10.246.63.26"
 ssh_port = 30775
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "127.0.0.1"
 network_interface = "eth0"
 
@@ -46,7 +49,7 @@ network_interface = "eth0"
 id = "26-30859"
 ssh_ip = "10.246.63.26"
 ssh_port = 30859
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "192.168.82.110"
 network_interface = "lo"
 
@@ -54,7 +57,7 @@ network_interface = "lo"
 id = "28-30118"
 ssh_ip = "10.246.63.28"
 ssh_port = 30118
-ssh_user = "root"
+ssh_user = "<your-user>"
 service_ip = "192.168.191.120"
 network_interface = "lo"
 
