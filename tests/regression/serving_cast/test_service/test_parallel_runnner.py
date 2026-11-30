@@ -105,6 +105,33 @@ class TestTaskRunner(unittest.TestCase):
             self.assertEqual(config.ep_size, 4)
             self.assertEqual(config.moe_dp_size, 1)
 
+    def test_prefill_dspark_candidate_disables_adaptive_verification(self):
+        """Prefill candidates stay on the standard path while decode keeps adaptive."""
+        self.args.num_devices = 1
+        self.args.tp_sizes = [1]
+        self.args.ep_sizes = [1]
+        self.args.moe_dp_sizes = [1]
+        self.args.speculative_method = "dspark"
+        self.args.num_speculative_tokens = 3
+        self.args.draft_block_size = 4
+        self.args.num_mtp_token_sizes = [3]
+        self.args.dspark_adaptive_verification = True
+        self.args.dspark_acceptance_rates = [0.9, 0.8, 0.7]
+
+        task_runner = ParallelRunner(self.args)
+
+        prefill = list(task_runner._get_user_config(is_prefill=True))
+        self.assertTrue(prefill)
+        for config in prefill:
+            self.assertFalse(config.dspark_adaptive_verification)
+            self.assertEqual(config.num_speculative_tokens, 0)
+
+        decode = list(task_runner._get_user_config(is_prefill=False))
+        self.assertTrue(decode)
+        for config in decode:
+            self.assertTrue(config.dspark_adaptive_verification)
+            self.assertEqual(config.num_speculative_tokens, 3)
+
     def test_optimizer_data_loads_length_distribution_from_input_length_file(self):
         self.args.input_length = "serving_cast/example/length_distribution.yaml"
 

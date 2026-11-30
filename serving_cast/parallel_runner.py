@@ -748,6 +748,13 @@ class ParallelRunner:
             else:
                 tmp_user_input.num_mtp_tokens = num_mtp_tokens
                 tmp_user_input.speculative_method = None
+            if is_prefill:
+                # PD-disaggregated Prefill stays on the standard path (no adaptive
+                # verification). The Prefill search slot above is forced to N=0 for
+                # every method, so a copied adaptive flag would later construct an
+                # AcceptanceProfile with draft_block_size() - 1 == -1 and crash the
+                # worker. Decode candidates keep the flag and the searched N.
+                tmp_user_input.dspark_adaptive_verification = False
             # Give the legacy PP=1 path the same typed candidate context as the
             # PP search path. OptimizerSummary must not infer these columns from
             # display text or from attributes that OptimizerData never owns.
