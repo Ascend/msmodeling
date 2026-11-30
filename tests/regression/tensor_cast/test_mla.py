@@ -31,6 +31,7 @@ from tensor_cast.layers.mla import (
     DeepseekSparseAttentionIndexer,
     MultiheadLatentAttentionTensorCast,
 )
+from tensor_cast.layers.parallel_linear import InvalidHeadParallelismError
 from tensor_cast.layers.quant_linear import TensorCastQuantLinear
 from tensor_cast.model_config import LinearQuantConfig, MlaConfig, QuantConfig
 from tensor_cast.parallel_group import ParallelGroup
@@ -120,6 +121,31 @@ class TestMlaIndexerCacheHooks(unittest.TestCase):
         self.assertEqual(wrapper._num_heads_per_rank, num_heads)
         self.assertEqual(wrapper.W_UV.shape, torch.Size([num_heads, kv_lora_rank, v_head]))
         self.assertEqual(wrapper.W_UK_T.shape, torch.Size([num_heads, qk_nope, kv_lora_rank]))
+
+    def test_tp_size_not_dividing_heads_raises_invalid_head_parallelism(self):
+        """Kimi-K3 has 96 heads and cannot be sharded over tp_size=64 (issue #690).
+
+        Raising the typed error lets ParallelRunner skip this candidate instead of
+        aborting the whole device-count budget on an AssertionError.
+        """
+        num_heads = 96
+        kv_lora_rank = 512
+        qk_nope = 32
+        v_head = 16
+        kv_b_proj = nn.Linear(kv_lora_rank, num_heads * (qk_nope + v_head), bias=False)
+        inner = nn.Module()
+        inner.num_heads = num_heads
+        inner.kv_lora_rank = kv_lora_rank
+        inner.qk_nope_head_dim = qk_nope
+        inner.v_head_dim = v_head
+        inner.kv_b_proj = kv_b_proj
+
+        with self.assertRaises(InvalidHeadParallelismError):
+            MultiheadLatentAttentionTensorCast(
+                MlaConfig(module_name="FakeMla"),
+                inner,
+                ParallelGroup(rank=0, rank_groups=[list(range(64))], global_world_size=64),
+            )
 
     def test_dsa_cp_keeps_selected_linears_unquantized(self):
         inner = nn.Module()
