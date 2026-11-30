@@ -308,6 +308,92 @@ class TestExtrapolateAggDisagg(unittest.TestCase):
         row = rows[0]
         self.assertEqual(row["per_replica_gpus"], 8)
 
+    def test_disagg_prefill_no_concurrency_fallback_uses_input_length(self):
+        # Issue #693: prefill token/s counts the full prompt, so the
+        # no-concurrency fallback must divide by input_length (steady-state
+        # basis, same as _steady_pp_prefill_request_qps), not output_length.
+        row = _disagg_prefill_row(
+            token_s=40000.0,
+            ttft=500.0,
+            concurrency=None,
+            dp_size=1,
+            num_devices=8,
+            pp_size=2,
+        )
+        row["input_length"] = 1024
+        df = pd.DataFrame([row])
+        rows = self.planner._extrapolate_agg_disagg(df, output_length=512)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["per_replica_qps"], 40000.0 / 1024.0, places=6)
+        self.assertEqual(rows[0]["replicas_needed"], 3)
+        self.assertEqual(rows[0]["total_gpus"], 24)
+
+    def test_disagg_prefill_no_concurrency_no_input_length_skips_with_warning(self):
+        # No usable input_length (effective_input_length does not count: it is
+        # only the cache-miss compute length) -> skip loudly instead of
+        # silently borrowing the decode formula.
+        row = _disagg_prefill_row(
+            token_s=40000.0,
+            ttft=500.0,
+            concurrency=None,
+            dp_size=1,
+            num_devices=8,
+        )
+        df = pd.DataFrame([row])
+        with self.assertLogs("serving_cast.service.capacity_planner", level="WARNING") as captured:
+            rows = self.planner._extrapolate_agg_disagg(df, output_length=512)
+        self.assertEqual(rows, [])
+        self.assertTrue(
+            any("input_length" in message for message in captured.output),
+            captured.output,
+        )
+
+    def test_disagg_decode_no_concurrency_fallback_keeps_output_length(self):
+        # Decode rows keep token/s / output_length in the fallback (issue #693
+        # only changes the prefill basis).
+        row = _disagg_decode_row(
+            token_s=5000.0,
+            tpot=20.0,
+            concurrency=None,
+            dp_size=1,
+            num_devices=8,
+        )
+        df = pd.DataFrame([row])
+        rows = self.planner._extrapolate_agg_disagg(df, output_length=512)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["per_replica_qps"], 5000.0 / 512.0, places=6)
+
+    def test_agg_no_concurrency_zero_tpot_keeps_output_length(self):
+        # agg_throughput_optimizer reports tpot = 0.0 when output_length <= 1,
+        # while keeping ttft valid. Such aggregation rows fall into the
+        # concurrency-less fallback and must NOT be treated as prefill: a zero
+        # tpot is present, not missing (review on issue #693).
+        row = _agg_row(token_s=512.0, ttft=300.0, concurrency=None, dp_size=1, num_devices=8)
+        row["tpot"] = 0.0
+        row["input_length"] = 1024
+        df = pd.DataFrame([row])
+        rows = self.planner._extrapolate_agg_disagg(df, output_length=1)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["per_replica_qps"], 512.0 / 1.0, places=6)
+
+    def test_disagg_prefill_no_concurrency_missing_ttft_still_uses_input_length(self):
+        # disagg_throughput_optimizer leaves ttft = None when the request-level
+        # TTFT estimate is unavailable while tpot stays None. That prefill row
+        # must still divide by input_length, not silently borrow the decode
+        # formula via the ttft precondition (review on issue #693).
+        row = _disagg_prefill_row(
+            token_s=40000.0,
+            ttft=None,
+            concurrency=None,
+            dp_size=1,
+            num_devices=8,
+        )
+        row["input_length"] = 1024
+        df = pd.DataFrame([row])
+        rows = self.planner._extrapolate_agg_disagg(df, output_length=512)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["per_replica_qps"], 40000.0 / 1024.0, places=6)
+
 
 class TestExtrapolatePDRatio(unittest.TestCase):
     """Test Phase 2 extrapolation for PD ratio mode."""

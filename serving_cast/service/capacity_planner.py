@@ -45,7 +45,7 @@ import pandas as pd
 
 from serving_cast.service.optimizer_summary import (
     _compute_disagg_request_qps,
-    compute_request_qps,
+    _positive_float,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,6 +101,43 @@ class CapacityPlanResult:
     best_config: dict = field(default_factory=dict)
     scaling_table: list[dict] = field(default_factory=list)
     pd_ratio_info: Optional[dict] = None
+
+
+def _fallback_request_qps(row: pd.Series, token_s: float, output_length: int) -> Optional[float]:
+    """Request QPS for rows where the concurrency-based path is unavailable.
+
+    The phase is decided by whether ``tpot`` is *present*, not by whether it is
+    positive: aggregation rows are identified by having both ttft and tpot
+    valid, and ``agg_throughput_optimizer`` reports ``tpot = 0.0`` when
+    ``output_length <= 1``. Treating a zero tpot as "missing" would classify
+    those aggregation rows as prefill and shrink their QPS by
+    ``input_length / output_length``.
+
+    Prefill rows (no ``tpot`` column value) count the full prompt in their
+    token/s numerator, so the steady-state request QPS divides by
+    ``input_length`` — the same basis as ``_steady_pp_prefill_request_qps``
+    (issue #693): dividing by ``output_length`` would overstate request QPS by
+    ``input_length / output_length`` and under-provision prefill replicas.
+    ``effective_input_length`` is deliberately NOT substituted when missing:
+    it is only the cache-miss compute length, so dividing by it would repeat
+    the over-statement under prefix cache. Prefill rows without a usable
+    ``input_length`` are skipped with a warning instead of silently borrowing
+    the decode formula. Decode and aggregation rows keep
+    ``token/s / output_length``.
+    """
+    tpot = pd.to_numeric(row.get("tpot"), errors="coerce")
+    if not pd.isna(tpot):
+        if output_length <= 0:
+            return None
+        return float(token_s) / float(output_length)
+    input_length = _positive_float(row.get("input_length"))
+    if input_length is None:
+        logger.warning(
+            "Skipping config %s: prefill QPS fallback requires input_length (concurrency missing).",
+            row.get("parallel", ""),
+        )
+        return None
+    return float(token_s) / input_length
 
 
 class CapacityPlanner:
@@ -391,9 +428,11 @@ class CapacityPlanner:
             )
             if total_req_qps is None:
                 token_s = pd.to_numeric(row.get("token/s"), errors="coerce")
-                if pd.isna(token_s) or token_s <= 0 or output_length <= 0:
+                if pd.isna(token_s) or token_s <= 0:
                     continue
-                total_req_qps = compute_request_qps(float(token_s), output_length)
+                total_req_qps = _fallback_request_qps(row, float(token_s), output_length)
+                if total_req_qps is None:
+                    continue
 
             if replication_unit == "instance":
                 per_replica_req_qps = total_req_qps
