@@ -141,6 +141,9 @@ def main():
     logger.info("Initializing user configuration...")
     user_input = UserInputConfig.from_args(args)
     logger.debug("User configuration initialized: %s", user_input)
+    # Mirror the runtime knobs onto the global config before ModelRunner is
+    # built (same contract as serving_cast.parallel_runner._submit_task).
+    user_input.apply_moe_comm_config()
 
     # Load fusion plugin(s) into the global tables before ModelRunner is built,
     # so Phase 3 picks them up at compile time. Additive hook (RFC §3.3a):

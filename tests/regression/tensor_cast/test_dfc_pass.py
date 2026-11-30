@@ -136,6 +136,79 @@ class DfcPassTestMixin:
         )
         self._assert_no_dfc_residual_ops(result["table_result"])
 
+    def test_dfc_dsv3_ep_allgather_fast_path_bills_communication(self):
+        """Fast-path integration: real module -> DFC pass -> non-zero EP comm.
+
+        Regression for the round-3 P1 (zhenghaojie, PR #1167): with
+        ``moe_allgather_token_threshold`` > 0 the fast path removed the
+        all_to_all pair, so ``_resolve_dfc_variant`` used to find no
+        all_to_all node and silently degrade to ``rank_group=[0]``,
+        collapsing the whole EP communication charge to zero. This runs
+        the real DSv3 EP module through the DFC pass and asserts the fused
+        node bills a non-zero communication component.
+        """
+        apply_compilation_config(["enable_dispatch_ffn_combine"])
+        user_input = UserInputConfig(
+            device="ATLAS_800_A3_752T_128G_DIE",
+            model_id="deepseek-ai/DeepSeek-V3",
+            num_queries=8,
+            query_len=1,
+            context_length=4096,
+            do_compile=True,
+            allow_graph_break=True,
+            world_size=16,
+            tp_size=8,
+            dp_size=2,
+            ep_size=16,
+            quantize_linear_action=QuantizeLinearAction.W8A8_STATIC,
+            enable_dispatch_ffn_combine=True,
+            moe_allgather_token_threshold=4,
+            dump_op_bound_results=True,
+        )
+        model_runner = ModelRunner(user_input)
+        result = model_runner.run_inference(generate_inputs_func=generate_inputs)
+        if isinstance(result, ModelRunnerMetrics):
+            result = asdict(result)
+
+        # The DFC fusion consumed the fast-path graph: the fused node is
+        # present and neither the replaced all_to_all pair nor a standalone
+        # moe_allgather_comm node remains.
+        self.assertIn("tensor_cast.dispatch_ffn_combine", result["table_result"])
+        self.assertNotIn("tensor_cast.moe_allgather_comm.default", result["table_result"])
+        self.assertNotIn("tensor_cast.all_to_all.default", result["table_result"])
+
+        # With the real EP rank_group the estimator reaches the
+        # moe_allgather branch (comm_mode == "moe_allgather",
+        # comm_time_s > 0). A degraded rank_group=[0] would collapse the EP
+        # comm block and render every communication cell "0.00%".
+        table_lines = result["table_result"].splitlines()
+        dfc_rows = [line for line in table_lines if "dispatch_ffn_combine" in line]
+        self.assertTrue(dfc_rows, "DFC rows missing from op-bound table")
+        self.assertTrue(
+            any(line for line in table_lines if "comm %" in line),
+            "op-bound table lacks the comm % column; dump_op_bound_results ignored?",
+        )
+        for row in dfc_rows:
+            comm_ratio = self._extract_comm_percent(row)
+            self.assertGreater(
+                comm_ratio,
+                0.0,
+                f"DFC row bills zero communication (rank_group degradation?): {row}",
+            )
+
+    @staticmethod
+    def _extract_comm_percent(row: str) -> float:
+        """Extract the analytic comm % cell from an op-bound table row.
+
+        Column order per ``runtime._average_table_headers`` with
+        ``dump_op_bound_results=True`` and a single analytic model:
+        memory %, comm %, mma %, gp %.
+        """
+        percent_cells = [token for token in row.split() if token.endswith("%")]
+        if len(percent_cells) < 2:
+            return 0.0
+        return float(percent_cells[1].rstrip("%"))
+
     def test_dfc_output_shape_matches_baseline(self):
         """Verify that the DFC output shape is consistent with the unpermute_tokens baseline (Qwen3 non-EP)"""
         model_id = "Qwen/Qwen3-235B-A22B"
@@ -424,3 +497,63 @@ class DfcPassUnitTestCase(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Unexpected argument count"):
             DispatchFFNCombinePass()._extract_grouped_gmm_args(grouped_gmm)
+
+    def test_resolve_dfc_variant_reads_rank_from_moe_allgather_comm(self):
+        """The moe_allgather_token_threshold fast path (issue #660) has no
+        all_to_all in the region; the rank/rank_group must come from the
+        moe_allgather_comm node, not silently degrade to the non-EP
+        rank=0/[0] fallback that zeroes the EP communication billing.
+        """
+        graph = fx.Graph()
+
+        x = graph.placeholder("x")
+        expert_indices = graph.placeholder("expert_indices")
+        rank = graph.placeholder("rank")
+        rank_group = graph.placeholder("rank_group")
+
+        routed = graph.call_function(torch.ops.tensor_cast.init_routing_v2.default, args=(x, expert_indices))
+        # Fast path dispatch: moe_allgather_comm(routed, x, out_rows, rank, group)
+        dispatched = graph.call_function(
+            torch.ops.tensor_cast.moe_allgather_comm.default,
+            args=(routed, x, 8, rank, rank_group),
+        )
+
+        def add_quant_linear(name, activation):
+            w = graph.placeholder(f"{name}_w")
+            w_scale = graph.placeholder(f"{name}_w_scale")
+            w_offset = graph.placeholder(f"{name}_w_offset")
+            x_scale = graph.placeholder(f"{name}_x_scale")
+            x_offset = graph.placeholder(f"{name}_x_offset")
+            bias = graph.placeholder(f"{name}_bias")
+            return graph.call_function(
+                torch.ops.tensor_cast.static_quant_linear.default,
+                args=(activation, w, w_scale, w_offset, x_scale, x_offset, bias, torch.bfloat16),
+            )
+
+        gate_up = add_quant_linear("gate_up", dispatched)
+        split = graph.call_function(torch.ops.aten.split_with_sizes.default, args=(gate_up, [4, 4], 1))
+        gate = graph.call_function(operator.getitem, args=(split, 0))
+        up = graph.call_function(operator.getitem, args=(split, 1))
+        swiglu = graph.call_function(torch.ops.tensor_cast.swiglu.default, args=(gate, up))
+        down = add_quant_linear("down", swiglu)
+
+        # Fast path combine: moe_allgather_comm(down, down, local_rows, rank, group)
+        combined = graph.call_function(
+            torch.ops.tensor_cast.moe_allgather_comm.default,
+            args=(down, down, 4, rank, rank_group),
+        )
+        unpermuted = graph.call_function(
+            torch.ops.tensor_cast.unpermute_tokens.default,
+            args=(combined, expert_indices),
+        )
+        graph.output(unpermuted)
+
+        gm = fx.GraphModule(torch.nn.Module(), graph)
+        region_nodes = {node for node in gm.graph.nodes if node.op != "output"}
+
+        result = DispatchFFNCombinePass()._resolve_dfc_variant(region_nodes)
+
+        self.assertIsNotNone(result)
+        _, _, _, resolved_rank, resolved_rank_group = result
+        self.assertIs(resolved_rank, rank)
+        self.assertIs(resolved_rank_group, rank_group)

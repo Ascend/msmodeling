@@ -24,6 +24,7 @@ from typing import Callable, List, Optional, Tuple
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from .. import config as tensor_cast_config  # noqa: F401
 from .. import ops  # noqa: F401
 from ..device import DeviceProfile, require_hif8_support
 from ..ops.mla import local_mla_phase_token_counts
@@ -3047,6 +3048,37 @@ def _estimate_collective_comm(op_invoke_info: OpInvokeInfo, device_profile: Devi
     return result
 
 
+@register_op_estimator(torch.ops.tensor_cast.moe_allgather_comm.default, None)
+def _estimate_moe_allgather_comm(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
+) -> PerformanceModel.Result:
+    """Bill the moe_allgather_token_threshold fast path (issue #660).
+
+    The op itself is shape-only; its communication charge is a single
+    AllGather of ``payload``, dispatched through the shared collective
+    estimator so topology/algorithm selection and the comm static cost stay
+    identical to a plain all_gather. The payload mirrors the two call sites
+    in moe_layer: dispatch gathers the original tokens (local_tokens x
+    hidden), while combine gathers this rank's full local-expert output
+    rows. Statistics are tagged ``moe_allgather.*`` so traces distinguish
+    the fast path from a plain all_gather node.
+    """
+    payload = op_invoke_info.args[1]
+    rank = op_invoke_info.args[3]
+    rank_group = op_invoke_info.args[4]
+    gather_info = OpInvokeInfo(
+        torch.ops.tensor_cast.all_gather.default,
+        (payload, 0, rank, rank_group),
+        None,
+        payload,
+    )
+    gather_result = _estimate_collective_comm(gather_info, device_profile)
+    return PerformanceModel.Result(
+        execution_time_s=gather_result.execution_time_s,
+        statistics=_tag_statistics(gather_result.statistics, "moe_allgather"),
+    )
+
+
 def _get_p2p_topology_idx(device_profile: DeviceProfile, ranks: List[int]) -> int:
     comm_grid = device_profile.comm_grid
     grid_shape = comm_grid.grid.shape
@@ -3600,6 +3632,7 @@ def _estimate_dfc_common(
     # Comm runs on the ROUTED tensor (after init_routing_v2), not pre-routing x.
     # Routed tensor shape = (M_total, hidden_size) where M_total = bs*seq*top_k.
     comm_time_s = 0.0
+    comm_mode = "all_to_all"
     ep_size = len(rank_group) if isinstance(rank_group, (list, tuple)) else 1
     if ep_size > 1 and M_total > 0:
         tokens_per_rank = max(1, M_total // ep_size)
@@ -3610,14 +3643,45 @@ def _estimate_dfc_common(
         # comm_dtype parameter to _estimate_dfc_common.
         routed_x = torch.empty((M_total, hidden_size), dtype=weight_dtype, device="meta")
 
-        comm_info = OpInvokeInfo(
-            torch.ops.tensor_cast.all_to_all.default,
-            (routed_x, split_sizes, split_sizes, rank, rank_group),
-            None,
-            routed_x,
-        )
-        one_a2a_result = _estimate_collective_comm(comm_info, device_profile)
-        comm_time_s = 2 * one_a2a_result.execution_time_s
+        # vLLM-Ascend moe_allgather_token_threshold: small batches swap the
+        # per-pair all_to_all for a single aggregated AllGather per direction
+        # (small messages are latency dominated). Mirrors the moe_layer fast
+        # path: the dispatch AllGather carries the ORIGINAL tokens (x,
+        # pre-routing), while the combine AllGather carries this rank's
+        # local-expert outputs (local_tokens * top_k rows) — same payload
+        # semantics as the graph-level moe_allgather_comm call sites.
+        threshold = int(getattr(tensor_cast_config.moe_comm, "allgather_token_threshold", 0) or 0)
+        local_tokens = x.numel() // x.shape[-1] if x is not None and x.dim() > 0 else 0
+        top_k = max(1, M_total // max(1, local_tokens))
+        if threshold > 0 and local_tokens <= threshold:
+            dispatch_payload = torch.empty((local_tokens, hidden_size), dtype=x.dtype, device="meta")
+            combine_payload = torch.empty((local_tokens * top_k, hidden_size), dtype=x.dtype, device="meta")
+            dispatch_info = OpInvokeInfo(
+                torch.ops.tensor_cast.all_gather.default,
+                (dispatch_payload, 0, rank, rank_group),
+                None,
+                dispatch_payload,
+            )
+            combine_info = OpInvokeInfo(
+                torch.ops.tensor_cast.all_gather.default,
+                (combine_payload, 0, rank, rank_group),
+                None,
+                combine_payload,
+            )
+            comm_time_s = (
+                _estimate_collective_comm(dispatch_info, device_profile).execution_time_s
+                + _estimate_collective_comm(combine_info, device_profile).execution_time_s
+            )
+            comm_mode = "moe_allgather"
+        else:
+            comm_info = OpInvokeInfo(
+                torch.ops.tensor_cast.all_to_all.default,
+                (routed_x, split_sizes, split_sizes, rank, rank_group),
+                None,
+                routed_x,
+            )
+            one_a2a_result = _estimate_collective_comm(comm_info, device_profile)
+            comm_time_s = 2 * one_a2a_result.execution_time_s
 
     # --- Combine: max(compute, memory) + comm ---
     # Spec formula: T_dfc = max(T_compute, T_memory) + T_comm
@@ -3628,7 +3692,8 @@ def _estimate_dfc_common(
     result = PerformanceModel.Result(
         execution_time_s=total_time_s,
         statistics={
-            "overlap_model": "max(gmm1+gmm2, memory) + 2*all_to_all",
+            "overlap_model": f"max(gmm1+gmm2, memory) + 2*{comm_mode}",
+            "comm_mode": comm_mode,
             "gmm1_compute_s": gmm1_compute_s,
             "gmm2_compute_s": gmm2_compute_s,
             StatsKey.COMPUTE: total_compute_s,

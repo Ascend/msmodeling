@@ -1063,3 +1063,343 @@ def test_ascend_w8a8_dispatch_has_three_collectives_and_fused_requant(per_token)
 @pytest.mark.parametrize("enabled,ep_size", [(False, 2), (True, 1)])
 def test_quantized_ep_dispatch_is_opt_in_and_requires_expert_parallel(enabled, ep_size):
     assert not _w8a8_dispatch_fixture(enabled, ep_size)._quantized_dispatch_experts
+
+
+def _plain_ep_moe_fixture(ep_size=2, real_experts=False, hidden=16):
+    from tensor_cast.parallel_group import ParallelGroup
+
+    if real_experts:
+        # A real expert GEMM keeps expert compute in the graph, so compile-mode
+        # regressions can assert the pass pipeline does not erase the expert
+        # charge (PR #1167 review: identity experts cannot guard that).
+        class Expert(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = torch.nn.Linear(hidden, hidden, bias=False, device="meta", dtype=torch.bfloat16)
+
+            def forward(self, x):
+                return self.proj(x)
+
+    else:
+
+        class Expert(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+    experts = torch.nn.ModuleList(Expert() for _ in range(4))
+    return FusedMoETensorCast(
+        MoEConfig(module_name="mlp"),
+        experts,
+        None,
+        None,
+        2,
+        ep_group=ParallelGroup(0, [list(range(ep_size))], ep_size),
+    )
+
+
+@pytest.mark.parametrize(
+    "threshold,tokens,expect_comm,expect_a2a",
+    [
+        (4, 4, 2, 0),  # at or below threshold -> one moe_allgather_comm per dispatch/combine direction
+        (4, 64, 0, 2),  # above threshold -> plain all_to_all
+        (0, 4, 0, 2),  # disabled -> plain all_to_all even for tiny batches
+        (3, 3, 2, 0),  # boundary: tokens == threshold -> fast path
+    ],
+)
+def test_moe_small_batch_allgather_switch(threshold, tokens, expect_comm, expect_a2a):
+    """Below moe_allgather_token_threshold, dispatch/combine route via the
+    dedicated moe_allgather_comm billing op (issue #660).
+    """
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from tensor_cast import config as tensor_cast_config
+
+    module = _plain_ep_moe_fixture(ep_size=2)
+    x = torch.empty(tokens, 16, device="meta", dtype=torch.bfloat16)
+    indices = torch.empty(tokens, 2, device="meta", dtype=torch.int32)
+    weights = torch.empty(tokens, 2, device="meta", dtype=torch.float32)
+
+    old = tensor_cast_config.moe_comm.allgather_token_threshold
+    tensor_cast_config.moe_comm.allgather_token_threshold = threshold
+    try:
+        graph = make_fx(module)(x, indices, weights)
+    finally:
+        tensor_cast_config.moe_comm.allgather_token_threshold = old
+
+    output = next(node for node in graph.graph.nodes if node.op == "output")
+    assert output.args[0].meta["val"].shape == x.shape
+
+    a2a_nodes = [n for n in graph.graph.nodes if n.target == torch.ops.tensor_cast.all_to_all.default]
+    comm_nodes = [n for n in graph.graph.nodes if n.target == torch.ops.tensor_cast.moe_allgather_comm.default]
+    assert len(comm_nodes) == expect_comm
+    assert len(a2a_nodes) == expect_a2a
+
+
+def test_moe_allgather_comm_keeps_routing_and_expert_shapes():
+    """The fast path must not DCE the routing op nor disturb expert-compute
+    shapes: init_routing_v2 feeds the billing op, whose output keeps the
+    routed row budget (compile-mode regression for issue #660).
+    """
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from tensor_cast import config as tensor_cast_config
+
+    module = _plain_ep_moe_fixture(ep_size=2)
+    tokens, hidden, top_k = 4, 16, 2
+    x = torch.empty(tokens, hidden, device="meta", dtype=torch.bfloat16)
+    indices = torch.empty(tokens, top_k, device="meta", dtype=torch.int32)
+    weights = torch.empty(tokens, top_k, device="meta", dtype=torch.float32)
+
+    old = tensor_cast_config.moe_comm.allgather_token_threshold
+    tensor_cast_config.moe_comm.allgather_token_threshold = tokens
+    try:
+        graph = make_fx(module)(x, indices, weights)
+    finally:
+        tensor_cast_config.moe_comm.allgather_token_threshold = old
+
+    routing_nodes = [n for n in graph.graph.nodes if n.target == torch.ops.tensor_cast.init_routing_v2.default]
+    assert len(routing_nodes) == 1, "fast path must keep the routing op for its compute charge"
+
+    comm_nodes = [n for n in graph.graph.nodes if n.target == torch.ops.tensor_cast.moe_allgather_comm.default]
+    assert len(comm_nodes) == 2
+    # dispatch direction: routed (init_routing_v2) is consumed, out rows = routed budget
+    dispatch_comm = comm_nodes[0]
+    assert dispatch_comm.args[0] is routing_nodes[0]
+    assert dispatch_comm.args[1] is next(iter(graph.graph.nodes))  # payload = original tokens
+    assert dispatch_comm.meta["val"].shape[0] == tokens * top_k
+    # combine direction: out rows = the same routed budget the all_to_all path
+    # produces (unpermute consumes M_total rows); the payload is the FULL
+    # local-expert output tensor this rank computed (no clamped slice — a hot
+    # rank's larger share is billed in full; == routed budget under the
+    # balanced fixture).
+    combine_comm = comm_nodes[1]
+    assert combine_comm.meta["val"].shape[0] == tokens * top_k
+    assert combine_comm.args[0] is combine_comm.args[1]  # routed == payload: the whole expert output
+    assert combine_comm.args[1].meta["val"].shape[0] == tokens * top_k
+
+
+def test_moe_allgather_fast_path_survives_full_compile_pipeline():
+    """Compile-mode regression through the real pass pipeline (PR #1167 review).
+
+    The make_fx-level test above guards fast-path *shapes* on the traced graph;
+    this one runs the full torch.compile(get_backend()) pipeline with real
+    expert GEMMs and asserts the pass chain does not erase the routing,
+    communication, or expert charges — the failure mode that motivated the
+    opaque billing op (an all_gather+slice+cat composition was folded away and
+    silently dropped the collective, GMM, and routing billing).
+    """
+    import torch._dynamo
+
+    from tensor_cast import config as tensor_cast_config
+    from tensor_cast.compilation import get_backend
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.runtime import Runtime
+
+    a2a = str(torch.ops.tensor_cast.all_to_all.default)
+    comm = str(torch.ops.tensor_cast.moe_allgather_comm.default)
+    routing = str(torch.ops.tensor_cast.init_routing_v2.default)
+    unpermute = str(torch.ops.tensor_cast.unpermute_tokens.default)
+    gmm = str(torch.ops.tensor_cast.grouped_matmul.default)
+
+    def run_compiled(threshold):
+        torch._dynamo.reset()
+        module = _plain_ep_moe_fixture(ep_size=2, real_experts=True)
+        compiled = torch.compile(module, backend=get_backend(), fullgraph=True)
+        tokens, hidden, top_k = 4, 16, 2
+        x = torch.empty(tokens, hidden, device="meta", dtype=torch.bfloat16)
+        indices = torch.empty(tokens, top_k, device="meta", dtype=torch.int32)
+        weights = torch.empty(tokens, top_k, device="meta", dtype=torch.float32)
+        old = tensor_cast_config.moe_comm.allgather_token_threshold
+        tensor_cast_config.moe_comm.allgather_token_threshold = threshold
+        try:
+            with Runtime([], TEST_DEVICE) as runtime, torch.no_grad():
+                compiled(x, indices, weights)
+        finally:
+            tensor_cast_config.moe_comm.allgather_token_threshold = old
+            torch._dynamo.reset()
+        counts = {}
+        for info in runtime.op_invoke_infos:
+            name = str(info.func)
+            counts[name] = counts.get(name, 0) + 1
+        return counts
+
+    counts_off = run_compiled(0)  # plain all_to_all path
+    counts_on = run_compiled(4)  # tokens // top_k == 4 <= threshold -> fast path
+
+    # Communication switches per direction and nothing else changed:
+    assert counts_off.get(a2a, 0) == 2
+    assert counts_off.get(comm, 0) == 0
+    assert counts_on.get(a2a, 0) == 0
+    assert counts_on.get(comm, 0) == 2
+    # The routing charge survives the pass pipeline in both modes.
+    assert counts_off.get(routing, 0) == 1
+    assert counts_on.get(routing, 0) == 1
+    # The expert GEMM charge survives the pass pipeline (the real-expert linear
+    # is fused into grouped_matmul by the GMM pass — exactly the E2E surface)
+    # and is identical across modes (billing invariance: the fast path only
+    # replaces the collectives).
+    assert counts_on.get(gmm, 0) >= 1, "real-expert fixture must keep at least one expert GEMM"
+    assert counts_off.get(gmm, 0) == counts_on.get(gmm, 0)
+    # The unpermute shape contract (fast-path output rows) is preserved.
+    assert counts_off.get(unpermute, 0) == counts_on.get(unpermute, 0) == 1
+
+
+def test_quantized_dispatch_threshold_warns_at_build_time_and_keeps_all_to_all(caplog):
+    """PR #1167 review: the quantized-dispatch/threshold warning must be visible
+    under torch.compile — the previous forward-time check was compile-blind
+    (``not torch.compiler.is_compiling()``) and silently dropped the knob — and
+    the quantized path must keep all_to_all regardless of the threshold.
+    """
+    import logging
+
+    import torch._dynamo
+
+    from tensor_cast import config as tensor_cast_config
+    from tensor_cast.compilation import get_backend
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.layers import moe_layer
+    from tensor_cast.runtime import Runtime
+
+    a2a = str(torch.ops.tensor_cast.all_to_all.default)
+    comm = str(torch.ops.tensor_cast.moe_allgather_comm.default)
+
+    old_threshold = tensor_cast_config.moe_comm.allgather_token_threshold
+    tensor_cast_config.moe_comm.allgather_token_threshold = 4
+    # Reset the process-wide once-flag so this test observes the warning even
+    # if an earlier test in the same process already triggered it.
+    moe_layer._quantized_allgather_threshold_warned = False
+    try:
+        with caplog.at_level(logging.WARNING, logger="tensor_cast.layers.moe_layer"):
+            torch._dynamo.reset()
+            # Build time is outside any Dynamo capture: the warning fires here
+            # and therefore also covers compiled execution.
+            fixture = _w8a8_dispatch_fixture(enabled=True, ep_size=2)
+            compiled = torch.compile(fixture, backend=get_backend(), fullgraph=True)
+            x = torch.empty(4, 16, device="meta", dtype=torch.bfloat16)
+            indices = torch.empty(4, 2, device="meta", dtype=torch.int32)
+            weights = torch.empty(4, 2, device="meta", dtype=torch.float32)
+            with Runtime([], TEST_DEVICE) as runtime, torch.no_grad():
+                compiled(x, indices, weights)
+            torch._dynamo.reset()
+        assert any("dispatch_with_quant" in rec.message for rec in caplog.records), (
+            "build-time warning must fire for the quantized dispatch + threshold combination"
+        )
+        counts = {}
+        for info in runtime.op_invoke_infos:
+            name = str(info.func)
+            counts[name] = counts.get(name, 0) + 1
+        # The quantized dispatch path always uses all_to_all; the threshold has
+        # no effect here (and must not introduce the fast-path billing op).
+        assert counts.get(a2a, 0) >= 2
+        assert counts.get(comm, 0) == 0
+    finally:
+        tensor_cast_config.moe_comm.allgather_token_threshold = old_threshold
+        moe_layer._quantized_allgather_threshold_warned = False
+
+
+def test_moe_allgather_comm_estimator_bills_payload_gather():
+    """The billing op charges a single AllGather of the original-token payload
+    (not the routed expansion) and tags statistics as moe_allgather.*.
+    """
+    from tensor_cast.device import DeviceProfile
+    from tensor_cast.performance_model.op_estimator_registry import get_op_estimator
+    from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo
+
+    device_profile = DeviceProfile.all_device_profiles["ATLAS_800_A3_752T_128G_DIE"]
+    routed = torch.empty(8, 16, device="meta", dtype=torch.bfloat16)  # top_k-expanded
+    payload = torch.empty(4, 16, device="meta", dtype=torch.bfloat16)  # original tokens
+    out = torch.empty(8, 16, device="meta", dtype=torch.bfloat16)
+    rank, group = 0, [0, 1]
+
+    comm_info = OpInvokeInfo(
+        torch.ops.tensor_cast.moe_allgather_comm.default,
+        (routed, payload, 8, rank, group),
+        None,
+        out,
+    )
+    estimator = get_op_estimator(comm_info.func, None)
+    result = estimator(comm_info, device_profile)
+
+    expected_info = OpInvokeInfo(
+        torch.ops.tensor_cast.all_gather.default,
+        (payload, 0, rank, group),
+        None,
+        payload,
+    )
+    expected = get_op_estimator(expected_info.func, None)(expected_info, device_profile)
+    assert result.execution_time_s == expected.execution_time_s
+    assert result.statistics["moe_allgather.algorithm"] == expected.statistics["algorithm"]
+    assert result.statistics["moe_allgather.message_size_bytes"] == payload.numel() * payload.element_size()
+
+
+def _dfc_bf16_result(x, expert_indices, rank, rank_group):
+    from tensor_cast.device import DeviceProfile
+    from tensor_cast.performance_model.op_estimator_registry import get_op_estimator
+    from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo
+
+    gmm1_w = [torch.empty((x.shape[-1], 32), device="meta", dtype=torch.bfloat16)]
+    gmm2_w = [torch.empty((32, x.shape[-1]), device="meta", dtype=torch.bfloat16)]
+    args = (x, expert_indices, gmm1_w, [None], gmm2_w, [None], rank, rank_group)
+    out = torch.ops.tensor_cast.dispatch_ffn_combine.default(*args)
+    info = OpInvokeInfo(torch.ops.tensor_cast.dispatch_ffn_combine.default, args, None, out)
+    device_profile = DeviceProfile.all_device_profiles["ATLAS_800_A3_752T_128G_DIE"]
+    estimator = get_op_estimator(info.func, None)
+    return estimator(info, device_profile)
+
+
+def test_dfc_estimator_skipped_comm_block_defines_comm_mode():
+    """Regression (issue #660 review): ``comm_mode`` must be defined even when
+    the EP comm block is skipped (ep_size == 1 or M_total == 0).
+    """
+    x = torch.empty(4, 16, device="meta", dtype=torch.bfloat16)
+    indices = torch.empty(4, 2, device="meta", dtype=torch.int32)
+
+    # ep_size == 1: no communication at all, statistics must still carry comm_mode.
+    result = _dfc_bf16_result(x, indices, 0, [0])
+    assert result.statistics["comm_mode"] == "all_to_all"
+    assert result.statistics["comm_time_s"] == 0.0
+
+    # M_total == 0: empty routed batch.
+    empty_indices = torch.empty(0, 2, device="meta", dtype=torch.int32)
+    result = _dfc_bf16_result(x, empty_indices, 0, [0, 1])
+    assert result.statistics["comm_mode"] == "all_to_all"
+    assert result.statistics["comm_time_s"] == 0.0
+
+
+def test_dfc_estimator_fast_path_bills_dispatch_and_combine_payloads():
+    """Fast path parity with the graph-level moe_allgather_comm call sites:
+    the dispatch AllGather payload is the original tokens (local_tokens x
+    hidden), the combine payload is the local-expert outputs
+    (local_tokens * top_k rows).
+    """
+    from tensor_cast import config as tensor_cast_config
+    from tensor_cast.device import DeviceProfile
+    from tensor_cast.performance_model.op_estimator_registry import get_op_estimator
+    from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo
+
+    x = torch.empty(4, 16, device="meta", dtype=torch.bfloat16)
+    indices = torch.empty(4, 2, device="meta", dtype=torch.int32)
+
+    old = tensor_cast_config.moe_comm.allgather_token_threshold
+    tensor_cast_config.moe_comm.allgather_token_threshold = 4
+    try:
+        result = _dfc_bf16_result(x, indices, 0, [0, 1])
+    finally:
+        tensor_cast_config.moe_comm.allgather_token_threshold = old
+
+    assert result.statistics["comm_mode"] == "moe_allgather"
+
+    device_profile = DeviceProfile.all_device_profiles["ATLAS_800_A3_752T_128G_DIE"]
+
+    def _gather_time(rows):
+        payload = torch.empty(rows, 16, device="meta", dtype=torch.bfloat16)
+        gather_info = OpInvokeInfo(
+            torch.ops.tensor_cast.all_gather.default,
+            (payload, 0, 0, [0, 1]),
+            None,
+            payload,
+        )
+        return get_op_estimator(gather_info.func, None)(gather_info, device_profile).execution_time_s
+
+    expected = _gather_time(4) + _gather_time(4 * 2)
+    assert result.statistics["comm_time_s"] == expected

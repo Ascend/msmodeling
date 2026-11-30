@@ -15,6 +15,8 @@
 # -------------------------------------------------------------------------
 
 import pytest
+from types import SimpleNamespace
+
 from cli.inference import text_generate
 
 
@@ -59,7 +61,8 @@ def test_text_generate_main_propagates_disable_interpolation(monkeypatch):
         @classmethod
         def from_args(cls, args):
             captured["disable_profiling_interpolation"] = args.disable_profiling_interpolation
-            return object()
+            user_input = SimpleNamespace(apply_moe_comm_config=lambda: None)
+            return user_input
 
     class FakeMetrics:
         def print_info(self):

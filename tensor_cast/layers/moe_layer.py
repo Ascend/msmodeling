@@ -25,7 +25,7 @@ from typing import Any, List, Optional
 import torch
 import torch.nn.functional as F
 
-from .. import ops  # noqa: F401
+from .. import config, ops  # noqa: F401
 from ..model_config import LinearQuantType, MoEConfig, QuantGranularity, QuantScheme
 from ..parallel_group import _DEFAULT_PG, ParallelGroup
 from .internal import mark_lane_begin, mark_lane_end
@@ -33,6 +33,34 @@ from .utils import ModelWrapperBase
 from .quant_linear import TensorCastQuantLinear
 
 logger = logging.getLogger(__name__)
+
+# Process-wide once-flag for the quantized-dispatch/threshold warning. The
+# check runs at model build time (outside any Dynamo capture), so torch.compile
+# runs surface it too; the previous forward-time check was compile-blind
+# (`torch.compiler.is_compiling()` skipped it) and silently dropped the knob
+# (PR #1167 review).
+_quantized_allgather_threshold_warned = False
+
+
+def _warn_quantized_dispatch_ignores_allgather_threshold(threshold: int, world_size: int) -> None:
+    """Warn once per process that the W8A8 quantized dispatch path has no fast path.
+
+    ``dispatch_with_quant`` always uses all_to_all, so a nonzero
+    ``moe_comm.allgather_token_threshold`` has no effect on quantized-dispatch
+    MoE layers. Emitted at build time, when ``_quantized_dispatch_experts`` is
+    known and before any compile capture begins (PR #1167 review).
+    """
+    global _quantized_allgather_threshold_warned
+    if _quantized_allgather_threshold_warned:
+        return
+    if threshold > 0 and world_size > 1:
+        logger.warning(
+            "moe_allgather_token_threshold=%d is set but the W8A8 quantized dispatch path "
+            "(dispatch_with_quant) always uses all_to_all; the threshold has no effect on "
+            "quantized-dispatch MoE layers.",
+            threshold,
+        )
+        _quantized_allgather_threshold_warned = True
 
 
 def assign_experts(num_experts, world_size, rank):
@@ -721,6 +749,14 @@ class FusedMoETensorCast(FusedMoEBase):
             if self._quantized_dispatch_experts
             else 0.0
         )
+        if self._quantized_dispatch_experts:
+            # Build-time (compile-visible) counterpart of the knob guard: the
+            # quantized dispatch path has no AllGather fast path, so a nonzero
+            # threshold is a no-op on these layers. Once per process.
+            _warn_quantized_dispatch_ignores_allgather_threshold(
+                int(getattr(config.moe_comm, "allgather_token_threshold", 0) or 0),
+                self.ep_group.world_size,
+            )
 
     def _run_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.shared_experts is None:
@@ -841,6 +877,29 @@ class FusedMoETensorCast(FusedMoEBase):
                 rearranged_x.append(split_x_by_expert[i][rank])
         return torch.cat(rearranged_x, dim=0)
 
+    def _moe_allgather_comm(self, routed: torch.Tensor, payload: torch.Tensor, out_rows: int) -> torch.Tensor:
+        """Bill one fast-path AllGather of ``payload`` and return ``out_rows`` rows.
+
+        vLLM-Ascend moe_allgather_token_threshold fast path: a single
+        AllGather per direction replaces the per-pair AllToAllv. The
+        communication payload is ``payload`` and depends on the direction,
+        mirroring the runtime semantics: dispatch gathers the original tokens
+        (local_tokens x hidden), combine gathers ALL local-expert output rows
+        this rank computed (the routed rows — a hot rank broadcasts its full
+        share, not a clamped average). ``routed`` is consumed as an
+        argument to keep its producer chain (routing compute / expert
+        outputs) alive, and the output keeps the routed row budget the
+        downstream compute expects. The opaque op cannot be folded apart by
+        graph passes, unlike a gather/slice/cat composition.
+        """
+        return torch.ops.tensor_cast.moe_allgather_comm(
+            routed,
+            payload,
+            out_rows,
+            self.ep_group.rank,
+            self.ep_group.rank_group,
+        )
+
     def dispatch_tokens(
         self,
         x: torch.Tensor,
@@ -848,17 +907,27 @@ class FusedMoETensorCast(FusedMoEBase):
         input_split_sizes_by_device: List[int],
         output_split_sizes_by_device: List[int],
         output_split_sizes_by_expert: Optional[List[List[int]]],
+        *,
+        use_allgather_fast_path: bool = False,
     ) -> List[torch.Tensor]:
-        x = torch.ops.tensor_cast.init_routing_v2(
-            x,
-            expert_indices,
-            self.allow_dispatch_ffn_combine,
-        )
-        dispatched_x = self.ep_group.all_to_all(x, output_split_sizes_by_device, input_split_sizes_by_device)
-        dispatched_x = self.rearrange_token_by_expert(
-            dispatched_x, output_split_sizes_by_device, output_split_sizes_by_expert
-        )
-        return dispatched_x
+        if use_allgather_fast_path and self.ep_group.world_size > 1:
+            # Fast path: gather the original tokens once, then route and run
+            # the local experts locally. ``init_routing_v2`` keeps its routing
+            # charge and feeds the billing op as ``routed``.
+            routed = torch.ops.tensor_cast.init_routing_v2(
+                x,
+                expert_indices,
+                self.allow_dispatch_ffn_combine,
+            )
+            dispatched_x = self._moe_allgather_comm(routed, x, sum(output_split_sizes_by_device))
+        else:
+            x = torch.ops.tensor_cast.init_routing_v2(
+                x,
+                expert_indices,
+                self.allow_dispatch_ffn_combine,
+            )
+            dispatched_x = self.ep_group.all_to_all(x, output_split_sizes_by_device, input_split_sizes_by_device)
+        return self.rearrange_token_by_expert(dispatched_x, output_split_sizes_by_device, output_split_sizes_by_expert)
 
     def combine_tokens(
         self,
@@ -867,11 +936,21 @@ class FusedMoETensorCast(FusedMoEBase):
         input_split_sizes_by_device: List[int],
         output_split_sizes_by_device: List[int],
         output_split_sizes_by_expert: Optional[List[List[int]]],
+        *,
+        use_allgather_fast_path: bool = False,
     ) -> torch.Tensor:
         x = self.rearrange_token_by_device(x, output_split_sizes_by_expert)
-        combined_x = self.ep_group.all_to_all(x, input_split_sizes_by_device, output_split_sizes_by_device)
-        combined_x = torch.ops.tensor_cast.unpermute_tokens(combined_x, expert_indices)
-        return combined_x
+        if use_allgather_fast_path and self.ep_group.world_size > 1:
+            # Fast path: broadcast ALL local-expert output rows this rank
+            # computed (routed rows — not clamped to the average
+            # local_tokens * top_k budget, so a hot rank's larger share is
+            # billed in full), while the op output keeps the routed row
+            # budget the all_to_all path would return for unpermute.
+            local_rows = sum(input_split_sizes_by_device)
+            combined_x = self._moe_allgather_comm(x, x, local_rows)
+        else:
+            combined_x = self.ep_group.all_to_all(x, input_split_sizes_by_device, output_split_sizes_by_device)
+        return torch.ops.tensor_cast.unpermute_tokens(combined_x, expert_indices)
 
     def forward(
         self,
@@ -882,9 +961,17 @@ class FusedMoETensorCast(FusedMoEBase):
     ) -> torch.Tensor:
         original_shape = hidden_states.shape  # e.g., (2, 100, 4096)
         num_tokens = topk_indices.numel()
+        threshold = int(getattr(config.moe_comm, "allgather_token_threshold", 0) or 0)
+        small_batch_allgather = bool(
+            threshold > 0 and self.ep_group.world_size > 1 and num_tokens // max(1, self.top_k or 1) <= threshold
+        )
         split_sizes = self.get_split_sizes(num_tokens, self.top_k)
 
         if self._quantized_dispatch_experts and hidden_states.dtype == torch.bfloat16:
+            # A nonzero threshold is a no-op on the quantized dispatch path; the
+            # build-time warning (_warn_quantized_dispatch_ignores_allgather_threshold)
+            # covers this combination — including under torch.compile, where the
+            # previous forward-time check was silently skipped.
             return self._forward_quantized_ep(
                 hidden_states, topk_indices, topk_weights, split_sizes, skip_shared_experts
             )
@@ -914,6 +1001,7 @@ class FusedMoETensorCast(FusedMoEBase):
             split_sizes[0],
             split_sizes[1],
             split_sizes[3],
+            use_allgather_fast_path=small_batch_allgather,
         )
 
         experts_hidden_states = []
@@ -935,6 +1023,7 @@ class FusedMoETensorCast(FusedMoEBase):
             split_sizes[0],
             split_sizes[1],
             split_sizes[3],
+            use_allgather_fast_path=small_batch_allgather,
         )
         final_hidden_states = (combined_hidden_states * expert_weights.unsqueeze(-1)).sum(dim=-2)
 

@@ -156,3 +156,32 @@ class TestUserInputConfigSpeculativeExtras:
         user_config.acceptance_length = None
 
         assert user_config.speculative.acceptance_length == 5.0
+
+
+class TestUserInputConfigApplyMoeComm:
+    def test_apply_moe_comm_config_mirrors_threshold(self):
+        from tensor_cast import config
+
+        user_input = UserInputConfig(moe_allgather_token_threshold=7, ep_size=2)
+        old = config.moe_comm.allgather_token_threshold
+        try:
+            user_input.apply_moe_comm_config()
+            assert config.moe_comm.allgather_token_threshold == 7
+        finally:
+            config.moe_comm.allgather_token_threshold = old
+
+    def test_apply_moe_comm_config_warns_and_survives_ep1(self, caplog):
+        import logging
+
+        from tensor_cast import config
+
+        user_input = UserInputConfig(moe_allgather_token_threshold=4, ep_size=1)
+        old = config.moe_comm.allgather_token_threshold
+        try:
+            with caplog.at_level(logging.WARNING, logger="tensor_cast.core.user_config"):
+                user_input.apply_moe_comm_config()
+            assert "requires EP > 1" in caplog.text
+            # The knob is still mirrored; the fast path simply never engages.
+            assert config.moe_comm.allgather_token_threshold == 4
+        finally:
+            config.moe_comm.allgather_token_threshold = old

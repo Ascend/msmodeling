@@ -16,6 +16,7 @@
 
 import importlib
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -3702,7 +3703,8 @@ def test_tensor_cast_text_generate_main_propagates_disable_interpolation(monkeyp
         @classmethod
         def from_args(cls, args):
             captured["disable_profiling_interpolation"] = args.disable_profiling_interpolation
-            return object()
+            user_input = SimpleNamespace(apply_moe_comm_config=lambda: None)
+            return user_input
 
     class FakeMetrics:
         def print_info(self):

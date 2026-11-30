@@ -54,6 +54,43 @@ def _(x: torch.Tensor, dim: int, rank: int, rank_group: List[int]) -> torch.Tens
     return torch.empty(new_shape, dtype=x.dtype, device=x.device)
 
 
+@register_tensor_cast_op("moe_allgather_comm")
+def _(
+    routed: torch.Tensor,
+    payload: torch.Tensor,
+    out_rows: int,
+    rank: int,
+    rank_group: List[int],
+) -> torch.Tensor:
+    """Dedicated billing op for the moe_allgather_token_threshold fast path.
+
+    vLLM-Ascend swaps the MoE dispatch/combine all_to_all (per-pair small
+    messages, latency dominated) for a single aggregated AllGather per
+    direction when the per-rank token count is at or below the threshold.
+    Modeling this as ``all_gather(x) + slice + cat`` composition is folded
+    away by graph passes (the collective, routing and expert compute get
+    DCE'd together), so the fast path needs an opaque op whose parts cannot
+    be split apart:
+
+    - ``routed`` (init_routing_v2 output / rearranged expert output) is
+      consumed as a real argument, so its producer chain (routing compute,
+      expert GMM) survives DCE.
+    - The output shape follows ``out_rows`` (the routed row budget of the
+      all_to_all path it replaces), so downstream expert compute and
+      unpermute keep their exact shapes.
+    - The communication charge is a single AllGather of ``payload``, billed
+      by the registered estimator on the payload's actual shape. The two
+      call sites pass different payloads, mirroring the runtime semantics:
+      dispatch gathers the original tokens (local_tokens x hidden), while
+      combine gathers ALL local-expert output rows this rank computed (the
+      routed rows — under balanced routing that equals the top_k expansion
+      of the gathered tokens, and a hot rank broadcasts its full share).
+      ``rank`` and ``rank_group`` select the topology like any
+      other collective.
+    """
+    return torch.empty((out_rows, *routed.shape[1:]), dtype=routed.dtype, device=routed.device)
+
+
 @register_tensor_cast_op("pipeline_send_recv")
 def _(
     x: torch.Tensor,

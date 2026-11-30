@@ -331,6 +331,21 @@ WORD_EMBEDDING_TP = Param(
     cli_help="Word embedding tensor parallel mode. Omitted disables embedding TP.",
 )
 
+MOE_ALLGATHER_TOKEN_THRESHOLD = Param(
+    name="moe-allgather-token-threshold",
+    data_type="integer",
+    default=0,
+    min=0,
+    group="Expert",
+    cli_metavar="N",
+    cli_help=(
+        "vLLM-Ascend moe_allgather_token_threshold: when the per-rank input token "
+        "count is at or below N, MoE dispatch/combine communication switches from "
+        "all_to_all to the AllGather fast path (small messages are latency "
+        "dominated). 0 keeps plain all_to_all modeling. [default: 0]"
+    ),
+)
+
 # ── Unified speculative decoding (mtp/dflash/dspark) ───────────────
 # Shared by text_generate (6 params) and throughput_optimizer (adds
 # ACCEPTANCE_LENGTH via override + overrides NUM_SPECULATIVE_TOKENS to

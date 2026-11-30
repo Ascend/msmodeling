@@ -181,6 +181,13 @@ class UserInputConfig:
     """Place external shared experts on the host (CPU) side instead of device.
     Mutually exclusive with ``enable_shared_expert_tp``.
     """
+    moe_allgather_token_threshold: int = 0
+    """vLLM-Ascend ``moe_allgather_token_threshold``: when the per-rank input
+    token count is at or below this threshold, MoE dispatch/combine
+    communication is modeled on the AllGather fast path instead of all_to_all
+    (small messages are latency dominated). 0 keeps the plain all_to_all
+    modeling (default). Requires expert_parallel_size > 1.
+    """
     vision_tp_size: int = 1
     language_model_only: bool = False
     block_size: int = 128
@@ -567,3 +574,23 @@ class UserInputConfig:
                     filtered_kwargs[flag_name] = True
 
         return cls(**filtered_kwargs)
+
+    def apply_moe_comm_config(self) -> None:
+        """Mirror the MoE communication knobs onto the global tensor_cast config.
+
+        Keeping this mapping inside UserInputConfig (rather than the CLI
+        entry points) keeps the inference layer free of ``config.moe_comm``
+        internals. Call once before ModelRunner is built — the same contract
+        as ``apply_compilation_config`` for the compilation flags.
+        """
+        from .. import config as tensor_cast_config
+
+        threshold = int(self.moe_allgather_token_threshold)
+        if threshold > 0 and self.ep_size <= 1:
+            logger.warning(
+                "moe_allgather_token_threshold=%d is set but expert_parallel_size=%d: "
+                "the MoE AllGather fast path requires EP > 1 and will not engage.",
+                threshold,
+                self.ep_size,
+            )
+        tensor_cast_config.moe_comm.allgather_token_threshold = threshold

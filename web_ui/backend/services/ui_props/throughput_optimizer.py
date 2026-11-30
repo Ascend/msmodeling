@@ -455,6 +455,16 @@ UI: dict[str, UIFieldProps] = {
         group={"zh": "搜索", "en": "Search"},
         control="text",
     ),
+    "moe-allgather-token-threshold": UIFieldProps(
+        label=I18nText("MoE AllGather 阈值", "MoE AllGather Threshold"),
+        tooltip=I18nText(
+            "vLLM-Ascend moe_allgather_token_threshold：每 rank 输入 token 数 ≤ 阈值时，MoE dispatch/combine 通信从 all_to_all 切换为聚合 AllGather 快速路径（小消息时延主导）。0 表示保持 all_to_all 建模。",
+            "vLLM-Ascend moe_allgather_token_threshold: when the per-rank input token count is at or below this threshold, MoE dispatch/combine switches from all_to_all to the aggregated AllGather fast path (small messages are latency dominated). 0 keeps the plain all_to_all modeling.",
+        ),
+        default=0,
+        group={"zh": "专家并行", "en": "Expert"},
+        control="number",
+    ),
     "pp-sizes": UIFieldProps(
         label=I18nText("PP 搜索尺寸", "PP Search Sizes"),
         tooltip=I18nText(

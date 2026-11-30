@@ -250,18 +250,30 @@ class DispatchFFNCombinePass(TensorCastGraphModulePass):
         Returns (dfc_target, gmm1_w_args, gmm2_w_args, rank, rank_group)
         or None if cannot resolve.
         """
-        # Find all_to_all (present in EP mode, absent in non-EP MoE)
+        # Find the EP collective node (present in EP mode, absent in non-EP MoE).
+        # The moe_allgather_token_threshold fast path (issue #660) replaces the
+        # all_to_all pair with moe_allgather_comm ops, which carry the same
+        # rank/rank_group tail args; without recognizing them the region would
+        # silently degrade to the non-EP rank fallback (rank=0, [0]) and the
+        # DFC estimator would bill zero EP communication.
         all_to_all_node = None
+        moe_allgather_node = None
         for node in region_nodes:
             if self._is_all_to_all(node):
                 all_to_all_node = node
+                break
+            if self._is_moe_allgather_comm(node):
+                moe_allgather_node = node
                 break
 
         if all_to_all_node is not None:
             rank_node = all_to_all_node.args[3]
             rank_group_node = all_to_all_node.args[4]
+        elif moe_allgather_node is not None:
+            rank_node = moe_allgather_node.args[3]
+            rank_group_node = moe_allgather_node.args[4]
         else:
-            # Non-EP MoE (e.g., Qwen3): no all_to_all, comm cost = 0
+            # Non-EP MoE (e.g., Qwen3): no EP collective, comm cost = 0
             rank_node = 0
             rank_group_node = [0]
 
@@ -551,6 +563,9 @@ class DispatchFFNCombinePass(TensorCastGraphModulePass):
 
     def _is_all_to_all(self, node: fx.Node) -> bool:
         return node.op == "call_function" and node.target == torch.ops.tensor_cast.all_to_all.default
+
+    def _is_moe_allgather_comm(self, node: fx.Node) -> bool:
+        return node.op == "call_function" and node.target == torch.ops.tensor_cast.moe_allgather_comm.default
 
     # Check if region contains required MoE FFN operators
     def _check_region_features(self, region: set) -> tuple[bool, str]:
