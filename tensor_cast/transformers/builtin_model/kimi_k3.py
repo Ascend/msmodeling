@@ -2078,7 +2078,9 @@ def _collect_kimi_kda_cache_entries(model, input_kwargs, excluded) -> tuple[Cach
     seq_lens = getattr(attention_meta, "seq_lens", None)
     batch_size = int(seq_lens.numel()) if isinstance(seq_lens, torch.Tensor) else 1
     per_layer_bytes = _k3_kda_state_bytes_per_layer(model, batch_size=batch_size)
-    layer_indices = sorted(excluded)
+    # Layer-count overrides materialize only part of the checkpoint config.
+    # PP ownership is applied later to this global inventory.
+    layer_indices = sorted(excluded.intersection(input_kwargs["kv_cache_by_layers"]))
     entries = []
     for layer_idx in layer_indices:
         placeholder = input_kwargs["kv_cache_by_layers"][layer_idx]

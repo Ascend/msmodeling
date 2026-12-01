@@ -106,3 +106,47 @@ def test_kimi_kda_fixed_cache_capacity_is_stored_in_inventory(monkeypatch):
     assert inventory.fixed_bytes == 30
     assert all(entry.token_pool_bytes == 0 for entry in inventory.entries)
     assert all(not hasattr(cache, "tensor_cast_cache_capacity_bytes") for cache in caches.values())
+
+
+def test_kimi_shortened_model_keeps_materialized_mtp_kda_state(monkeypatch):
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
+        text_config=SimpleNamespace(
+            num_hidden_layers=6,
+            linear_attn_config={
+                "kda_layers": [1, 2, 3, 5, 6, 7, 9, 10],
+                "full_attn_layers": [4, 8, 12],
+            },
+        ),
+    )
+    caches = {idx: torch.empty(1, device="meta") for idx in range(9)}
+    monkeypatch.setattr(
+        "tensor_cast.transformers.builtin_model.kimi_k3._k3_kda_state_bytes_per_layer",
+        lambda _model, batch_size: 10,
+    )
+
+    inventory = collect_cache_memory(model, {"kv_cache_by_layers": caches})
+
+    fixed_layers = [entry.layer_index for entry in inventory.entries if entry.owner_key.startswith("kimi_kda_state:")]
+    # Appended MTP layers may also be KDA; retain their materialized state.
+    assert fixed_layers == [0, 1, 2, 4, 5, 6, 8]
+    assert inventory.fixed_bytes == 70
+
+
+def test_kimi_kda_collector_only_counts_materialized_cache_layers(monkeypatch):
+    from tensor_cast.transformers.builtin_model.kimi_k3 import (
+        _collect_kimi_kda_cache_entries,
+    )
+
+    cache = torch.empty(1, device="meta")
+    monkeypatch.setattr(
+        "tensor_cast.transformers.builtin_model.kimi_k3._k3_kda_state_bytes_per_layer",
+        lambda _model, batch_size: 10,
+    )
+
+    entries = _collect_kimi_kda_cache_entries(
+        SimpleNamespace(), {"kv_cache_by_layers": {2: cache}}, frozenset({0, 2, 9})
+    )
+
+    assert [entry.layer_index for entry in entries] == [2]
+    assert entries[0].tensors == (cache,)
