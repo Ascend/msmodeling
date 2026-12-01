@@ -22,8 +22,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from loguru import logger
 
 from optix.config.config import AgentOptimizerConfig, OptimizerConfigField, PerformanceIndex
+from optix.optimizer.agentic.candidates import SearchResult
 from optix.optimizer.agentic.coverage import search_space_coverage
 from optix.optimizer.agentic.orchestrator import AgentOptimizer
 
@@ -148,3 +150,92 @@ def test_orchestrator_applies_coverage_gate_to_array_candidates(tmp_path):
     assert not (tmp_path / 'results.round-4.json').exists()
     result = json.loads((tmp_path / 'results.round-3.json').read_text(encoding='utf-8'))
     assert result['trials'][0]['params']['cudagraph_capture_sizes'] == [1, 4]
+
+
+def _pd_single_round_setup(tmp_path, monkeypatch, best_fitness):
+    """PD 单轮环境：候选就绪，strategy 用 stub 隔离——被测对象是 orchestrator 的最终状态判定。"""
+    config = tmp_path / 'config.toml'
+    config.write_text('[vllm.command]\nothers=""\n', encoding='utf-8')
+    context = {
+        'engine': 'vllm',
+        'source': {'config_toml': str(config)},
+        'constraints': {'world_size': 1, 'expressions': ['$TP==$WORLD_SIZE']},
+        'search_space': {
+            'parameters': [{'name': 'tp', 'dtype': 'int', 'min': 1, 'max': 1, 'default': 1, 'config_position': 'run'}],
+            'constants': [],
+        },
+    }
+    fields = [OptimizerConfigField(name='tp', dtype='int', value=1, min=1, max=1, config_position='run')]
+    (tmp_path / 'candidates.round-1.json').write_text(
+        json.dumps({'round': 1, 'candidates': [{'candidate_id': 'r1-a', 'params': {}}]}), encoding='utf-8'
+    )
+    scheduler = Mock(error_info='', last_outcome=None)
+    scheduler.engine = 'vllm_pd'
+    evaluator = SimpleNamespace(scheduler=scheduler, minimum_algorithm=lambda perf: 1.0, ttft_slo=1, tpot_slo=0.1)
+    agent_config = AgentOptimizerConfig(max_rounds=6, convergence_rounds=6, min_rounds=4, min_trials=4)
+
+    class _StubStrategy:
+        """复刻真实 strategy 的对外行为：写 results.round-N.json 并返回轮最优。"""
+
+        def __init__(self, **kwargs):
+            self._kwargs = kwargs
+
+        def run(self, scheduler, fixed_target, ctx):
+            round_index = self._kwargs['round_index']
+            (tmp_path / f'results.round-{round_index}.json').write_text(
+                json.dumps(
+                    {
+                        'trials': [
+                            {
+                                'candidate_id': 'r1-a',
+                                'params': {},
+                                'metadata': {'round_id': round_index},
+                                'error': None,
+                                'fitness': best_fitness,
+                            }
+                        ]
+                    }
+                ),
+                encoding='utf-8',
+            )
+            return SearchResult(best_params={}, best_fitness=best_fitness)
+
+    monkeypatch.setattr('optix.optimizer.agentic.orchestrator.AgentCandidateStrategy', _StubStrategy)
+    return evaluator, agent_config, fields, context
+
+
+def test_pd_single_round_success_reports_final_status(tmp_path, monkeypatch):
+    """PD 单轮成功后，最终状态必须反映本轮结果，不得误报 no successful trials（ISSUE-012）。"""
+    evaluator, agent_config, fields, context = _pd_single_round_setup(tmp_path, monkeypatch, best_fitness=1.0)
+    records = []
+    handler_id = logger.add(lambda message: records.append(message.record['message']), level='INFO')
+    try:
+        AgentOptimizer(pso=evaluator, agent_config=agent_config, run_dir=tmp_path)._run_rounds(
+            set(), float('inf'), fields, context
+        )
+    finally:
+        logger.remove(handler_id)
+
+    joined = '\n'.join(records)
+    assert 'Agent optimization complete' in joined
+    assert 'no successful trials' not in joined
+    assert 'best_fitness=1.0' in joined
+    results = json.loads((tmp_path / 'results.round-1.json').read_text(encoding='utf-8'))
+    assert results['trials'][0]['fitness'] == 1.0
+
+
+def test_pd_single_round_failure_still_reports_no_trials(tmp_path, monkeypatch):
+    """PD 单轮全失败时，必须保留 no successful trials 的正确失败语义（ISSUE-012）。"""
+    evaluator, agent_config, fields, context = _pd_single_round_setup(tmp_path, monkeypatch, best_fitness=float('inf'))
+    records = []
+    handler_id = logger.add(lambda message: records.append(message.record['message']), level='INFO')
+    try:
+        AgentOptimizer(pso=evaluator, agent_config=agent_config, run_dir=tmp_path)._run_rounds(
+            set(), float('inf'), fields, context
+        )
+    finally:
+        logger.remove(handler_id)
+
+    joined = '\n'.join(records)
+    assert 'no successful trials' in joined
+    assert 'Agent optimization complete' not in joined

@@ -396,7 +396,10 @@ class AgentOptimizer:
 
                 if getattr(self.pso.scheduler, "engine", None) == "vllm_pd":
                     # A PD controller owns one frozen deployment; the Skill restarts
-                    # OptiX with a new configuration for the next candidate.
+                    # OptiX with a new configuration for the next candidate. Track the
+                    # best of this round before exiting so the final status reflects it.
+                    if round_best < global_best_fitness:
+                        global_best_fitness = round_best
                     break
 
                 # Convergence check (only counts newly-executed rounds)
