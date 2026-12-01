@@ -290,7 +290,7 @@ def test_run_test_ci_gate_orders_fail_fast_then_download_then_bootstrap(
     assert subprocess_capture.merged_output_calls
 
 
-def test_run_test_download_failure_stops(
+def test_run_test_download_failure_runs_full_suite(
     repo_root: Path,
     monkeypatch: pytest.MonkeyPatch,
     with_uv: None,
@@ -301,14 +301,26 @@ def test_run_test_download_failure_stops(
     from scripts.helpers.build.test_map_fetch import MapFetchError
 
     monkeypatch.delenv("MSMODELING_TEST_MAP_PATH", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 128)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(128)))
+    monkeypatch.setattr("scripts.helpers.common.pytest_runner._cgroup_cpu_limit", lambda: 32)
+    full_calls: list[tuple[BuildSuite, tuple[str, ...]]] = []
 
     def fail_resolve(**_kwargs: Any) -> Path:
         raise MapFetchError("HTTP 404")
 
+    def record_full(options: object, xdist_args: tuple[str, ...] = ()) -> int:
+        full_calls.append((getattr(options, "suite"), xdist_args))
+        return 0
+
     monkeypatch.setattr(run_test_mod, "resolve_test_map_path", fail_resolve)
-    with caplog.at_level("ERROR", logger="build"):
-        assert run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE)) == 1
-    assert "Cannot start CI gate without a test_map" in caplog.text
+    monkeypatch.setattr(run_test_mod, "_run_full_suite", record_full)
+    with caplog.at_level("WARNING", logger="build"):
+        assert run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE)) == 0
+    assert full_calls == [(BuildSuite.CI_GATE, ("-n", "32", "--dist", "worksteal"))]
+    assert "running the full test suite" in caplog.text
+    assert "ATOMGIT_TOKEN" in caplog.text
+    assert "HTTP 404" in caplog.text
 
 
 def test_run_test_without_uv_install_failure_returns_1(

@@ -68,7 +68,7 @@ scripts/
 3. If that cache file is missing or corrupt → download with a **30s** socket timeout. URL:
    `https://gitcode.com/api/v5/repos/eveyin1/msmodeling_pr/raw/test_map.json?ref=test-map/{MSMODELING_TEST_BASE_BRANCH}`
 4. Download writes via `*.tmp` then replaces; failure deletes the tmp. A killed process may leave a stale `*.tmp` (safe to delete).
-5. HTTP errors (404, …), timeout, or network failure → **exit non-zero** (no silent full-suite fallback).
+5. If the map cannot be obtained (missing token, HTTP error, timeout, or invalid JSON) → log the reason and run the full suite (`pytest tests`). Worker count uses the cgroup cap, not `-n auto`.
 
 Wrong `MSMODELING_TEST_BASE_BRANCH` → wrong `test-map/{branch}` ref → usually 404.
 
@@ -91,7 +91,7 @@ With no env vars, that path should:
 3. Download `master`'s map into `.msmodeling_cache/test_map/master/test_map.json` when needed.
 4. Run the CI gate.
 
-If the download host is unreachable, set `MSMODELING_TEST_MAP_PATH` to a local map, or use `--suite full` intentionally.
+If the map cannot be downloaded, `--suite ci_gate` logs the reason and runs the full suite with the cgroup worker cap.
 
 ## Entry scripts
 

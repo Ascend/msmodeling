@@ -21,6 +21,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from urllib.error import HTTPError
 
+import urllib.request
+
 import pytest
 
 from scripts.helpers.build.test_map_fetch import (
@@ -178,13 +180,116 @@ def test_resolve_reuses_valid_branch_cache(
 
 
 def test_download_http_error_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_urlopen(_url: str, timeout: float = 0) -> object:
-        assert timeout == 30
-        raise HTTPError(_url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+    monkeypatch.setenv("ATOMGIT_TOKEN", "test-token")
 
-    monkeypatch.setattr("scripts.helpers.build.test_map_fetch.urllib.request.urlopen", fake_urlopen)
+    def fake_fetch(request: object) -> object:
+        assert getattr(request, "get_header")("Authorization") == "Bearer test-token"
+        assert "test-token" not in getattr(request, "full_url")
+        raise HTTPError(getattr(request, "full_url"), 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("scripts.helpers.build.test_map_fetch._fetch", fake_fetch)
     with pytest.raises(MapFetchError, match="HTTP 404"):
         download_test_map(base_branch="master", dest=tmp_path / "test_map.json")
+
+
+def test_download_custom_host_omits_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ATOMGIT_TOKEN", raising=False)
+    monkeypatch.setenv(
+        "MSMODELING_TEST_MAP_URL_TEMPLATE",
+        "https://artifacts.example.com/test-map/{branch}.json",
+    )
+    monkeypatch.setenv("MSMODELING_TEST_MAP_ALLOWED_HOSTS", "artifacts.example.com")
+
+    def fake_fetch(request: object) -> object:
+        assert getattr(request, "get_header")("Authorization") is None
+        raise HTTPError(getattr(request, "full_url"), 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("scripts.helpers.build.test_map_fetch._fetch", fake_fetch)
+    with pytest.raises(MapFetchError, match="HTTP 404"):
+        download_test_map(base_branch="master", dest=tmp_path / "test_map.json")
+
+
+def test_gitcode_subdomain_receives_token_other_hosts_do_not() -> None:
+    from scripts.helpers.build.test_map_fetch import _receives_gitcode_token
+
+    assert _receives_gitcode_token("https://gitcode.com/test_map.json")
+    assert _receives_gitcode_token("https://raw.gitcode.com/test_map.json")
+    assert _receives_gitcode_token("https://api.gitcode.com/test_map.json")
+    assert not _receives_gitcode_token("https://notgitcode.com/test_map.json")
+    assert not _receives_gitcode_token("https://artifacts.example.com/test_map.json")
+
+
+def test_redirect_drops_token_outside_gitcode() -> None:
+    from scripts.helpers.build.test_map_fetch import _TokenBoundRedirectHandler
+
+    handler = _TokenBoundRedirectHandler()
+    request = urllib.request.Request(
+        "https://gitcode.com/api/v5/repos/eveyin1/msmodeling_pr/raw/test_map.json",
+        headers={"Authorization": "Bearer test-token"},
+    )
+    stayed = handler.redirect_request(
+        request,
+        None,
+        302,
+        "Found",
+        {},
+        "https://api.gitcode.com/api/v5/repos/eveyin1/msmodeling_pr/raw/test_map.json",
+    )
+    left = handler.redirect_request(
+        request,
+        None,
+        302,
+        "Found",
+        {},
+        "https://artifacts.example.com/test_map.json",
+    )
+    assert stayed is not None
+    assert stayed.get_header("Authorization") == "Bearer test-token"
+    assert left is not None
+    assert left.get_header("Authorization") is None
+
+
+def test_fetch_opens_with_token_bound_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.helpers.build.test_map_fetch import _TokenBoundRedirectHandler, _fetch
+
+    seen: dict[str, object] = {}
+
+    class _Opener:
+        def open(self, request: object, timeout: float = 0) -> object:
+            seen["request"] = request
+            seen["timeout"] = timeout
+            return object()
+
+    def fake_build_opener(*handlers: object) -> _Opener:
+        seen["handlers"] = handlers
+        return _Opener()
+
+    monkeypatch.setattr(
+        "scripts.helpers.build.test_map_fetch.urllib.request.build_opener",
+        fake_build_opener,
+    )
+    request = urllib.request.Request("https://gitcode.com/test_map.json")
+    assert _fetch(request) is not None
+    assert seen["request"] is request
+    assert seen["timeout"] == 30
+    handlers = seen["handlers"]
+    assert handlers == (_TokenBoundRedirectHandler,)
+
+
+def test_download_refuses_without_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv("ATOMGIT_TOKEN", raising=False)
+
+    def fake_fetch(_request: object) -> object:
+        raise AssertionError("request must not be sent without ATOMGIT_TOKEN")
+
+    monkeypatch.setattr("scripts.helpers.build.test_map_fetch._fetch", fake_fetch)
+    with caplog.at_level("INFO"), pytest.raises(MapFetchError, match="ATOMGIT_TOKEN is unset"):
+        download_test_map(base_branch="master", dest=tmp_path / "test_map.json")
+    assert "Bearer" not in caplog.text
 
 
 def test_download_wraps_invalid_url_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,6 +300,8 @@ def test_download_wraps_invalid_url_template(tmp_path: Path, monkeypatch: pytest
 
 
 def test_download_rejects_non_object_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ATOMGIT_TOKEN", "test-token")
+
     class _Resp:
         def read(self) -> bytes:
             return b"[1, 2]"
@@ -206,8 +313,8 @@ def test_download_rejects_non_object_json(tmp_path: Path, monkeypatch: pytest.Mo
             return None
 
     monkeypatch.setattr(
-        "scripts.helpers.build.test_map_fetch.urllib.request.urlopen",
-        lambda _url, timeout=0: _Resp(),
+        "scripts.helpers.build.test_map_fetch._fetch",
+        lambda _request: _Resp(),
     )
     with pytest.raises(MapFetchError, match="root must be an object"):
         download_test_map(base_branch="master", dest=tmp_path / "test_map.json")

@@ -108,10 +108,12 @@ def test_corrupt_coverage_files_detects_unreadable_and_incomplete_schema(tmp_pat
 def test_pytest_xdist_args_default_uses_cpu_count(monkeypatch: pytest.MonkeyPatch) -> None:
     """Default path reads cpu_count in coverage_config and caps again in pytest_runner."""
     monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    monkeypatch.setattr("scripts.helpers.common.pytest_runner._cgroup_cpu_limit", lambda: None)
     assert pytest_xdist_args() == ["-n", "4", "--dist", "worksteal"]
 
 
 def test_pytest_xdist_args_with_collected_count(monkeypatch: pytest.MonkeyPatch) -> None:
     """collected_count bypasses coverage_config cpu_count; xdist_worker_args still caps by cpu."""
     monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr("scripts.helpers.common.pytest_runner._cgroup_cpu_limit", lambda: None)
     assert pytest_xdist_args(collected_count=3) == ["-n", "3", "--dist", "worksteal"]

@@ -26,15 +26,20 @@ import pytest
 
 from scripts.helpers.common.pytest_runner import (
     PYTEST_IGNORE_ADDOPTS,
+    _cgroup_cpu_limit,
     _parse_collect_only_node_ids,
     _parse_not_found_node_ids,
     _parse_plugin_node_ids,
+    _read_cpu_max,
+    _read_cpu_quota_files,
     _run_collect_only,
+    _whole_cpus,
     build_pytest_cmd,
     collect_all_test_node_ids,
     collect_test_node_ids,
     count_collected_tests,
     filter_collectable_node_ids,
+    schedulable_cpu_count,
     xdist_worker_args,
 )
 from tests.helpers.fake_subprocess import FakeCompleted
@@ -53,6 +58,12 @@ def test_pytest_ignore_addopts_value() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _unlimited_cgroup_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep worker-count assertions off this process's real CPU quota."""
+    monkeypatch.setattr("scripts.helpers.common.pytest_runner._cgroup_cpu_limit", lambda: None)
+
+
 def test_xdist_worker_args_zero_returns_empty() -> None:
     assert xdist_worker_args(0) == []
 
@@ -64,18 +75,60 @@ def test_xdist_worker_args_positive_caps_at_cpu_count(
     assert xdist_worker_args(3) == ["-n", "3", "--dist", "worksteal"]
 
 
-def test_xdist_worker_args_limited_by_cpu_count(
+def test_xdist_worker_args_limited_by_affinity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(os, "cpu_count", lambda: 128)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(2)))
     assert xdist_worker_args(100) == ["-n", "2", "--dist", "worksteal"]
 
 
-def test_xdist_worker_args_cpu_count_none_uses_one(
+def test_xdist_worker_args_affinity_error_uses_cpu_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def _boom(_pid: int) -> set[int]:
+        raise OSError("affinity unavailable")
+
+    monkeypatch.setattr(os, "sched_getaffinity", _boom)
     monkeypatch.setattr(os, "cpu_count", lambda: None)
     assert xdist_worker_args(5) == ["-n", "1", "--dist", "worksteal"]
+
+
+def test_xdist_worker_args_caps_at_cgroup_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 128)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(128)))
+    monkeypatch.setattr("scripts.helpers.common.pytest_runner._cgroup_cpu_limit", lambda: 32)
+    assert schedulable_cpu_count() == 32
+    assert xdist_worker_args(4000) == ["-n", "32", "--dist", "worksteal"]
+
+
+def test_read_cpu_max_unlimited_and_quota(tmp_path: Path) -> None:
+    unlimited = tmp_path / "unlimited"
+    unlimited.write_text("max 100000\n", encoding="utf-8")
+    assert _read_cpu_max(unlimited) is None
+    quota = tmp_path / "quota"
+    quota.write_text("3200000 100000\n", encoding="utf-8")
+    assert _read_cpu_max(quota) == 32
+
+
+def test_cgroup_cpu_limit_returns_v2_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("scripts.helpers.common.pytest_runner._read_cpu_max", lambda _path: 16)
+    assert _cgroup_cpu_limit() == 16
+
+
+def test_read_cpu_quota_files_missing_unlimited_and_invalid(tmp_path: Path) -> None:
+    missing = tmp_path / "missing"
+    assert _read_cpu_quota_files(missing, missing) is None
+    period = tmp_path / "period"
+    period.write_text("100000\n", encoding="utf-8")
+    unlimited = tmp_path / "unlimited"
+    unlimited.write_text("-1\n", encoding="utf-8")
+    assert _read_cpu_quota_files(unlimited, period) is None
+    invalid = tmp_path / "invalid"
+    invalid.write_text("nope\n", encoding="utf-8")
+    assert _read_cpu_quota_files(invalid, period) is None
+    assert _whole_cpus("0", "100000") is None
+    assert _whole_cpus("100000", "0") is None
 
 
 # ---------------------------------------------------------------------------
