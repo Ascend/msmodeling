@@ -35,16 +35,18 @@ served_model_name="model"
 [[vllm_pd.nodes]]
 role="prefill"
 ssh_ip="p-host"
+ssh_user="worker"
 gpu_ids=[0,1]
 [[vllm_pd.nodes]]
 role="decode"
 ssh_ip="d-host"
+ssh_user="worker"
 gpu_ids=[0,1]
 ''',
             encoding="utf-8",
         )
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(ROOT / "contrib/optix/vllm_pd_simulator") + ":" + str(ROOT)
+    environment["PYTHONPATH"] = str(ROOT / "contrib/optix/vllm_pd_simulator") + os.pathsep + str(ROOT)
     return subprocess.run(
         [
             sys.executable,
