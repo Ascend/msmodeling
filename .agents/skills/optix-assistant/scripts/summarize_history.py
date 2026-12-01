@@ -24,11 +24,14 @@ from typing import Any, Dict, List
 from optix_assistant_common import read_json
 
 
-def _build_trend(values: List[float], label: str) -> str:
+def _build_trend(values: List[float], label: str, higher_is_better: bool = False) -> str:
     """Build a trend arrow from a list of values."""
     if len(values) < 2:
         return f"{label}: {values[0] if values else 'N/A'}"
-    direction = "↓ 改善中" if values[-1] < values[0] else "↑ 恶化中" if values[-1] > values[0] else "→ 持平"
+    first, last = values[0], values[-1]
+    improving = last > first if higher_is_better else last < first
+    arrow = "↑" if last > first else "↓"
+    direction = "→ 持平" if first == last else f"{arrow} {'改善中' if improving else '恶化中'}"
     arrows = " → ".join(
         f"{v:.1f}" if isinstance(v, float) and v < 1e6 else f"{v:.0f}" if isinstance(v, float) else str(v)
         for v in values
@@ -91,8 +94,8 @@ def main():
         lines.append(
             f"| {t.get('candidate_id')} | {t.get('fitness', 'inf')} "
             f"| {perf.get('generate_speed', '-')} tok/s "
-            f"| {perf.get('time_to_first_token', '-')}ms "
-            f"| {perf.get('time_per_output_token', '-')}ms "
+            f"| {perf.get('time_to_first_token', '-')} s "
+            f"| {perf.get('time_per_output_token', '-')} s "
             f"| {slo_label} "
             f"| {state_label} |"
         )
@@ -114,7 +117,7 @@ def main():
             if tp:
                 throughputs.append(tp)
     if throughputs:
-        lines.append(_build_trend(throughputs, "- best_throughput (tok/s)"))
+        lines.append(_build_trend(throughputs, "- best_throughput (tok/s)", higher_is_better=True))
 
     # Best candidate
     if trials:
@@ -144,7 +147,7 @@ def main():
                 "### 达标最优（硬约束 TPOT/TTFT）",
                 f"- 候选: {best_compliant.get('candidate_id')}",
                 f"- 吞吐: {perf.get('generate_speed')} tok/s",
-                f"- TPOT: {perf.get('time_per_output_token')}ms | TTFT: {perf.get('time_to_first_token')}ms",
+                f"- TPOT: {perf.get('time_per_output_token', '-')} s | TTFT: {perf.get('time_to_first_token', '-')} s",
                 f"- fitness: {best_compliant.get('fitness')}",
             ]
         )
