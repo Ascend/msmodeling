@@ -1129,10 +1129,13 @@ class PdFullServiceConfig(PdDisaggPhaseConfig):
     enabled: bool = Field(default=False, description="Automatically deploy and benchmark the full PD service")
 
     engine: Literal["vllm_pd"] = "vllm_pd"
-    benchmark_policy: Literal["vllm_benchmark", "ais_bench"] = "vllm_benchmark"
-    fine_tune_mode: Literal["pd_mixed"] = "pd_mixed"
+    benchmark_policy: Literal["vllm_benchmark", "ais_bench", "aisbench_auto"] = "vllm_benchmark"
+    fine_tune_mode: Literal["pd_mixed", "pd_disaggregation"] = "pd_mixed"
     benchmark_run_count: int = Field(
         default=2, ge=1, description="Full-service passes: warm up on preceding passes and score only the final pass"
+    )
+    search_result_path: Path | None = Field(
+        default=None, description="Import a completed P/D search run directory or its summary JSON"
     )
     prefill_others: str | None = Field(default=None, description="Replace Prefill serve arguments for deployment only")
     decode_others: str | None = Field(default=None, description="Replace Decode serve arguments for deployment only")
@@ -1154,6 +1157,17 @@ class PdFullServiceConfig(PdDisaggPhaseConfig):
             raise ValueError("full_service may tune only CONCURRENCY, REQUESTRATE and NUM_PROMPTS")
         if any(field.config_position != "env" for field in self.target_field):
             raise ValueError("full_service load fields must use config_position='env'")
+        if self.fine_tune_mode == "pd_disaggregation":
+            request_rate = next(field for field in self.target_field if field.name == "REQUESTRATE")
+            if (
+                request_rate.constant is not None
+                or isclose(request_rate.min, request_rate.max)
+                or request_rate.max <= 0
+            ):
+                raise ValueError(
+                    "full_service pd_disaggregation requires a configurable REQUESTRATE range "
+                    "(min < max, max > 0) covering the measured QPS"
+                )
         return self
 
 

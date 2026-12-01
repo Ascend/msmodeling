@@ -107,7 +107,7 @@ nano pd_full.toml
 - P/D 服务参数及各自固定启动参数自动传递到部署插件；两侧 TP×DP 必须与各自每实例卡数一致，当前插件要求 PP=1，DP>1 适用于 MoE 模型。
 - `full_service.target_field` 仅配置 `CONCURRENCY`、`REQUESTRATE` 和可选 `NUM_PROMPTS`，前两项必须存在；最后阶段固定配比与服务参数，复用同一套服务微调负载，不再跑 PSO。
 - 仅适用于真实 PD 节点的 vLLM 参数可放入 `full_service.prefill_additional_config` / `decode_additional_config`，合并到对应角色的 `--additional-config`；例如 `decode_additional_config = { recompute_scheduler_enable = true }`。单侧搜索不启用它们，已搜索参数仍优先。
-- 最后阶段单独配置端到端 TTFT/TPOT 目标和 benchmark 负载，使用完整输出长度。支持 `vllm_benchmark`、`ais_bench`；工具自动绑定 Proxy 地址。AISBench 可复用 D 模型配置，要求单个显式模型、地址为字面量，结束后恢复该配置文件。
+- 最后阶段单独配置端到端 TTFT/TPOT 目标和 benchmark 负载，使用完整输出长度。支持 `vllm_benchmark`、`ais_bench` 和 `aisbench_auto`，工具自动绑定 Proxy 地址。AISBench 可复用 D 模型配置，要求单个显式模型、地址为字面量，结束后恢复该配置文件。使用 [AISBench Auto](../../../contrib/optix/aisbench_auto/README.md) 时，OptiX 会将运行脚本同级的 `config.py` 临时指向 Proxy，并在清理阶段恢复。
 - SSH、模型、vLLM、CANN、KV Connector 以及 Proxy 脚本须在执行前就绪，部署插件负责服务启停与健康检查。所有资源应为本次测试专用；单侧搜索依然在当前控制端配置的设备上依次执行。
 
 </details>
@@ -365,6 +365,31 @@ gpu_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] # 【按实际�
 ```
 
 注意三处 `model` 路径和两份 AISBench 配置中的 `path` 要一致；`served_model_name` 与 AISBench 的 `model` 保持一致。P 和 D 单侧时延目标与完整服务目标分别填写，单位均为秒。
+
+### 3.1 选择完整服务微调算法
+
+在 `[pd_disagg.full_service]` 中设置 `fine_tune_mode`。该配置独立于顶层和 P/D 单侧的同名设置。
+
+- `pd_mixed` 为默认值，按时延偏差比例调整并发和请求率，支持固定请求率。
+- `pd_disaggregation` 先以请求率 `0` 不限速探测 Proxy，用实测 QPS 初始化请求率，再按 TPOT 调整并发。并发无法继续调整时，按 TTFT 调整请求率，目标区间为 `[0.8 × ttft_slo, ttft_slo]`。要求 `REQUESTRATE` 可调，即省略 `constant`，且 `min < max`、`max > 0`，范围须覆盖探测到的 QPS。
+
+两种算法都复用已启动的服务，跳过 PSO 和单独的请求率标定。顶层 `max_fine_tune` 限制微调次数。选参时优先取 TTFT、TPOT 和成功率均达标的候选中请求吞吐最高的一项，报告会记录使用的算法。
+
+### 3.2 导入已有 P/D 搜索结果
+
+如果上一轮 P、D 单侧搜索都成功，可在已有的完整服务配置节中增加路径，直接重试部署和负载微调：
+
+```toml
+[pd_disagg.full_service]
+enabled = true
+search_result_path = "./output/pd_disagg/previous_run_id"
+```
+
+路径可填上一轮运行目录，或其中的 `pd_disagg_summary.json`。目录中须保留 `prefill/phase_result.json` 和 `decode/phase_result.json`。两个阶段都须记录成功状态、选中的服务参数和有效请求吞吐。上一轮完整服务可以失败，原始压测日志和 CSV 可选。导入只使用已选中的一组 P/D 结果。重新执行单侧搜索时，`top_k` 用于纳入更多候选。
+
+仍按第 4 节运行。OptiX 读取历史参数和 QPS，按当前卡数预算重新计算配比，部署并微调服务，在本次输出中记录来源。省略路径时正常运行 P/D 搜索，关闭完整服务时忽略该路径。
+
+新输出件记录模型、每实例卡数和单侧服务配置指纹。单侧服务配置变化时需要重新搜索。复用没有指纹的旧输出件前，请核对原模型、TP/DP、每实例卡数、压测负载和硬件。
 
 ## 4. 运行完整流程
 

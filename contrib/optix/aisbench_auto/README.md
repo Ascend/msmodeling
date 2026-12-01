@@ -35,7 +35,29 @@ others = "--dataset_type prefix_cache --prefix_test --repeat 1 --repeat_rate 50%
 
 插件每轮重新解析实际路径（包含 `..` 和符号链接），禁止结果目录等于或包含工作目录，也禁止其与 OptiX 寻优结果目录（主配置的 `output`）相同、位于该目录内或包含该目录。工作目录下的专用子目录（例如 `outputs/default`）仍可使用，但不能与 OptiX 结果目录重叠；当前进程工作目录和用户家目录也禁止作为输出目录。路径已存在且不是目录时会报错。清理后仍有内容或无法检查时会中止本轮，不启动外部脚本。保护仅覆盖已知目录，其他重要目录仍须由用户避免配置为可清理的输出目录。
 
-模型、服务地址、数据生成、前缀预热、鉴权和工具依赖均在原工具侧配置。插件不复制工具源码，也不读取或修改工具的 `config.py`。
+模型路径、数据生成、前缀预热、鉴权和工具依赖在原工具侧配置。普通寻优及 P/D 单侧搜索使用工具 `config.py` 中的服务地址；完整服务阶段自动切换到 Proxy，具体规则见下文。插件不复制工具源码。
+
+## PD 分离搜索与完整服务微调
+
+P 搜索、D 搜索及其候选微调均可设置 `benchmark_policy = "aisbench_auto"`。开启 `pd_disagg.full_service.enabled = true` 后，完整服务负载微调也支持相同插件。各阶段通过 `benchmark_command_overrides.others` 分别配置原工具参数；它会整段替换全局 `others`，不会合并。可合并的示例见 [config.pd.example.toml](config.pd.example.toml)，服务参数、资源池和 SSH 配置仍沿用已有 PD 配置。
+
+```bash
+python -m pip install --no-deps -e contrib/optix/aisbench_auto -e contrib/optix/vllm_pd_simulator
+msmodeling optix --mode pd_disagg -e vllm -b aisbench_auto -c /path/to/pd_config.toml
+```
+
+完整服务在部署规划完成后，通过 `bind_service_endpoint()` 修改**实际运行脚本同级目录的 `config.py`**，不是按 `work_path` 猜测配置位置：
+
+- `HOST_IP`、`HOST_PORT`、`MODEL_NAME` 替换为生成的 Proxy 地址、端口和服务模型名。原 `HOST_PORT` 为整数字面量时写为整数，其余情况写为字符串。
+- 非空 `URL` 同步切换到 HTTP Proxy，保留接口路径、查询参数和片段；空 `URL` 保持为空。支持 IPv6 地址。
+- `MODEL_PATH`、`WORK_PATH`、`OUTPUT_DIR`、`API_KEY`、`POD_INFO` 等其余配置保持原样。模型路径应指向本地可读的正确 tokenizer；`POD_INFO` 用于缓存指标采集，需要填写提供 `/metrics` 的实际服务节点，不能默认认为 Proxy 提供这些指标。
+- 三个必需变量须各有一个独立的顶层赋值；可选 `URL` 必须是字符串字面量。缺失或有歧义时在压测启动前报错，不执行或导入该配置。修改时保留其他源码，结束或失败后恢复原始字节，并清除该配置的 Python 字节码缓存，避免快速切换地址时继续读旧配置。
+
+同一完整服务的基线、预热轮和所有负载微调轮均复用这个 Proxy 地址；每次压测停止不会提前恢复配置，由完整服务收尾统一恢复。已有 `standard` 模式接入人工部署的 PD 服务时，将 Proxy 地址配置在外部 `config.py` 即可。
+
+P 阶段通常使用单 token 输出；D 阶段可通过 `--dataset_type prefix_cache --prefix_test` 先预热公共前缀再压测，也可用普通数据集的 `--repeat 2` 对同一份完整输入重复压测。前者的共享前缀比例和后者的完整输入复用是不同测量口径。服务是否开启 prefix cache 仍由对应阶段的 vLLM 启动配置决定，插件不会自动打开缓存。
+
+`benchmark_run_count` 是 OptiX 外层的执行次数，`--repeat`、`--prefix_test` 是工具内部的执行方式。两者叠加：例如外层为 2、工具启用前缀预热时，总共调用四次 AISBench，最终计分取最后一次正式压测。单侧阶段外层次数大于 1 时需要 `use_request_rate_calibration = false`；完整服务沿用原有预热和负载微调逻辑，不因接入本插件而重启服务。
 
 ## 安装和运行
 

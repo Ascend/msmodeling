@@ -1,0 +1,79 @@
+# Merge into an existing vLLM PD configuration with its service fields and pool.
+# Install both optional plugins before enabling the complete pipeline.
+# The local tool's config.py must match the standalone vLLM endpoint and model.
+use_request_rate_calibration = false
+manage_simulator_lifecycle = true
+
+[aisbench_auto]
+work_path = "/opt/aisbench_auto_tools_prefix"
+# Must match OUTPUT_DIR in the tool's config.py.
+output_path = "outputs/default"
+
+[aisbench_auto.command]
+executable = "python3"
+script = "aisbench_test.py"
+others = "--input_len 2048 --output_len 128 --data_num 32"
+
+[[aisbench_auto.target_field]]
+name = "CONCURRENCY"
+config_position = "env"
+dtype = "int"
+min = 1
+max = 16
+value = 8
+
+[[aisbench_auto.target_field]]
+name = "REQUESTRATE"
+config_position = "env"
+dtype = "float"
+min = 0
+max = 32
+value = 0
+
+# Keep existing per-phase serving search fields. If a phase declares its own
+# target_field, include CONCURRENCY and REQUESTRATE there as well.
+[pd_disagg]
+total_devices = 16
+prefill_devices_per_instance = 8
+decode_devices_per_instance = 8
+
+[pd_disagg.prefill]
+benchmark_policy = "aisbench_auto"
+benchmark_run_count = 1
+
+[pd_disagg.prefill.benchmark_command_overrides]
+others = "--dataset_type normal --repeat 1 --seed 2 --input_len 2048 --output_len 1 --data_num 32"
+
+[pd_disagg.decode]
+benchmark_policy = "aisbench_auto"
+benchmark_run_count = 1
+
+[pd_disagg.decode.benchmark_command_overrides]
+others = "--dataset_type prefix_cache --prefix_test --repeat_rate 50% --prefix_num 1 --dp 1 --seed 2 --input_len 2048 --output_len 128 --data_num 32"
+
+[pd_disagg.full_service]
+enabled = true
+benchmark_policy = "aisbench_auto"
+# OptiX repeats the complete tool invocation, scoring only the final pass.
+benchmark_run_count = 2
+ttft_slo = 3.0
+tpot_slo = 0.05
+
+[pd_disagg.full_service.benchmark_command_overrides]
+others = "--dataset_type normal --repeat 1 --seed 2 --input_len 2048 --output_len 128 --data_num 32"
+
+[[pd_disagg.full_service.target_field]]
+name = "CONCURRENCY"
+config_position = "env"
+dtype = "int"
+min = 1
+max = 16
+value = 8
+
+[[pd_disagg.full_service.target_field]]
+name = "REQUESTRATE"
+config_position = "env"
+dtype = "float"
+min = 0
+max = 32
+value = 0

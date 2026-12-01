@@ -28,7 +28,10 @@ from optix.optimizer.plugins.benchmark import AisBench
 from optix.optimizer.utils import remove_file
 
 from .config import AisBenchAutoConfig
+from .endpoint import bind_endpoint
 from .results import AisBenchResultReader, select_result_output
+
+_ENDPOINT_CONFIG_NAME = "config.py"
 
 
 class AisBenchAuto(BenchmarkInterface):
@@ -47,7 +50,33 @@ class AisBenchAuto(BenchmarkInterface):
         self.config.output_path = (self.work_path / self.config.output_path.expanduser()).resolve()
         self.mindie_benchmark_perf_columns = [name.lower().strip() for name in MINDIE_BENCHMARK_PERF_COLUMNS]
         self._result_reader = None
+        self._endpoint_config_path = None
+        self._endpoint_original = None
         self.update_command()
+
+    def bind_service_endpoint(self, *, host, port, model):
+        """Bind to the PD Proxy. The full-service runner restores the original in cleanup."""
+        config_path = self.script_path.resolve().with_name(_ENDPOINT_CONFIG_NAME)
+        if self._endpoint_original is not None and config_path != self._endpoint_config_path:
+            raise ValueError("Restore the AISBench Auto endpoint before changing the tool script")
+        original = self._endpoint_original if self._endpoint_original is not None else config_path.read_bytes()
+        bound = bind_endpoint(original, host=host, port=port, model=model)
+        self._endpoint_config_path = config_path
+        self._endpoint_original = original
+        self._write_endpoint_config(bound)
+
+    def _write_endpoint_config(self, content):
+        self._endpoint_config_path.write_bytes(content)
+        # A same-size edit within one second can otherwise reuse stale endpoints.
+        for cached in (self._endpoint_config_path.parent / "__pycache__").glob("config.*.pyc"):
+            cached.unlink(missing_ok=True)
+
+    def restore_service_endpoint(self):
+        """Restore the exact original config, including comments and line endings."""
+        if self._endpoint_original is not None:
+            self._write_endpoint_config(self._endpoint_original)
+            self._endpoint_original = None
+            self._endpoint_config_path = None
 
     def update_command(self):
         config = self.config.command
@@ -59,6 +88,7 @@ class AisBenchAuto(BenchmarkInterface):
             script = self.work_path / script
         if not script.is_file():
             raise ValueError(f"Benchmark script not found: {script}")
+        self.script_path = script
         self.command = [
             str(Path(executable).absolute()),
             str(script),

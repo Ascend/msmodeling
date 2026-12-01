@@ -41,7 +41,7 @@ uv run --no-sync msmodeling optix --mode pd_disagg -c ./pd_full.toml
 - The serving parameters of P and D and their respective fixed startup parameters are passed to the deployment plugin automatically. The TP×DP of each side must match the number of devices per instance on that side. The current plugin requires PP=1. DP>1 applies to MoE models.
 - `full_service.target_field` configures only `CONCURRENCY`, `REQUESTRATE`, and the optional `NUM_PROMPTS`, and the first two must be present. The final phase fixes the ratio and the serving parameters, and reuses the same load settings for service fine-tuning. It does not run PSO again.
 - vLLM parameters that apply only to real PD nodes can be placed in `full_service.prefill_additional_config`/`decode_additional_config`, and they are merged into the `--additional-config` of the corresponding role, for example, `decode_additional_config = { recompute_scheduler_enable = true }`. Single-side searches do not enable them, and the searched parameters still take precedence.
-- The final phase configures the end-to-end TTFT/TPOT targets and the benchmark load separately, and uses the full output length. `vllm_benchmark` and `ais_bench` are supported, and the tool binds the Proxy address automatically. AISBench can reuse the D model configuration, which requires a single explicit model and a literal address, and the configuration file is restored after the run.
+- The final phase configures the end-to-end TTFT/TPOT targets and the benchmark load separately, and uses the full output length. `vllm_benchmark`, `ais_bench`, and `aisbench_auto` are supported, and the tool binds the Proxy address automatically. AISBench can reuse the D model configuration, which requires a single explicit model and a literal address, and the configuration file is restored after the run.
 - SSH access, the model, vLLM, CANN, the KV Connector, and the Proxy scripts must be ready before execution. The deployment plugin starts and stops the services and performs health checks. All resources must be dedicated to this test. Single-side searches still run in sequence on the devices configured on the current controller.
 
 When you set `enabled = true`, view **`output/pd_disagg/<run_id>/final_result.md`** directly after the run finishes. The command prints the path of this file at the end. The report presents the following in a single file:
@@ -55,6 +55,35 @@ If the process fails midway, the same report records the failed phase, the error
 
 The existing `pd_disagg_summary.json`, `full_service/deployment.json`, the `phase_result.json` of each phase, and the CSV files are retained for traceability. For daily checks of the final result, you do not need to open them one by one. When `enabled = false` or the complete service is not configured, this report is not generated, and the status, files, and viewing method of step-by-step mode remain unchanged. The complete service stops automatically after it finishes.
 
+
+<a id="choosing-the-full-service-fine-tuning-algorithm"></a>
+
+### 1.1 Choosing the Full-Service Fine-Tuning Algorithm
+
+Set `fine_tune_mode` in `[pd_disagg.full_service]`. This setting is independent of the top-level and single-side modes.
+
+- `pd_mixed` is the default. It adjusts concurrency and request rate in proportion to latency deviations and supports a fixed request rate.
+- `pd_disaggregation` probes the Proxy at an unlimited request rate (`0`) to measure QPS. It uses that QPS to initialize the finite request rate, adjusts concurrency based on TPOT, and then adjusts request rate toward the TTFT range `[0.8 * ttft_slo, ttft_slo]` when concurrency cannot change further. Configure an adjustable `REQUESTRATE` with no `constant`, `min < max`, and `max > 0`. The range must cover the measured QPS.
+
+Both algorithms reuse the running deployment, skip PSO, and disable separate request-rate calibration. The top-level `max_fine_tune` limits refinement iterations. Final selection prefers the highest request throughput among candidates meeting the TTFT, TPOT, and success-rate SLOs. The report records the selected algorithm.
+
+<a id="reusing-search-results-to-retry-the-full-service"></a>
+
+### 1.2 Reusing Search Results to Retry the Full Service
+
+When both single-side searches succeeded, set the path to the previous run directory or to its `pd_disagg_summary.json`:
+
+```toml
+[pd_disagg.full_service]
+enabled = true
+search_result_path = "./output/pd_disagg/previous_run_id"
+```
+
+Keep `prefill/phase_result.json` and `decode/phase_result.json` beside the summary. Both phases must report success and include the selected serving parameters and valid request throughput. The previous overall run can have failed, and the original benchmark logs and CSV files are optional. The import uses one selected P/D pair. A fresh search uses `top_k` to include additional candidates.
+
+Rerun the same `--mode pd_disagg` command above. OptiX imports the selected parameters and QPS, recalculates the ratio for the current device budget, and deploys and refines the service. It records the source in the new run. With the path omitted, OptiX performs both searches. With the full service disabled, it ignores the path.
+
+New artifacts record the model, devices per instance, and a fingerprint of the single-side serving configuration. If the single-side serving configuration changes, run the search again. For older artifacts without a fingerprint, verify the original model, TP/DP, devices per instance, workload, and hardware before reuse.
 
 <a id="preparing-the-environment-and-configuration-files"></a>
 
@@ -265,6 +294,8 @@ The `pd_disaggregation` fine-tuning of Decode adjusts the concurrency by TPOT fi
 <a id="24-how-to-modify-the-configuration-when-using-aisbench"></a>
 
 ### 3.4 How to Modify the Configuration When Using AISBench
+
+For the optional `aisbench_auto` plugin, set the corresponding phase’s `benchmark_policy` to `"aisbench_auto"` and configure its workload in `benchmark_command_overrides.others`. Single-side searches use the endpoint in the tool’s `config.py`. For automated full-service refinement, OptiX temporarily sets the Proxy endpoint in the configuration beside the tool script and restores the file on cleanup. See the [plugin guide and configuration example](../../../contrib/optix/aisbench_auto/README.md).
 
 Change the `benchmark_policy` of both phases to `"ais_bench"`, and then change the preceding `benchmark_command_overrides` to the AISBench configuration. For example, for the P phase:
 

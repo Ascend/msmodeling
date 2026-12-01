@@ -25,11 +25,15 @@ from loguru import logger
 from ..config.config import OptimizerConfigField
 from .errors import PdDisaggError
 from .optimizer import PSOOptimizer
-from .pd_common import PHASES, write_json
+from .pd_common import PHASES, benchmark_load_field_names, phase_serving_fields, write_json
 
 
 class FullServiceOptimizer(PSOOptimizer):
     """Prefer highest request throughput among fully SLO-compliant trials."""
+
+    def _should_keep_service_for_fine_tune(self):
+        # Both load algorithms reuse the deployment established by the baseline.
+        return self.manage_simulator_lifecycle
 
     def best_params(self, fitness_list, params_list, performance_list):
         feasible = [
@@ -92,8 +96,9 @@ class OptixFullServiceRunner:
 
         plans = {}
         for role in PHASES:
+            phase = getattr(self.settings.pd_disagg, role)
             command = self.settings.vllm.command.model_dump()
-            command.update(getattr(self.settings.pd_disagg, role).simulator_command_overrides)
+            command.update(phase.simulator_command_overrides)
             deployment_others = getattr(self.phase, f"{role}_others")
             if deployment_others is not None:
                 command["others"] = deployment_others
@@ -104,18 +109,15 @@ class OptixFullServiceRunner:
                 command["others"] = (
                     command.get("others", "") + " --additional-config " + shlex.quote(json.dumps(additional))
                 )
-            definitions = getattr(self.settings.pd_disagg, role).target_field or self.settings.vllm.target_field
+            definitions = phase_serving_fields(self.settings, role)
             if results is None:
-                fields = [
-                    field
-                    for field in definitions
-                    if field.name not in {"CONCURRENCY", "MAXCONCURRENCY", "REQUESTRATE", "NUM_PROMPTS"}
-                ]
+                fields = definitions
             else:
                 result = results[role]
                 if result.service_params is None:
                     raise PdDisaggError(f"Missing service parameter handoff for {role}")
                 positions = {field.name: field.config_position for field in definitions}
+                load_names = benchmark_load_field_names(phase)
                 fields = [
                     OptimizerConfigField.model_construct(
                         name=name,
@@ -123,6 +125,7 @@ class OptixFullServiceRunner:
                         config_position=positions.get(name, "run"),
                     )
                     for name, value in result.service_params.items()
+                    if name.casefold() not in load_names
                 ]
             plans[role] = plan_role(
                 command,
@@ -236,6 +239,7 @@ class OptixFullServiceRunner:
                 "slo_met": slo_met,
                 "fitness": result.fitness,
                 "benchmark_params": result.params,
+                "fine_tune_mode": self.phase.fine_tune_mode,
                 "performance_index": performance.model_dump(mode="json"),
                 "csv": str(csv_path),
                 "deployment": str(output_dir / "deployment.json"),

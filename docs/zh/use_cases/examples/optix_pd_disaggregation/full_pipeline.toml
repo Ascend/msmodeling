@@ -148,6 +148,9 @@ others = "--datasets gsm8k_gen_0_shot_cot_str_perf --num-prompts $NUM_PROMPTS --
 # 自动完整链路：同一次运行中部署集群，并通过 Proxy 微调压测负载。
 # 按实际环境修改以下主机、卡号、通信网卡；auto 角色允许按推荐配比自动分配。
 [pd_disagg.full_service]
+# 复用已完成的 P/D 搜索时，填写旧运行目录或其 pd_disagg_summary.json；省略时重新搜索。
+# search_result_path = "./output/pd_disagg/previous_run_id"
+fine_tune_mode = "pd_mixed" # 可改为 pd_disaggregation；请求率范围须覆盖完整服务实测 QPS
 benchmark_policy = "ais_bench"
 ttft_slo = 3.0
 tpot_slo = 0.05

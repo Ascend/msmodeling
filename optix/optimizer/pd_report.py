@@ -176,8 +176,13 @@ def write_final_report(run_dir: Path, summary: dict, config) -> Path:
         lines += ["请按模型、输入输出长度和业务要求显式配置完整链路 TTFT 目标。", ""]
     lines += _table(["指标", "实测值", "目标", "结论"], _metric_rows(full.get("performance_index") or {}, phase))
     lines += _table(["最终负载参数", "值"], (full.get("benchmark_params") or {}).items())
+    strategy = (
+        "先不限速探测 QPS，再按 TPOT 调整并发、按 TTFT 调整请求率。"
+        if phase.fine_tune_mode == "pd_disaggregation"
+        else "在各字段配置范围内联合调整并发和请求率，固定字段保持固定。"
+    )
     lines += [
-        "负载微调策略：pd_mixed，在各字段配置范围内联合调整并发和请求率，固定字段保持固定。",
+        f"负载微调策略：{phase.fine_tune_mode}，{strategy}",
         "",
         "完整服务阶段固定 use_request_rate_calibration=false；顶层请求率标定开关不作用于本阶段。",
         "",
@@ -208,9 +213,19 @@ def write_final_report(run_dir: Path, summary: dict, config) -> Path:
         "单侧指标用于选参和计算配比，与完整服务实测分别展示。",
         "",
         "硬件一致性：未采集单侧搜索与部署节点的卡型号，未自动核对硬件一致性。"
-        "单侧搜索在当前控制端配置的设备上执行；部署节点型号、显存或带宽不同时，需另行验证参数适用性。",
+        "部署节点型号、显存或带宽与单侧搜索环境不同时，需另行验证参数适用性。",
         "",
     ]
+    imported = summary.get("search_results_import")
+    if imported:
+        lines += [
+            f"P/D 结果来源：导入运行 {_cell(imported.get('run_id'))}，本轮未重新执行单侧搜索。",
+            "",
+            f"来源文件：{_cell(imported.get('summary'))}",
+            "",
+        ]
+        if not imported.get("serving_context_verified"):
+            lines += ["旧结果缺少搜索配置记录，未自动核对模型、并行策略及每实例卡数，请按原搜索环境确认。", ""]
     lines += _table(
         ["阶段", "状态", "QPS（请求/秒）", "TTFT（秒）", "TPOT（秒）", "成功率"],
         [
@@ -224,11 +239,14 @@ def write_final_report(run_dir: Path, summary: dict, config) -> Path:
         lines += _table(["服务参数", "值"], (result.get("service_params") or {}).items())
         lines += _table(["单侧压测参数", "值"], (result.get("benchmark_params") or {}).items())
         role_config = getattr(config, role)
-        lines += [
-            f"每个候选压测轮数：{role_config.benchmark_run_count}；"
-            + ("前面各轮预热，仅最后一轮计分。" if role_config.benchmark_run_count > 1 else "单轮计分。"),
-            "",
-        ]
+        if imported:
+            lines += ["以上为历史搜索实测结果，本轮仅复用参数和容量，不重新执行该阶段压测。", ""]
+        else:
+            lines += [
+                f"每个候选压测轮数：{role_config.benchmark_run_count}；"
+                + ("前面各轮预热，仅最后一轮计分。" if role_config.benchmark_run_count > 1 else "单轮计分。"),
+                "",
+            ]
     lines += ["## 配比推荐", "", f"理论 P:D = {_cell(summary.get('pd_ratio'))}:1", ""]
     if summary.get("allocation_warning"):
         lines += [_cell(summary["allocation_warning"]), ""]

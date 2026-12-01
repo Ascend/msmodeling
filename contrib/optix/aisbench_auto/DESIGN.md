@@ -32,6 +32,7 @@ msmodeling optix -e vllm -b aisbench_auto -c /path/to/config.toml
 | `aisbench_auto/__init__.py` | 暴露公共注册入口 `register()` |
 | `aisbench_auto/config.py` | 定义命令、benchmark 配置及扩展 Settings |
 | `aisbench_auto/benchmark.py` | 实现 `AisBenchAuto(BenchmarkInterface)` |
+| `aisbench_auto/endpoint.py` | 静态改写工具配置中的完整服务地址，保留其余配置 |
 | `aisbench_auto/results.py` | 按本轮日志选择最终实验，创建结果视图并复用 AISBench 指标解析器 |
 | `tests/test_plugin.py` | 插件注册、配置、命令和结果读取等测试 |
 | `README.md`、`config.example.toml` | 安装使用说明及需要合并到 engine 配置中的示例片段 |
@@ -109,7 +110,9 @@ dtype = "float"
 value = 0
 ```
 
-`output_path` 必须与外部工具实际使用的输出目录一致。模型、服务地址和工具依赖仍在外部工具侧配置，插件不读取或改写其 `config.py`。
+`output_path` 必须与外部工具实际使用的输出目录一致。模型路径和工具依赖仍在外部工具侧配置。P/D 单侧搜索使用外部工具原地址；完整服务通过 `bind_service_endpoint()` 静态改写运行脚本同级 `config.py` 的 `HOST_IP`、`HOST_PORT`、`MODEL_NAME`，以及非空 `URL` 的地址部分，将测评绑定到生成的 Proxy。其余字段不变，收尾通过 `restore_service_endpoint()` 恢复原始字节。两次改写均清理配置的字节码缓存，防止同一秒内等长替换继续读取旧值。必需赋值缺失、重复或不独立，以及非字面量 URL，在写文件前报错。
+
+P、D 及完整服务均可选择 `aisbench_auto`；各自的 `benchmark_command_overrides.others` 独立设置输入输出长度和工具内部预热方式。完整服务复用原有的负载微调和清理接口，服务启动一次，全部压测轮结束后恢复配置。配置片段见 [config.pd.example.toml](config.pd.example.toml)。
 
 ## 6. 命令构建与参数传递
 

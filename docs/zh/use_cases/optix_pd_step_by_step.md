@@ -212,6 +212,8 @@ Decode 的 `pd_disaggregation` 微调优先按 TPOT 调整并发；并发无法�
 
 ### 2.4 使用 AISBench 测评
 
+使用可选的 `aisbench_auto` 插件时，将对应阶段的 `benchmark_policy` 设为 `"aisbench_auto"`，并通过各阶段的 `benchmark_command_overrides.others` 设置负载。P/D 单侧搜索使用工具 `config.py` 中的服务地址。详见[插件说明及配置示例](../../../contrib/optix/aisbench_auto/README.md)。
+
 将两个阶段的 `benchmark_policy` 改为 `"ais_bench"`，再把上述 `benchmark_command_overrides` 改为 AISBench 的配置。例如 P 阶段：
 
 ```toml

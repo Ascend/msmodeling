@@ -177,20 +177,22 @@ def make_runner(tmp_path, pd_plugin):
 
 @pytest.mark.parametrize("mode", ["search", "full_service"])
 @pytest.mark.parametrize("global_flags", [False, True])
-def test_optimize_phase_mode_owns_optimizer_constraints(tmp_path, mode, global_flags, pd_plugin):
+@pytest.mark.parametrize("fine_tune_mode", ["pd_mixed", "pd_disaggregation"])
+def test_optimize_phase_mode_owns_optimizer_constraints(tmp_path, mode, global_flags, pd_plugin, fine_tune_mode):
     runner = make_runner(tmp_path, pd_plugin).runner
     runner.top_k = 3
     runner.load_breakpoint = global_flags
     runner.settings.skip_pso = global_flags
     runner.settings.use_request_rate_calibration = global_flags
     phase = runner.settings.pd_disagg.prefill if mode == "search" else runner.settings.pd_disagg.full_service
+    phase = phase.model_copy(update={"fine_tune_mode": fine_tune_mode})
     simulator = MagicMock(data_field=())
     benchmark = MagicMock(data_field=tuple(load_fields()))
     result = OptimizationResult(fitness=1, params={}, performance_index=PerformanceIndex(throughput=10))
     with (
         patch("optix.optimizer.store.DataStorage") as storage_cls,
         patch("optix.optimizer.scheduler.Scheduler") as scheduler_cls,
-        patch("optix.optimizer.experience_fine_tunning.FineTune"),
+        patch("optix.optimizer.experience_fine_tunning.FineTune") as fine_tune_cls,
         patch("optix.optimizer.optimizer.PSOOptimizer") as search_cls,
         patch("optix.optimizer.pd_full_service.FullServiceOptimizer") as full_cls,
     ):
@@ -202,6 +204,7 @@ def test_optimize_phase_mode_owns_optimizer_constraints(tmp_path, mode, global_f
         selected_cls.assert_called_once()
         unused_cls.assert_not_called()
         options = selected_cls.call_args.kwargs
+        assert fine_tune_cls.call_args.kwargs["fine_tune_mode"] == fine_tune_mode
         assert options["skip_pso"] is (True if full_service else global_flags)
         assert options["load_breakpoint"] is (False if full_service else global_flags)
         assert options["use_request_rate_calibration"] is (False if full_service else global_flags)
@@ -262,9 +265,38 @@ def test_full_service_config_rejects_nonpositive_round_counts(rounds):
         PdFullServiceConfig(benchmark_run_count=rounds)
 
 
+@pytest.mark.parametrize("mode", ["pd_mixed", "pd_disaggregation"])
+def test_full_service_config_accepts_both_fine_tune_modes(mode):
+    phase = PdFullServiceConfig(enabled=True, target_field=load_fields(), fine_tune_mode=mode)
+    assert phase.fine_tune_mode == mode
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"min": 0, "max": 0, "value": 0},
+        {"min": 4, "max": 4, "value": 4},
+        {"constant": 4},
+        {"min": -4, "max": 0, "value": 0},
+    ],
+)
+def test_full_service_pd_algorithm_requires_adjustable_positive_request_rate(updates):
+    fields = load_fields()
+    fields[1] = OptimizerConfigField.model_validate({**fields[1].model_dump(), **updates})
+    with pytest.raises(ValidationError, match="configurable REQUESTRATE range"):
+        PdFullServiceConfig(enabled=True, target_field=fields, fine_tune_mode="pd_disaggregation")
+    assert PdFullServiceConfig(enabled=True, target_field=fields).fine_tune_mode == "pd_mixed"
+
+
+def test_full_service_rejects_unknown_fine_tune_mode():
+    with pytest.raises(ValidationError, match="fine_tune_mode"):
+        PdFullServiceConfig(enabled=True, target_field=load_fields(), fine_tune_mode="unknown")
+
+
 def test_full_service_defaults_warm_up_without_relaxing_slo_or_single_side_defaults(tmp_path):
     configured = settings(tmp_path)
     assert configured.pd_disagg.full_service.benchmark_run_count == 2
+    assert configured.pd_disagg.full_service.fine_tune_mode == "pd_mixed"
     assert configured.pd_disagg.full_service.ttft_slo == 0.5
     assert configured.pd_disagg.prefill.benchmark_run_count == 1
     assert configured.pd_disagg.decode.benchmark_run_count == 1
@@ -1011,11 +1043,13 @@ def test_aisbench_restores_original_config_bytes_after_refinement(tmp_path):
     assert config.read_bytes() == original
 
 
-def test_real_optimizer_launches_once_and_refines_only_benchmark(tmp_path, pd_plugin):
+@pytest.mark.parametrize("fine_tune_mode", ["pd_mixed", "pd_disaggregation"])
+def test_real_optimizer_launches_once_and_refines_only_benchmark(tmp_path, pd_plugin, fine_tune_mode):
     from optix.optimizer.scheduler import Scheduler
 
     runner = make_runner(tmp_path, pd_plugin)
     runner.settings.max_fine_tune = 4
+    runner.phase.fine_tune_mode = fine_tune_mode
     simulator = MagicMock()
     simulator.config = cluster(pd_plugin)
     simulator.data_field = ()
@@ -1040,7 +1074,77 @@ def test_real_optimizer_launches_once_and_refines_only_benchmark(tmp_path, pd_pl
         patch.object(runner, "_benchmark", return_value=benchmark),
         patch.object(Scheduler, "run", autospec=True, side_effect=start),
         patch.object(Scheduler, "run_benchmark_only", return_value=improved) as benchmark_only,
-        patch.object(Scheduler, "save_result"),
+        patch.object(Scheduler, "save_result") as save_result,
+    ):
+        result = runner.run(
+            phase_results(),
+            {"prefill": 1, "decode": 2, "prefill_devices": 4, "decode_devices": 8},
+            tmp_path / "full_service",
+        )
+    assert all(not call.kwargs["stop_service"] for call in save_result.call_args_list)
+    assert result["fine_tune_mode"] == fine_tune_mode
+    if fine_tune_mode == "pd_disaggregation":
+        assert benchmark_only.call_count >= 2
+        assert benchmark_only.call_args_list[0].args[0][1] == 0
+        assert benchmark_only.call_args_list[1].args[0][1] > 0
+    simulator.run.assert_called_once()
+    assert benchmark_only.call_count >= 1
+    assert result["slo_met"] and result["performance_index"]["throughput"] == 18
+
+
+def test_full_service_pd_algorithm_probes_and_bisects_rate_on_live_service(tmp_path, pd_plugin):
+    from optix.optimizer.scheduler import Scheduler
+
+    runner = make_runner(tmp_path, pd_plugin)
+    runner.phase.fine_tune_mode = "pd_disaggregation"
+    fields = load_fields()
+    fields[0].min = fields[0].max = fields[0].value = 4
+    fields[1].min = fields[1].value = 0
+    fields.append(
+        OptimizerConfigField(
+            name="NUM_PROMPTS",
+            config_position="env",
+            dtype="times",
+            dtype_param={"target_name": "CONCURRENCY", "product": 4, "dtype": "int"},
+        )
+    )
+    runner.phase.target_field = fields
+    simulator = MagicMock(data_field=())
+    simulator.config = cluster(pd_plugin)
+    benchmark = SimpleNamespace(data_field=tuple(fields), stop=MagicMock())
+    overloaded = PerformanceIndex(
+        throughput=10, generate_speed=100, time_to_first_token=0.7, time_per_output_token=0.04, success_rate=1
+    )
+    compliant = PerformanceIndex(
+        throughput=5, generate_speed=50, time_to_first_token=0.45, time_per_output_token=0.04, success_rate=1
+    )
+
+    def start(scheduler, params, target_fields):
+        scheduler.simulator.run(target_fields)
+        return overloaded
+
+    measured_rates = []
+
+    def measure(scheduler, params, target_fields):
+        from optix.config.config import map_param_with_value
+
+        simulator.stop.assert_not_called()
+        assert scheduler.benchmark_run_count == 2
+        values = {field.name: field.value for field in map_param_with_value(params, target_fields)}
+        assert values["CONCURRENCY"] == 4 and values["NUM_PROMPTS"] == 16
+        measured_rates.append(values["REQUESTRATE"])
+        return compliant if values["REQUESTRATE"] == 5 else overloaded
+
+    with (
+        patch.object(
+            runner.runner,
+            "_resolve_and_validate_plugins",
+            return_value=(MagicMock(return_value=simulator), MagicMock()),
+        ),
+        patch.object(runner, "_benchmark", return_value=benchmark),
+        patch.object(Scheduler, "run", autospec=True, side_effect=start),
+        patch.object(Scheduler, "run_benchmark_only", autospec=True, side_effect=measure) as benchmark_only,
+        patch.object(Scheduler, "save_result") as save_result,
     ):
         result = runner.run(
             phase_results(),
@@ -1048,8 +1152,13 @@ def test_real_optimizer_launches_once_and_refines_only_benchmark(tmp_path, pd_pl
             tmp_path / "full_service",
         )
     simulator.run.assert_called_once()
-    assert benchmark_only.call_count >= 1
-    assert result["slo_met"] and result["performance_index"]["throughput"] == 18
+    assert measured_rates == [0, 10, 5]
+    assert benchmark_only.call_count == 3
+    assert all(not call.kwargs["stop_service"] for call in save_result.call_args_list)
+    assert result["slo_met"]
+    assert result["benchmark_params"] == {"CONCURRENCY": 4, "REQUESTRATE": 5, "NUM_PROMPTS": 16}
+    assert result["performance_index"]["throughput"] == 5
+    assert simulator.stop.called and benchmark.stop.called
 
 
 @pytest.mark.parametrize(
@@ -1285,12 +1394,16 @@ def test_enabling_full_service_revalidates_retained_config(tmp_path):
 @pytest.mark.parametrize("slo_met", [False, True])
 @pytest.mark.parametrize("rounds", [1, 2, 3])
 @pytest.mark.parametrize("ttft_slo", [None, 7.25])
-def test_final_report_contains_selected_results_and_complete_deployment(tmp_path, slo_met, pd_plugin, rounds, ttft_slo):
+@pytest.mark.parametrize("fine_tune_mode", ["pd_mixed", "pd_disaggregation"])
+def test_final_report_contains_selected_results_and_complete_deployment(
+    tmp_path, slo_met, pd_plugin, rounds, ttft_slo, fine_tune_mode
+):
     from optix.optimizer.pd_report import write_final_report
 
     runner = make_runner(tmp_path, pd_plugin)
     config = runner.settings.pd_disagg
     config.decode.benchmark_run_count = 3
+    config.full_service.fine_tune_mode = fine_tune_mode
     config.full_service.benchmark_run_count = rounds
     if ttft_slo is not None:
         config.full_service.ttft_slo = ttft_slo
@@ -1331,7 +1444,12 @@ def test_final_report_contains_selected_results_and_complete_deployment(tmp_path
     assert "44.9876" in text and "0.03" in text
     assert "| MAX_NUM_SEQS | 16 |" in text and "| MAX_NUM_SEQS | 64 |" in text
     assert "| CONCURRENCY | 4 |" in text and "| REQUESTRATE | 0 |" in text
-    assert "pd_mixed，在各字段配置范围内联合调整并发和请求率" in text
+    assert f"负载微调策略：{fine_tune_mode}，" in text
+    if fine_tune_mode == "pd_disaggregation":
+        assert "先不限速探测 QPS" in text
+        assert "负载微调策略：pd_mixed" not in text
+    else:
+        assert "在各字段配置范围内联合调整并发和请求率" in text
     assert "顶层请求率标定开关不作用于本阶段" in text
     assert "| CONCURRENCY | 1.0 | 32.0 | 4 | 4 | 完整服务实测候选择优（含基线） |" in text
     assert "192.0.2.10" in text and "192.0.2.20" in text
@@ -1376,3 +1494,67 @@ def test_report_write_failure_does_not_hide_original_failure(tmp_path):
             PdDisaggOrchestrator(settings(tmp_path), "failure", MagicMock()).run()
     saved = json.loads((tmp_path / "pd_disagg/failure/pd_disagg_summary.json").read_text(encoding="utf-8"))
     assert saved["error"]["message"] == "original preflight error"
+
+
+@pytest.mark.parametrize("fine_tune_mode", ["pd_mixed", "pd_disaggregation"])
+def test_imported_parameters_reach_real_full_service_refinement(tmp_path, pd_plugin, fine_tune_mode):
+    from optix.optimizer.pd_common import write_json
+    from optix.optimizer.scheduler import Scheduler
+
+    full_runner = make_runner(tmp_path, pd_plugin)
+    configured = full_runner.settings
+    phase_runner = full_runner.runner
+    source = tmp_path / "saved-search"
+    configured.pd_disagg.full_service.search_result_path = source
+    configured.pd_disagg.full_service.fine_tune_mode = fine_tune_mode
+    configured.max_fine_tune = 4
+    for role, result in phase_results().items():
+        getattr(configured.pd_disagg, role).target_field = [
+            OptimizerConfigField(name="MAX_NUM_SEQS", config_position="run", dtype="int", min=1, max=128, value=32)
+        ]
+        write_json(source / role / "phase_result.json", result.to_dict())
+    write_json(
+        source / "pd_disagg_summary.json",
+        {"run_id": "saved", "prefill": {"status": "success"}, "decode": {"status": "success"}},
+    )
+    simulator = MagicMock(data_field=())
+    simulator.config = cluster(pd_plugin)
+    benchmark = SimpleNamespace(data_field=tuple(load_fields()), stop=MagicMock())
+    baseline = PerformanceIndex(
+        throughput=10, generate_speed=100, time_to_first_token=0.7, time_per_output_token=0.08, success_rate=1
+    )
+    compliant = PerformanceIndex(
+        throughput=18, generate_speed=180, time_to_first_token=0.48, time_per_output_token=0.048, success_rate=1
+    )
+
+    def preflight(runner):
+        runner.cluster_config = cluster(pd_plugin)
+
+    def start(scheduler, _params, fields):
+        scheduler.simulator.run(fields)
+        return baseline
+
+    with (
+        patch.object(phase_runner, "preflight") as single_preflight,
+        patch.object(phase_runner, "run", side_effect=AssertionError("must not search again")) as single_search,
+        patch.object(
+            phase_runner,
+            "_resolve_and_validate_plugins",
+            return_value=(MagicMock(return_value=simulator), MagicMock()),
+        ),
+        patch.object(OptixFullServiceRunner, "preflight", autospec=True, side_effect=preflight),
+        patch.object(OptixFullServiceRunner, "_benchmark", return_value=benchmark),
+        patch.object(Scheduler, "run", autospec=True, side_effect=start),
+        patch.object(Scheduler, "run_benchmark_only", return_value=compliant),
+        patch.object(Scheduler, "save_result"),
+    ):
+        summary = PdDisaggOrchestrator(configured, "imported-full", phase_runner).run()
+    single_preflight.assert_not_called()
+    single_search.assert_not_called()
+    simulator.run.assert_called_once()
+    plans = simulator.configure_pd_pipeline.call_args.args[0]
+    assert "--max-num-seqs 16" in plans["prefill"]["others"]
+    assert "--max-num-seqs 64" in plans["decode"]["others"]
+    assert summary["full_service"]["slo_met"]
+    assert summary["full_service"]["fine_tune_mode"] == fine_tune_mode
+    assert summary["search_results_import"]["run_id"] == "saved"

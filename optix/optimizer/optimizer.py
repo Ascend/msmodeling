@@ -159,7 +159,8 @@ class PSOOptimizer(PerformanceTuner):
     def _is_pd_mixed_fine_tune(self):
         return getattr(self.fine_tune, "fine_tune_mode", None) == FINE_TUNE_MODE_PD_MIXED
 
-    def _should_keep_service_for_pd_mixed_fine_tune(self):
+    def _should_keep_service_for_fine_tune(self):
+        """Keep the evaluated deployment alive for benchmark-only refinement."""
         return self.manage_simulator_lifecycle and self._is_pd_mixed_fine_tune()
 
     @staticmethod
@@ -475,11 +476,11 @@ class PSOOptimizer(PerformanceTuner):
                 logger.error("Failed in PD disaggregation probe setup. error: {}", e)
                 return
             probe_params = field_to_param(probe_run_info)
-            probe_run_method = (
-                self.scheduler.run
-                if self.manage_simulator_lifecycle
-                else self._run_benchmark_only_without_service_monitor
-            )
+            probe_run_method = self.scheduler.run
+            if not self.manage_simulator_lifecycle:
+                probe_run_method = self._run_benchmark_only_without_service_monitor
+            elif self._should_keep_service_for_fine_tune():
+                probe_run_method = self.scheduler.run_benchmark_only
             probe_result, _, was_recorded = self._run_and_record_fine_tune_params(
                 probe_params,
                 record_fitness,
@@ -588,7 +589,7 @@ class PSOOptimizer(PerformanceTuner):
             self.scheduler.save_result(
                 fitness=_fitness,
                 stop_service=self.manage_simulator_lifecycle
-                and not (fine_tune_enabled and self._should_keep_service_for_pd_mixed_fine_tune()),
+                and not (fine_tune_enabled and self._should_keep_service_for_fine_tune()),
             )
             _record_params.append(params)
             _record_res.append(_res)
@@ -912,7 +913,7 @@ class PSOOptimizer(PerformanceTuner):
                 self.scheduler.save_result(
                     fitness=self.default_fitness,
                     stop_service=self.manage_simulator_lifecycle
-                    and not (self.skip_pso and self._is_pd_mixed_fine_tune()),
+                    and not (self.skip_pso and self._should_keep_service_for_fine_tune()),
                 )
                 if is_mindie():
                     self.mindie_prepare(mc)
@@ -928,7 +929,7 @@ class PSOOptimizer(PerformanceTuner):
                 self.scheduler.save_result(
                     fitness=self.default_fitness,
                     stop_service=self.manage_simulator_lifecycle
-                    and not (self.skip_pso and self._is_pd_mixed_fine_tune()),
+                    and not (self.skip_pso and self._should_keep_service_for_fine_tune()),
                 )
 
             if (

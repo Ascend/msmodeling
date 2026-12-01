@@ -29,7 +29,6 @@ from typing import Any, Literal, Protocol
 from loguru import logger
 
 from ..common import CSV_HEADER_FIELDS
-from ..config.base_config import CONCURRENCYS, REQUESTRATES
 from ..config.config import (
     DataStorageConfig,
     PdDisaggConfig,
@@ -40,33 +39,8 @@ from ..config.config import (
 from ..io_utils import open_file
 from .errors import PdDisaggError
 from .outcome import OptimizationResult
-from .pd_common import DECODE_PHASE, PHASES, PREFILL_PHASE, write_json
-
-
-@dataclass(frozen=True)
-class PhaseResult:
-    name: str
-    fitness: float
-    best_params: dict[str, Any]
-    performance_index: PerformanceIndex
-    csv_path: str
-    qps: float | None = None
-    qps_source: str | None = None
-    service_params: dict[str, Any] | None = None
-    benchmark_params: dict[str, Any] | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "fitness": self.fitness,
-            "best_params": self.best_params,
-            "performance_index": self.performance_index.model_dump(mode="json"),
-            "csv_path": self.csv_path,
-            "qps": self.qps,
-            "qps_source": self.qps_source,
-            "service_params": self.service_params,
-            "benchmark_params": self.benchmark_params,
-        }
+from .pd_common import DECODE_PHASE, PHASES, PREFILL_PHASE, PhaseResult, benchmark_load_field_names, write_json
+from .pd_results import load_search_results, phase_search_context, search_run_directory
 
 
 @dataclass(frozen=True)
@@ -510,16 +484,6 @@ class OptixPhaseRunner:
             plugin.data_field = fields
 
     @staticmethod
-    def _benchmark_load_field_names(phase: PdDisaggPhaseConfig) -> set[str]:
-        """Return benchmark-agnostic load-control field names."""
-
-        return {
-            phase.concurrency_field.casefold(),
-            *(name.casefold() for name in CONCURRENCYS),
-            *(name.casefold() for name in REQUESTRATES),
-        }
-
-    @staticmethod
     def _deduplicate_fields(fields: tuple[Any, ...]) -> tuple[Any, ...]:
         selected = {}
         for field in fields:
@@ -529,10 +493,8 @@ class OptixPhaseRunner:
     def _resolve_target_fields(self, simulator: Any, benchmark: Any, phase: PdDisaggPhaseConfig) -> tuple[Any, ...]:
         simulator_fields = tuple(getattr(simulator, "data_field", ()) or ())
         benchmark_fields = tuple(getattr(benchmark, "data_field", ()) or ())
-        load_field_names = self._benchmark_load_field_names(phase)
-        declared_benchmark_names = {field.name.casefold() for field in benchmark_fields}
-        benchmark_names = declared_benchmark_names | load_field_names
         if phase.target_field:
+            benchmark_names = benchmark_load_field_names(phase, benchmark_fields)
             configured = tuple(deepcopy(phase.target_field))
             selected_benchmark = tuple(field for field in configured if field.name.casefold() in benchmark_names)
             selected_simulator = tuple(field for field in configured if field.name.casefold() not in benchmark_names)
@@ -540,6 +502,7 @@ class OptixPhaseRunner:
             self._set_data_fields(benchmark, selected_benchmark)
             return configured
 
+        load_field_names = benchmark_load_field_names(phase)
         inherited_load_fields = tuple(field for field in simulator_fields if field.name.casefold() in load_field_names)
         selected_benchmark = self._deduplicate_fields((*benchmark_fields, *inherited_load_fields))
         selected_benchmark_names = {field.name.casefold() for field in selected_benchmark}
@@ -734,6 +697,7 @@ class PdDisaggOrchestrator:
             best_params=optimization.params,
             performance_index=optimization.performance_index,
             csv_path=str(csv_path),
+            search_context=phase_search_context(self.settings, phase_name),
             qps=qps,
             qps_source=qps_source,
             service_params=(
@@ -770,6 +734,10 @@ class PdDisaggOrchestrator:
         return path
 
     def run(self) -> dict[str, Any]:
+        full_service = self.config.full_service
+        import_path = full_service.search_result_path if full_service and full_service.enabled else None
+        if import_path is not None and search_run_directory(import_path) == self.run_dir.resolve():
+            raise PdDisaggError("Imported P/D results and new output must use different run directories")
         self.run_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
         results: dict[str, PhaseResult] = {}
         summary: dict[str, Any] = {
@@ -781,30 +749,41 @@ class PdDisaggOrchestrator:
         current_phase = None
         try:
             full_runner = None
+            if import_path is not None:
+                current_phase = "search_result_import"
+                results, provenance = load_search_results(import_path, self.settings)
+                summary["search_results_import"] = provenance
+                for phase_name, result in results.items():
+                    write_json(self._phase_result_path(phase_name), result.to_dict())
+                    summary[phase_name] = self._summary_phase(result)
+                    summary["artifacts"][f"{phase_name}_csv"] = result.csv_path
+                write_json(self.summary_path, summary)
+                logger.info("Imported P/D results from {}; skipping both single-side searches", import_path)
             if self.config.full_service is not None and self.config.full_service.enabled:
                 current_phase = "full_service_preflight"
                 from .pd_full_service import OptixFullServiceRunner
 
                 full_runner = OptixFullServiceRunner(self.phase_runner)
                 full_runner.preflight()
-            preflight = getattr(self.phase_runner, "preflight", None)
-            if callable(preflight):
-                preflight(self.config)
-            for phase_name in (PREFILL_PHASE, DECODE_PHASE):
-                current_phase = phase_name
-                summary[phase_name] = {"status": "running"}
-                write_json(self.summary_path, summary)
-                results[phase_name] = self._run_phase(phase_name)
-                summary[phase_name] = self._summary_phase(results[phase_name])
-                summary["artifacts"][f"{phase_name}_csv"] = results[phase_name].csv_path
-                write_json(self.summary_path, summary)
+            if import_path is None:
+                preflight = getattr(self.phase_runner, "preflight", None)
+                if callable(preflight):
+                    preflight(self.config)
+                for phase_name in (PREFILL_PHASE, DECODE_PHASE):
+                    current_phase = phase_name
+                    summary[phase_name] = {"status": "running"}
+                    write_json(self.summary_path, summary)
+                    results[phase_name] = self._run_phase(phase_name)
+                    summary[phase_name] = self._summary_phase(results[phase_name])
+                    summary["artifacts"][f"{phase_name}_csv"] = results[phase_name].csv_path
+                    write_json(self.summary_path, summary)
 
             prefill = results[PREFILL_PHASE]
             decode = results[DECODE_PHASE]
             pd_ratio = calculate_pd_ratio(prefill.qps, decode.qps)
             # top_k=0 disables P/D phase FineTune. Ratio recommendation still
             # needs the optimizer-selected P/D pair and one feasible allocation.
-            recommendation_top_k = max(1, self.config.top_k)
+            recommendation_top_k = 1 if import_path is not None else max(1, self.config.top_k)
             candidates = allocate_instances(
                 total_devices=self.config.total_devices,
                 prefill_devices_per_instance=self.config.prefill_devices_per_instance,
