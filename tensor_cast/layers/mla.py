@@ -14,6 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
+import logging
 from abc import ABC, abstractmethod
 from functools import partial
 from typing import Any, Optional, TYPE_CHECKING
@@ -23,13 +24,15 @@ import torch
 from .. import config, ops  # noqa: F401
 from ..model_config import MlaConfig, MultiheadLatentAttentionQuantConfig
 from ..parallel_group import _DEFAULT_PG, ParallelGroup
-from ..utils import exact_division
 
 if TYPE_CHECKING:
     from ..parallel_group import ParallelGroupManager
 from .attention import AttentionMetadataBase
+from .parallel_linear import InvalidHeadParallelismError
 from .quant_linear import TensorCastQuantLinear
 from .utils import get_partial_sharded, ModelWrapperBase
+
+logger = logging.getLogger(__name__)
 
 
 def _get_request_phase_values(
@@ -201,7 +204,12 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             if parallel_group_manager is not None and getattr(parallel_group_manager, "dcp_group", None) is not None
             else _DEFAULT_PG
         )
-        self._num_heads_per_rank = exact_division(self.num_heads, tp_group.world_size)
+        tp_size = tp_group.world_size
+        if self.num_heads % tp_size != 0:
+            message = f"MLA requires num_heads={self.num_heads} to be divisible by tp_size={tp_size}"
+            logger.warning(message)
+            raise InvalidHeadParallelismError(message)
+        self._num_heads_per_rank = self.num_heads // tp_size
         self._setup_kv_b_decomposition(tp_group)
 
     def _setup_kv_b_decomposition(self, tp_group: ParallelGroup) -> None:

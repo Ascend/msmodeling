@@ -522,7 +522,9 @@ class CapacityPlanner:
             df = self._run_optimizer_at_n(args, budget)
             if df is None or df.empty:
                 logger.info(
-                    "No feasible results at %d devices (model does not fit, or the run failed).",
+                    "No runnable or SLO-compliant results at %d devices "
+                    "(the model may not fit, a parallel candidate may be invalid, "
+                    "or no configuration meets the SLO).",
                     budget,
                 )
                 continue
@@ -545,7 +547,11 @@ class CapacityPlanner:
         if best is None:
             if not had_any_rows:
                 logger.error(
-                    "Model does not fit at any searched budget. Tried: %s",
+                    "No runnable or SLO-compliant results at any searched budget. Tried: %s. "
+                    "Possible causes: the model does not fit, a parallel candidate is invalid "
+                    "for this model (for example TP does not divide the attention heads), "
+                    "or no configuration meets the SLO. "
+                    "Rerun with --log-level info for per-candidate details.",
                     tried_budgets,
                 )
             elif not had_slo_compliant:

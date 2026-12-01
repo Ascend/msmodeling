@@ -638,8 +638,12 @@ class TestRunSingleMode(unittest.TestCase):
         args.num_devices = None
         args.device = "TEST_DEVICE"
         args.output_length = 512
-        result = self.planner._run_single_mode(args)
+        with self.assertLogs("serving_cast.service.capacity_planner", "ERROR") as logs:
+            result = self.planner._run_single_mode(args)
         self.assertIsNone(result.minimum_devices)
+        messages = "\n".join(logs.output)
+        self.assertIn("No runnable or SLO-compliant results", messages)
+        self.assertNotIn("Model does not fit", messages)
 
     @patch.object(CapacityPlanner, "_run_optimizer_at_n")
     @patch.object(CapacityPlanner, "_determine_search_range")
