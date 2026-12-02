@@ -1,0 +1,9 @@
+# GitCode / openLiBing 仓库目录类型配置。
+# 不写 source：默认全仓扫描。
+# 路径须与仓库真实目录大小写一致。
+project: Ascend/msmodeling
+version: "1.0"
+
+files:
+  - path: "./docs/zh/legal/LICENSE"
+    type: license
