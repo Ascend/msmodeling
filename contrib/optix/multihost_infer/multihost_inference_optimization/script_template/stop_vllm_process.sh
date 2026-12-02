@@ -26,6 +26,11 @@
 #       "mindie, mindie-llm, mindieservice_daemon, mindie_llm"
 #   A comma may be followed by spaces, so the script trims surrounding whitespace itself.
 #
+# Besides the script's own process tree, the optimizer itself is also spared: its command
+# line contains both "optix" (the subcommand) and "multihost" (the `-e multihost_infer`
+# engine), while a real vllm service never contains both. On a node that also runs the
+# optimizer, that command line would otherwise be matched by `pgrep -i -f vllm`.
+#
 # Note: this script is run by bash (no executable bit or shebang required), and any
 #       non-zero exit code is only recorded in the log; it never interrupts the main flow.
 #
@@ -105,6 +110,9 @@ find_targets() {
         read_cmdline "${_pid}" || continue
         case "${_cmd}" in
             *"${self_script}"*) continue ;;
+            # Spare the optimizer: `msmodeling optix -e multihost_infer ...` contains both
+            # "optix" and "multihost", while a vllm service command line never does.
+            *optix*multihost*) continue ;;
         esac
 
         _found="${_found} ${_pid}"

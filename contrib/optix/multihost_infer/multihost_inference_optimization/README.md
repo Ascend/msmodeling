@@ -415,7 +415,7 @@ printf 'ssh exit code: %s\n' "$rc"
 | `ssh_user`            | 是   | SSH 登录用户名，建议使用非 root 普通用户（需具备 sshd 免密登录、写 /tmp/vllm、执行 vllm 的权限）                            |
 | `docker_container_id` | 否   | 配置后通过`docker exec / docker cp` 操作容器；仅用于本工具管理的容器，授权范围见 "SSH 认证方式"       |
 
-> **独占节点假设**：本插件假定 node 与每个 worker 都是**仅供本寻优使用的独占节点**——它在每个周期开始前与停止/启动失败时，会按进程名清理 vllm 残留（`stop_vllm_process.sh vllm`，实际为 `pgrep -i -f vllm` + `kill -9`），会连带清掉命令行里含 `vllm` 的任何进程。请勿在共享节点或跑着其它 vllm / 诊断进程的机器上使用，详见「停止流程」。
+> **独占节点假设**：本插件假定 node 与每个 worker 都是**仅供本寻优使用的独占节点**——它在每个周期开始前与停止/启动失败时，会按进程名清理 vllm 残留（`stop_vllm_process.sh vllm`，实际为 `pgrep -i -f vllm` + `kill -9`），会连带清掉命令行里含 `vllm` 的任何进程。唯一例外是同时含 `optix` 与 `multihost` 的优化器自身（寻优入口 `msmodeling optix -e multihost_infer ...`），清理脚本会放过它，避免与 node/worker 同机部署时误杀寻优器。请勿在共享节点或跑着其它 vllm / 诊断进程的机器上使用，详见「停止流程」。
 
 ---
 
@@ -482,7 +482,7 @@ msserviceprofiler optimizer -e multihost_infer -b evalscopeperf --backup
 1. 在 node 上执行 `stop_vllm_process.sh` 兜底清理残留（按进程名 `pkill -9 -i -f`）
 2. 在各 worker 上执行 `stop_vllm_process.sh` 兜底清理残留（按进程名 `pkill -9 -i -f`）
 
-> **清理范围与独占假设**：`stop_vllm_process.sh vllm` 用 `pgrep -i -f`（大小写不敏感、匹配完整命令行）做子串匹配后 `kill -9`，因此**命令行里只要含有 `vllm` 的进程都会被清掉**——包括 `grep vllm`、`vim vllm_config.py`、`tail -f /var/log/vllm.log`，以及你手工起的其它 vllm 实验。该清理在每个寻优周期**开始前**与**停止/启动失败时**都会触发；本插件假定 node/worker 为**仅供本寻优使用的独占节点**，共享节点上请勿使用。
+> **清理范围与独占假设**：`stop_vllm_process.sh vllm` 用 `pgrep -i -f`（大小写不敏感、匹配完整命令行）做子串匹配后 `kill -9`，因此**命令行里只要含有 `vllm` 的进程都会被清掉**——包括 `grep vllm`、`vim vllm_config.py`、`tail -f /var/log/vllm.log`，以及你手工起的其它 vllm 实验。唯一例外是**同时**含 `optix` 与 `multihost` 的优化器进程（`msmodeling optix -e multihost_infer ...`），脚本会放过它，避免与 node/worker 同机部署时误杀寻优器；只含其一的 vllm 残留仍会被正常清理。该清理在每个寻优周期**开始前**与**停止/启动失败时**都会触发；本插件假定 node/worker 为**仅供本寻优使用的独占节点**，共享节点上请勿使用。
 
 ### 运行日志与远端路径信息
 
