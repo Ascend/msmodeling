@@ -18,12 +18,9 @@
 from __future__ import annotations
 
 import ast
-import tempfile
 from pathlib import Path
 
-import pytest
 import torch
-import transformers.dynamic_module_utils as _transformers_dynamic_modules
 
 from tools.model_diagnostics import create_model_diagnostics_application
 from tools.model_diagnostics.domain import ExecutionPhase, FindingStatus, ParallelContext
@@ -32,12 +29,6 @@ from tools.model_diagnostics.sources.runtime_capture import capture_artifact_for
 from tools.model_diagnostics.specification import DiagnosticsRunProfile
 
 _MODEL = "tests/assets/model_config/kimi_k2_5"
-
-
-@pytest.fixture(autouse=True)
-def _writable_hf_modules_cache():
-    """Keep transformers' dynamic-module cache writable in the CI container."""
-    _transformers_dynamic_modules.HF_MODULES_CACHE = tempfile.mkdtemp(prefix="msmodeling_kimi_k25_hf_modules_")
 
 
 def test_kimi_k25_padding_metadata_uses_int32_cumulative_lengths() -> None:
