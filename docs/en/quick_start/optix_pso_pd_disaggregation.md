@@ -67,7 +67,6 @@ If the process fails midway, the same report records the failed phase, the error
 
 The existing `pd_disagg_summary.json`, `full_service/deployment.json`, the `phase_result.json` of each phase, and the CSV files are retained for traceability, and you do not need to open them one by one for routine viewing of the final results. This report is not generated when `enabled = false` or the complete service is not configured, and the status, files, and viewing method of the step-by-step mode remain unchanged. The complete service stops automatically after it finishes.
 
-
 <a id="step-1-confirming-the-example-configuration-and-preparing-the-environment"></a>
 
 <a id="1-confirming-the-example-configuration-and-preparing-the-environment"></a>

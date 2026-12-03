@@ -18,41 +18,11 @@
 
 ### 2.1 在线安装
 
-**Linux / macOS 环境**
-
 若您的设备具备互联网访问能力，可通过一条命令自动完成工具的下载与安装。请参见昇腾社区 MindStudio [下载](https://www.hiascend.com/developer/software/mindstudio/download)页面，选择产品版本，选择“推理开发”使用场景，选择 msModeling 工具，并在安装方式中选择“在线安装”，系统将引导您完成后续操作。
-
-**Windows 环境**
-
-请依次执行以下命令完成安装（whl 包链接可从 [发行版页面](https://gitcode.com/Ascend/msmodeling/releases) 中获取）：
-
-```bash
-# 1. 创建并激活虚拟环境（必须使用虚拟环境，以防止破坏执行环境）
-python -m venv .venv
-.venv\Scripts\activate
-# 2. 安装 msmodeling（以下为示例链接）
-pip install https://gitcode.com/Ascend/msmodeling/releases/download/tag_MindStudio_26.2.0.B110_001/msmodeling-26.2.0-py3-none-any.whl
-```
 
 ### 2.2 离线安装
 
-对处于企业内网等无外网环境的设备，请先在可联网的机器上下载完整的离线安装包，再将其传输至目标设备进行安装。
-
-**Linux / macOS 环境**
-
-请参见昇腾社区 MindStudio [下载](https://www.hiascend.com/developer/software/mindstudio/download)页面，选择产品版本，选择“推理开发”使用场景，选择 msModeling 工具，并在安装方式中选择“离线安装”，获取对应的安装包及操作指引。
-
-**Windows 环境**
-
-请依次执行以下命令完成安装（whl 包链接可从 [发行版页面](https://gitcode.com/Ascend/msmodeling/releases) 中获取）：
-
-```bash
-# 1. 创建并激活虚拟环境（必须使用虚拟环境，以防止破坏执行环境）
-python -m venv .venv
-.venv\Scripts\activate
-# 2. 安装 msmodeling（以下为示例文件名）
-pip install msmodeling-26.2.0-py3-none-any.whl
-```
+对处于企业内网等无外网环境的设备，请先在可联网的机器上下载完整的离线安装包，再将其传输至目标设备进行安装。请参见昇腾社区 MindStudio [下载](https://www.hiascend.com/developer/software/mindstudio/download)页面，选择产品版本，选择“推理开发”使用场景，选择 msModeling 工具，并在安装方式中选择“离线安装”，获取对应的安装包及操作指引。
 
 ### 2.3 源码安装
 
@@ -62,8 +32,8 @@ pip install msmodeling-26.2.0-py3-none-any.whl
 
 源码编译统一使用 MindStudio 标准构建环境。
 
-- 日常开发或使用已发布镜像，请参见《[MindStudio 工具开发环境安装指导](https://gitcode.com/Ascend/msot/blob/master/docs/zh/common/dev_env_setup.md)》。
-- 需要从基础操作系统复现环境、执行源码构建验证或单元测试验证时，必须参考《[MindStudio 统一构建镜像制作指南](https://gitcode.com/Ascend/msot/blob/master/docs/zh/common/docker_image_build_guide.md)》，从 openEuler 基础镜像现场构建环境镜像。
+- 日常开发或使用已发布镜像，请参见《[MindStudio 工具开发环境安装指导](https://gitcode.com/Ascend/msot/blob/26.3.0/docs/zh/common/dev_env_setup.md)》。
+- 需要从基础操作系统复现环境、执行源码构建验证或单元测试验证时，必须参考《[MindStudio 统一构建镜像制作指南](https://gitcode.com/Ascend/msot/blob/26.3.0/docs/zh/common/docker_image_build_guide.md)》，从 openEuler 基础镜像现场构建环境镜像。
 
 本文档后续的源码编译和单元测试命令，均在上述指定镜像容器或现场构建的环境镜像容器中执行，CANN 软件包版本、GCC 版本和 Python 版本以统一镜像制作指南为准，本仓库不重复维护。
 
@@ -73,7 +43,7 @@ pip install msmodeling-26.2.0-py3-none-any.whl
 
 ```bash
 cd ~
-git clone https://gitcode.com/Ascend/msmodeling.git
+git clone https://gitcode.com/Ascend/msmodeling.git -b 26.3.0
 ```
 
 #### 2.3.2 执行编译
@@ -135,7 +105,7 @@ msmodeling --help
 1. 下载脚本。
 
    ```bash
-   curl -O https://inst.obs.cn-north-4.myhuaweicloud.com/26.2.0/ms_install.py
+   curl -O https://inst.obs.cn-north-4.myhuaweicloud.com/26.3.0/ms_install.py
    ```
 
    > [!NOTE]
@@ -191,7 +161,7 @@ pip show msmodeling
     ```bash
     cd msmodeling
     git fetch
-    git checkout 26.2.0
+    git checkout 26.3.0
     git pull
     ```
 
@@ -208,7 +178,7 @@ pip show msmodeling
     pip install --upgrade -e .
     ```
 
-升级版本时需要关注版本配套关系，请参见《[版本说明](https://gitcode.com/Ascend/release-management/blob/master/MindStudio/26.2.0/release_notes.md)》。
+升级版本时需要关注版本配套关系，请参见《[版本说明](https://gitcode.com/Ascend/release-management/blob/master/MindStudio/26.3.0/release_notes.md)》。
 
 ## 6. 附录
 
