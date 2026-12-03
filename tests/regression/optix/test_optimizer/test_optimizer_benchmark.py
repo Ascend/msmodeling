@@ -658,37 +658,64 @@ class TestAisBenchBeforeRun(unittest.TestCase):
 
 
 class TestAisBenchBackup(unittest.TestCase):
-    """Test AisBench.backup"""
+    """AisBench.backup backs up the run log and only the metric CSV/JSON files."""
 
-    def test_backup_calls_utility(self):
+    @staticmethod
+    def _make_bench(output_path, bak_path):
         import types
 
-        from optix.optimizer.plugins.benchmark import AisBench
-
-        bench = MagicMock()
-        bench.config.output_path = "/output"
-        bench.bak_path = "/bak"
-        bench.run_log = "/log"
+        bench = AisBench.__new__(AisBench)
+        bench.config = MagicMock(output_path=str(output_path))
+        bench.bak_path = bak_path
+        bench.run_log = None
         bench.backup = types.MethodType(AisBench.backup, bench)
+        return bench
 
-        with patch("optix.optimizer.plugins.benchmark.backup") as mock_backup:
-            bench.backup(del_log=True)
-            mock_backup.assert_called_once()
+    def test_backup_copies_csv_and_json_only(self):
+        import tempfile
+        from pathlib import Path
 
-    def test_backup_with_log(self):
-        import types
+        tmp_dir = Path(tempfile.mkdtemp())
+        perf_dir = tmp_dir / "out" / "run1" / "performances" / "task1"
+        perf_dir.mkdir(parents=True)
+        (perf_dir / "result.csv").write_text("Performance Parameters,Average\nTTFT,10 ms\n", encoding="utf-8")
+        (perf_dir / "result.json").write_text('{"Concurrency": {"total": 10}}', encoding="utf-8")
+        # Non-metric output files must not be copied.
+        logs_dir = tmp_dir / "out" / "run1" / "logs"
+        logs_dir.mkdir(parents=True)
+        (logs_dir / "infer.log").write_text("noise", encoding="utf-8")
 
-        from optix.optimizer.plugins.benchmark import AisBench
+        bench = self._make_bench(tmp_dir / "out", tmp_dir / "bak")
+        bench.backup()
 
-        bench = MagicMock()
-        bench.config.output_path = "/output"
-        bench.bak_path = "/bak"
-        bench.run_log = "/log"
-        bench.backup = types.MethodType(AisBench.backup, bench)
+        copied = sorted(p.name for p in (tmp_dir / "bak" / "AisBench").iterdir())
+        assert copied == ["result.csv", "result.json"]
 
-        with patch("optix.optimizer.plugins.benchmark.backup") as mock_backup:
-            bench.backup(del_log=False)
-            assert mock_backup.call_count == 2
+    def test_backup_skips_without_unique_csv(self):
+        import tempfile
+        from pathlib import Path
+
+        tmp_dir = Path(tempfile.mkdtemp())
+        (tmp_dir / "out").mkdir()
+
+        bench = self._make_bench(tmp_dir / "out", tmp_dir / "bak")
+        bench.backup()
+
+        assert not (tmp_dir / "bak" / "AisBench").exists()
+
+    def test_backup_skips_without_bak_path(self):
+        import tempfile
+        from pathlib import Path
+
+        tmp_dir = Path(tempfile.mkdtemp())
+        perf_dir = tmp_dir / "out" / "run1" / "performances" / "task1"
+        perf_dir.mkdir(parents=True)
+        (perf_dir / "result.csv").write_text("Performance Parameters,Average\nTTFT,10 ms\n", encoding="utf-8")
+
+        bench = self._make_bench(tmp_dir / "out", None)
+        bench.backup()
+
+        assert not (tmp_dir / "bak").exists()
 
 
 class TestVllmBenchMarkBeforeRun(unittest.TestCase):

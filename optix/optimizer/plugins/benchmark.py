@@ -152,10 +152,36 @@ class AisBench(BenchmarkInterface):
             f"The expected data format is Task Type │ Task Name │ Config File Path. But get data is {_output}"
         )
 
-    def backup(self, del_log=True):
-        backup(self.config.output_path, self.bak_path, self.__class__.__name__)
-        if not del_log:
-            backup(self.run_log, self.bak_path, self.__class__.__name__)
+    def backup(self):
+        """Back up the run log and the metric result files.
+
+        The whole ``output_path`` is intentionally not copied: AISBench keeps per-request
+        results and logs there, whose size scales with request count and output length.
+        Copying it per trial would quickly exceed the backup size limit and disable
+        backups for the rest of the run.
+        """
+        super().backup()
+        self._backup_result_files()
+
+    def _backup_result_files(self):
+        """Copy the unique ``performances`` CSV and its sibling JSON consumed by the metrics reader."""
+        if not self.bak_path:
+            return
+        output_path = Path(self.config.output_path)
+        try:
+            csv_files = _require_unique_csv(output_path)
+        except BenchmarkResultError as exc:
+            logger.warning("ais_bench result backup skipped: {}", exc)
+            return
+        Path(self.bak_path).mkdir(parents=True, exist_ok=True, mode=0o750)
+        for csv_file in csv_files:
+            csv_path = Path(csv_file)
+            backup(csv_path, self.bak_path, self.__class__.__name__)
+            json_path = csv_path.with_suffix(".json")
+            if json_path.exists():
+                backup(json_path, self.bak_path, self.__class__.__name__)
+            else:
+                logger.debug("ais_bench result json missing, skip: {}", json_path)
 
     def get_performance_metric(self, metric_name: str, algorithm: str = "average", *, required: bool = True):
         output_path = Path(self.config.output_path)

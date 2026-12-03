@@ -24,7 +24,6 @@ from optix.config.base_config import MINDIE_BENCHMARK_PERF_COLUMNS
 from optix.config.config import get_settings
 from optix.optimizer.errors import BenchmarkResultError
 from optix.optimizer.interfaces.benchmark import BenchmarkInterface
-from optix.optimizer.plugins.benchmark import AisBench
 from optix.optimizer.utils import remove_file
 
 from .config import AisBenchAutoConfig
@@ -36,8 +35,6 @@ _ENDPOINT_CONFIG_NAME = "config.py"
 
 class AisBenchAuto(BenchmarkInterface):
     """Run the native tool and read its final formal performance result."""
-
-    backup = AisBench.backup
 
     def __init__(self, config: AisBenchAutoConfig | dict | None = None, *args, **kwargs):
         if config is None:
