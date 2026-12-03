@@ -4,6 +4,26 @@
 project: Ascend/msmodeling
 version: "1.0"
 
+directories:
+  - path: "./tests/"
+    type: test
+  - path: "./tensor_cast/transformers/builtin_model/"
+    type: upstream
+
 files:
   - path: "./docs/zh/legal/LICENSE"
     type: license
+  - path: "./tensor_cast/compilation/constant_folding.py"
+    type: upstream
+  - path: "./tensor_cast/compilation/topo_sort.py"
+    type: upstream
+  - path: "./tensor_cast/layers/deepseek_v4.py"
+    type: upstream
+  - path: "./tensor_cast/layers/step5.py"
+    type: upstream
+  - path: "./tensor_cast/ops/deepseek_v4.py"
+    type: upstream
+  - path: "./tensor_cast/performance_model/builtin_model/deepseek_v4.py"
+    type: upstream
+  - path: "./tensor_cast/transformers/utils.py"
+    type: upstream

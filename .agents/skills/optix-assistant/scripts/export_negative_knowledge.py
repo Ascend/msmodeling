@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-# -------------------------------------------------------------------------
-# Copyright (c) 2026 Huawei Technologies Co.,Ltd.
-# MindStudio project. Licensed under Mulan PSL v2 (同仓内其他脚本).
-# -------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# msmodeling is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 """从 optix agent 寻优 run 目录提取负结果（retired 维度 + 对照实测），
 结构化写入 case-knowledge 的 negative 分区，供后续 run 的 Round 0 按
 场景指纹检索（对应 agent.md「历史负知识引用」与 data-analysis.md
