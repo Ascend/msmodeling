@@ -17,7 +17,8 @@
 """Real unit tests for runners/text_generate.py.
 
 Covers the pure helpers (``_metrics_to_envelope``, ``_as_list``,
-``_parse_int_list``, ``_expand_cases``), the adapter ``run()`` (subprocess
+``_parse_int_list``), the shared ``expand_cases`` from ``_multicase``,
+the adapter ``run()`` (subprocess
 spawner — mocked), and real analytic inference via ``_build_user_input`` /
 ``_run_one_case`` / ``execute`` on TEST_DEVICE (the pattern from
 tests/regression/serving_cast & tensor_cast — analytic modelling, no weight
@@ -33,12 +34,12 @@ from runners.text_generate import (
     TextGenerateRunnerAdapter,
     _as_list,
     _build_user_input,
-    _expand_cases,
     _metrics_to_envelope,
     _parse_int_list,
     _run_one_case,
     execute,
 )
+from runners._multicase import expand_cases
 
 
 class TestAsList:
@@ -85,61 +86,49 @@ class TestParseIntList:
 
 
 class TestExpandCases:
-    """Tests for _expand_cases."""
+    """Tests for expand_cases (shared via _multicase)."""
+
+    def _text_fields(self):
+        from runners.text_generate import _MULTI_CASE_FIELDS_WITH_PARSERS
+
+        return dict(_MULTI_CASE_FIELDS_WITH_PARSERS)
 
     def test_single_case_no_multi_fields(self):
-        cases = _expand_cases({"model-id": "m"})
+        cases = expand_cases({"model-id": "m"}, self._text_fields())
         assert len(cases) == 1
         assert cases[0]["model-id"] == "m"
 
     def test_cartesian_product_two_fields(self):
-        cases = _expand_cases({"device": ["A", "B"], "tp-size": [1, 2]})
+        cases = expand_cases({"device": ["A", "B"], "tp-size": [1, 2]}, self._text_fields())
         # 2 devices × 2 tp_sizes = 4 cases.
         assert len(cases) == 4
 
     def test_single_value_field_collapses(self):
         """A single-value multi-case field collapses to one case."""
-        cases = _expand_cases({"device": "A"})
+        cases = expand_cases({"device": "A"}, self._text_fields())
         assert len(cases) == 1
 
     def test_too_many_cases_raises(self):
-        """Line 172: cartesian product exceeding max_search_combinations raises ValueError."""
+        """Cartesian product exceeding MAX_CASES (32) raises ValueError."""
         import pytest
 
-        # 11 devices × 11 num_queries × 1 tp_size = 121 > max_search_combinations (100)
+        # 6 devices × 6 num_queries = 36 > MAX_CASES (32)
         params = {
-            "device": [f"d{i}" for i in range(11)],
-            "num-queries": list(range(1, 12)),  # 11 values
-            "tp-size": 1,
-            "max-search-combinations": 100,
-        }
-        with pytest.raises(ValueError, match="too many cases.*> 100"):
-            _expand_cases(params)
-
-    def test_no_limit_without_max_search_combinations(self):
-        """Without max_search_combinations, no limit is enforced."""
-        # 11 devices × 11 num_queries × 1 tp_size = 121 cases — should succeed
-        params = {
-            "device": [f"d{i}" for i in range(11)],
-            "num-queries": list(range(1, 12)),
+            "device": [f"d{i}" for i in range(6)],
+            "num-queries": list(range(1, 7)),  # 6 values
             "tp-size": 1,
         }
-        cases = _expand_cases(params)
-        assert len(cases) == 121
+        with pytest.raises(ValueError, match="exceeding the hard limit"):
+            expand_cases(params, self._text_fields())
 
-    def test_limit_not_exceeded(self):
-        """When max_search_combinations is set and NOT exceeded, expand succeeds.
-
-        Covers the 176->180 partial branch: limit is not None, for-loop completes
-        without raising ValueError.
-        """
+    def test_within_limit_succeeds(self):
+        """Cartesian product within MAX_CASES succeeds."""
         params = {
             "device": ["d1", "d2"],
             "num-queries": [1, 2],
             "tp-size": 1,
-            "max-search-combinations": 100,  # 2 × 2 × 1 = 4 cases < 100
         }
-        cases = _expand_cases(params)
+        cases = expand_cases(params, self._text_fields())
         assert len(cases) == 4
 
 
@@ -233,7 +222,7 @@ class TestTextGenerateRunnerAdapter:
 # ---------------------------------------------------------------------------
 
 # A tiny, analytically-modeled request (TEST_DEVICE + remote id). ~7s per case.
-# quantize_* are set explicitly because execute() -> _expand_cases injects an
+# quantize_* are set explicitly because execute() -> expand_cases injects an
 # explicit None for unset multi-case fields, overriding UserInputConfig defaults.
 _TINY_TEXT_PARAMS = {
     "model-id": "Qwen/Qwen3-32B",
@@ -407,12 +396,16 @@ class TestExecuteReal:
 
     def test_single_case_cached_is_skipped(self):
         """A single case whose hash is in cached_hashes is skipped, not run."""
-        from runners._multicase import compute_case_hash
-        from runners.text_generate import _expand_cases, resolve_model_id_path
+        from runners._multicase import compute_case_hash, expand_cases
+        from runners.text_generate import _MULTI_CASE_FIELDS_WITH_PARSERS, resolve_model_id_path
 
         params = dict(_TINY_TEXT_PARAMS)
         resolved = {**params, "model-id": resolve_model_id_path(params["model-id"])}
-        ch = compute_case_hash("text_generate", "1.0.0", _expand_cases(resolved)[0])
+        ch = compute_case_hash(
+            "text_generate",
+            "1.0.0",
+            expand_cases(resolved, dict(_MULTI_CASE_FIELDS_WITH_PARSERS))[0],
+        )
         records, skipped = execute(params, cached_hashes={ch}, form_schema_version="1.0.0")
         assert records == []
         assert skipped == [ch]
@@ -428,12 +421,12 @@ class TestExecuteReal:
 
     def test_multi_case_partial_cache_skips_some(self):
         """When one of two cases is cached, only the other runs."""
-        from runners._multicase import compute_case_hash
-        from runners.text_generate import _expand_cases, resolve_model_id_path
+        from runners._multicase import compute_case_hash, expand_cases
+        from runners.text_generate import _MULTI_CASE_FIELDS_WITH_PARSERS, resolve_model_id_path
 
         params = {**_TINY_TEXT_PARAMS, "tp-size": [1, 2]}
         resolved = {**params, "model-id": resolve_model_id_path(params["model-id"])}
-        cases = _expand_cases(resolved)
+        cases = expand_cases(resolved, dict(_MULTI_CASE_FIELDS_WITH_PARSERS))
         # Cache the first case's hash.
         first_hash = compute_case_hash("text_generate", "1.0.0", cases[0])
         records, skipped = execute(params, cached_hashes={first_hash}, form_schema_version="1.0.0")

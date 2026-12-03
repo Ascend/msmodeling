@@ -61,9 +61,10 @@ def _expand_job_cases_strict(module_id: str, params: dict[str, Any]) -> list[dic
     error surfaces as a 4xx instead of being swallowed.
     """
     if module_id == "text_generate":
-        from runners.text_generate import _expand_cases
+        from runners._multicase import expand_cases
+        from runners.text_generate import _MULTI_CASE_FIELDS_WITH_PARSERS
 
-        return _expand_cases(params)
+        return expand_cases(params, dict(_MULTI_CASE_FIELDS_WITH_PARSERS))
     if module_id == "video_generate":
         from runners._multicase import expand_cases
         from runners.video_generate import _VIDEO_MULTI_FIELDS

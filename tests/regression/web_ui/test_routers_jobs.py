@@ -257,7 +257,7 @@ class TestCreateJob:
         """
         with patch(
             "api.routers.jobs._expand_job_cases_strict",
-            side_effect=ValueError("too many cases"),
+            side_effect=ValueError("multi-case expansion produced 100 cases, exceeding the hard limit of 32"),
         ):
             with patch("api.routers.jobs.SchemaRegistry") as mock_reg:
                 mock_reg.return_value.get_form_schema.return_value = {"fields": []}
@@ -273,7 +273,7 @@ class TestCreateJob:
                 with pytest.raises(HTTPException) as exc:
                     _run(create_job(req, MagicMock(), AsyncMock(), MagicMock()))
         assert exc.value.status_code == 400
-        assert "too many cases" in exc.value.detail
+        assert "exceeding the hard limit" in exc.value.detail
 
     def test_raises_429_when_inflight_limit_exceeded(self):
         """JobManager.InflightLimitExceeded → 429 (local DoS defense)."""
@@ -703,7 +703,7 @@ class TestExpandJobCases:
         """
         import logging
 
-        with patch("runners.text_generate._expand_cases", side_effect=RuntimeError("boom")):
+        with patch("runners._multicase.expand_cases", side_effect=RuntimeError("boom")):
             with caplog.at_level(logging.WARNING):
                 cases = _expand_job_cases("text_generate", {"model_id": "m", "device": "A"})
         assert cases == [{"model_id": "m", "device": "A"}]
