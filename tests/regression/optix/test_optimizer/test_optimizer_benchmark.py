@@ -15,6 +15,7 @@
 # -------------------------------------------------------------------------
 import json
 import shutil
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, mock_open, patch
@@ -119,9 +120,8 @@ class TestBenchMarkGetPerformanceIndex(unittest.TestCase):
         # Create test object and pass benchmark_config
         self.benchmark = VllmBenchMark(self.mock_benchmark_config)
 
-        self.test_dir = Path("test_dir")
+        self.test_dir = Path(tempfile.mkdtemp(prefix="test_dir_"))
         self.benchmark.config.command.result_dir = self.test_dir
-        self.test_dir.mkdir(exist_ok=True)
         self.json_path = self.test_dir / "result.json"
         json_data = {
             "output_throughput": 2000.0,
