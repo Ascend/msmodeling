@@ -28,6 +28,32 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 from optix.optimizer.agentic.pd_state import search_summary
 from optix.optimizer.agentic.pd_evidence import verification_anchor
+from optix.optimizer.agentic.pd_execution import validate_execution
+
+
+def _verify_disabled_latency_gates(trial, context, binding, config_sha256):
+    deployment = context.get("deployment") or {}
+    if binding != deployment.get("round_manifest") or trial.get("candidate_id") != binding.get("candidate_id"):
+        raise ValueError("PD repetition does not match its archived round manifest")
+    try:
+        execution = validate_execution(context)
+        if execution is None:
+            raise ValueError("missing execution record")
+        if execution["config"]["sha256"] != config_sha256:
+            raise ValueError("execution configuration does not match the repeated configuration")
+        settings = execution["effective_settings"]
+        for metric in ("ttft", "tpot"):
+            penalty, threshold = settings[f"{metric}_penalty"], settings[f"{metric}_slo"]
+            if isinstance(penalty, bool) or not isinstance(penalty, (int, float)) or penalty != 0:
+                raise ValueError(f"{metric.upper()} penalty must be zero")
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, (int, float))
+                or not 0 < threshold < float("inf")
+            ):
+                raise ValueError(f"{metric.upper()} SLO must be positive and finite")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Cannot verify that both PD latency SLO gates were disabled: {error}") from error
 
 
 def repetition_summary(records, expected, required):
@@ -49,7 +75,10 @@ def repetition_summary(records, expected, required):
             "verification_winner",
         }:
             raise ValueError("Independent repetitions require an explicit verification purpose")
-        if trial.get("error") or trial.get("slo_violated") is not False:
+        if trial.get("error") or "slo_violated" not in trial:
+            raise ValueError("PD repetitions must be successful and SLO-compliant")
+        slo_violated = trial["slo_violated"]
+        if slo_violated is not False and (slo_violated is not None or not trial.get("performance")):
             raise ValueError("PD repetitions must be successful and SLO-compliant")
         if trial.get("early_exit") or (trial.get("performance") or {}).get("early_exit"):
             raise ValueError("Early-exit measurements cannot verify a deployment")
@@ -62,6 +91,8 @@ def repetition_summary(records, expected, required):
         fitness = trial.get("fitness")
         if isinstance(fitness, bool) or not isinstance(fitness, (int, float)) or not isfinite(fitness):
             raise ValueError("Repeated PD fitness must be finite")
+        if slo_violated is None:
+            _verify_disabled_latency_gates(trial, context, binding, expected["config_sha256"])
         accepted.append(
             {
                 "reference": reference,

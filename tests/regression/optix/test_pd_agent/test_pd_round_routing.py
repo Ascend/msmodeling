@@ -14,7 +14,8 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-
+import json
+from math import inf
 from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
@@ -34,11 +35,52 @@ def test_verification_uses_own_round_beyond_search_budget(tmp_path):
     (tmp_path / "candidates.round-1.json").write_text("{}", encoding="utf-8")
     (tmp_path / "candidates.round-5.json").write_text("{}", encoding="utf-8")
     context = {"deployment": {"round_manifest": {"round": 5, "purpose": "verification_winner"}}}
-    with patch("optix.optimizer.agentic.orchestrator.AgentCandidateStrategy") as strategy:
+    with (
+        patch("optix.optimizer.agentic.orchestrator.AgentCandidateStrategy") as strategy,
+        patch("optix.optimizer.agentic.orchestrator.logger") as logger,
+    ):
         strategy.return_value.run.return_value = SimpleNamespace(best_fitness=1)
-        opt._run_rounds(set(), float("inf"), [], context)
+        opt._run_rounds({1}, 3, [], context)
         assert strategy.call_args.kwargs["round_index"] == 5
         assert strategy.call_count == 1
+    logger.success.assert_called_once_with("PD Agent {} round {} complete: fitness={}", "verification_winner", 5, 1)
+    logger.error.assert_not_called()
+
+
+@pytest.mark.parametrize("previous_best, round_best, expected_best", [(inf, 2, 2), (3, 2, 2), (1, 2, 1)])
+def test_pd_search_completion_includes_current_best(tmp_path, previous_best, round_best, expected_best):
+    opt = optimizer(tmp_path)
+    opt.config.max_rounds = 3
+    for round_no in (1, 2, 3):
+        (tmp_path / f"candidates.round-{round_no}.json").write_text("{}", encoding="utf-8")
+    completed = {1} if previous_best != inf else set()
+    round_no = 2 if completed else 1
+    context = {"deployment": {"round_manifest": {"round": round_no, "purpose": "search"}}}
+    with (
+        patch("optix.optimizer.agentic.orchestrator.AgentCandidateStrategy") as strategy,
+        patch("optix.optimizer.agentic.orchestrator.logger") as logger,
+    ):
+        strategy.return_value.run.return_value = SimpleNamespace(best_fitness=round_best)
+        opt._run_rounds(completed, previous_best, [], context)
+        assert strategy.call_args.kwargs["round_index"] == round_no
+        assert strategy.call_count == 1
+    logger.success.assert_called_once_with("Agent optimization complete: best_fitness={}", expected_best)
+    logger.error.assert_not_called()
+
+
+def test_failed_pd_round_is_reported_even_with_a_historical_best(tmp_path):
+    opt = optimizer(tmp_path)
+    opt.config.max_rounds = 2
+    (tmp_path / "candidates.round-2.json").write_text("{}", encoding="utf-8")
+    context = {"deployment": {"round_manifest": {"round": 2, "purpose": "search"}}}
+    with (
+        patch("optix.optimizer.agentic.orchestrator.AgentCandidateStrategy") as strategy,
+        patch("optix.optimizer.agentic.orchestrator.logger") as logger,
+    ):
+        strategy.return_value.run.return_value = SimpleNamespace(best_fitness=inf)
+        opt._run_rounds({1}, 1, [], context)
+    logger.error.assert_called_once_with("PD Agent {} round {} failed: no successful trials", "search", 2)
+    logger.success.assert_not_called()
 
 
 def test_search_cannot_bypass_round_budget(tmp_path):
@@ -49,7 +91,6 @@ def test_search_cannot_bypass_round_budget(tmp_path):
 
 @pytest.mark.parametrize("purpose", ["bootstrap", "search", "verification_winner"])
 def test_pd_main_flow_preserves_purpose_and_freezes_baseline(tmp_path, purpose):
-    import json
     from unittest.mock import Mock
 
     opt = optimizer(tmp_path)
@@ -85,19 +126,18 @@ def test_pd_main_flow_preserves_purpose_and_freezes_baseline(tmp_path, purpose):
 
 
 def test_resume_scan_only_skips_successful_finite_trials(tmp_path):
-    import json
-
     opt = optimizer(tmp_path)
     opt.config.max_rounds = 5
     for number, trials in [
         (1, [{"fitness": 3}, {"fitness": 2}]),
         (2, [{"fitness": 1, "error": "failed"}]),
-        (3, [{"fitness": float("inf")}]),
+        (3, [{"fitness": inf}, {"fitness": -inf}]),
+        (5, [{"fitness": 0.5, "metadata": {"deployment_proposal": {"purpose": "verification_winner"}}}]),
     ]:
         (tmp_path / f"results.round-{number}.json").write_text(json.dumps({"trials": trials}), encoding="utf-8")
     (tmp_path / "results.round-4.json").write_text("broken", encoding="utf-8")
     completed, best = opt._scan_completed_rounds()
-    assert completed == {1}
+    assert completed == {1, 5}
     assert best == 2
 
 
@@ -138,7 +178,6 @@ def test_non_pd_main_flow_keeps_search_context(tmp_path):
 
 
 def test_bootstrap_followed_by_business_baseline_creates_checkpoint(tmp_path):
-    import json
     from unittest.mock import Mock
     from optix.config.config import PerformanceIndex
 

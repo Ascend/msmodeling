@@ -77,12 +77,14 @@ def select_best_sweep_level(sweep_results: "list[SweepLevelResult]", metric=SWEE
         if compliant:
             usable = compliant
         else:
+            tpot_slo = _active_latency_slo(fitness_evaluator, "tpot")
+            ttft_slo = _active_latency_slo(fitness_evaluator, "ttft")
 
             def latency_key(item):
                 perf = item[0].get("performance")
                 tpot = getattr(perf, "time_per_output_token", None)
                 ttft = getattr(perf, "time_to_first_token", None)
-                return (float(tpot) if tpot else inf, float(ttft) if ttft else inf)
+                return (float(tpot) if tpot_slo and tpot else inf, float(ttft) if ttft_slo and ttft else inf)
 
             return min(usable, key=latency_key)[0]
     best_value = max(value for _, value in usable)
@@ -105,20 +107,20 @@ def _sweep_metadata_entry(result: dict) -> dict:
     return entry
 
 
-def compute_slo_violated(perf, fitness_evaluator) -> bool | None:
-    """Return True/False/None for TPOT/TTFT SLO violation of a completed trial.
+def _active_latency_slo(fitness_evaluator, metric):
+    if getattr(fitness_evaluator, f"{metric}_penalty", 1) == 0:
+        return None
+    return getattr(fitness_evaluator, f"{metric}_slo", None)
 
-    Hard-constraint semantics: ``ttft_slo`` / ``tpot_slo`` on the fitness
-    evaluator are treated as hard thresholds, independent of the soft penalty
-    weights in the fitness formula. Returns None when no threshold is available
-    or performance is missing.
-    """
+
+def compute_slo_violated(perf, fitness_evaluator) -> bool | None:
+    """Check enabled latency limits, or return None if none apply or performance is absent."""
     if perf is None or fitness_evaluator is None:
         return None
     tpot = getattr(perf, "time_per_output_token", None)
     ttft = getattr(perf, "time_to_first_token", None)
-    tpot_slo = getattr(fitness_evaluator, "tpot_slo", None)
-    ttft_slo = getattr(fitness_evaluator, "ttft_slo", None)
+    tpot_slo = _active_latency_slo(fitness_evaluator, "tpot")
+    ttft_slo = _active_latency_slo(fitness_evaluator, "ttft")
     if not tpot_slo and not ttft_slo:
         return None
     violated = False
@@ -468,8 +470,8 @@ class AgentCandidateStrategy:
                     tuple(resolved_field),
                     levels,
                     candidate_id=candidate_id,
-                    early_stop_tpot=getattr(self.fitness_evaluator, "tpot_slo", None),
-                    early_stop_ttft=getattr(self.fitness_evaluator, "ttft_slo", None),
+                    early_stop_tpot=_active_latency_slo(self.fitness_evaluator, "tpot"),
+                    early_stop_ttft=_active_latency_slo(self.fitness_evaluator, "ttft"),
                 )
         except ConcurrencySweepError as exc:
             logger.error("Concurrency sweep aborted for candidate {}: {}", candidate_id, exc)

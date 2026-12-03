@@ -116,7 +116,11 @@ uv pip uninstall msmodeling
 
 PD 分离 Agent 模式的安装与使用步骤见[从环境准备到 Agent 驱动的 PD 分离寻优](../../quick_start/optix_agent_pd_disaggregation.md)。
 
-Agent 模式下，工具不在内部运行 PSO，而是从 `[agent_optimizer].run_dir` 对应的运行目录读取 AI agent 生成的候选文件 `candidates.round-N.json`，校验通过后逐个执行实测，并写回 `results.round-N.json` 与 `progress.round-N.json`；仅当下一轮候选文件尚未生成时，本轮执行完成即退出。收敛退出需同时满足趋势条件（连续 `convergence_rounds` 轮改善幅度低于 1%）与覆盖条件（已完成轮次不少于 `min_rounds`、已完成 trial 不少于 `min_trials`），并受 `max_rounds` 轮数上限约束，每轮 trial 执行受 `time_limit_minutes` 时长限制。
+Agent 模式从 `[agent_optimizer].run_dir` 对应的运行目录读取 AI agent 生成的候选文件 `candidates.round-N.json`，校验通过后逐个执行实测，并写回 `results.round-N.json` 与 `progress.round-N.json`。多轮执行时，缺少下一轮候选文件就会在本轮结束后退出。收敛退出需同时满足趋势条件（连续 `convergence_rounds` 轮改善幅度低于 1%）与覆盖条件（已完成轮次不少于 `min_rounds`、已完成 trial 不少于 `min_trials`），并受 `max_rounds` 轮数上限约束，每轮 trial 执行受 `time_limit_minutes` 时长限制。
+
+将 `ttft_penalty` 或 `tpot_penalty` 设为 `0` 可关闭对应的时延 SLO 检查，包括并发扫描的提前停止检查。两个时延 SLO 均关闭时，结果中的 `slo_violated` 为 `null`。
+
+PD Agent 每个 OptiX 进程执行一个指定轮次。搜索轮成功后，结束日志汇总本轮与历史搜索轮的最低 fitness。基线与胜出配置的独立复测分别记录轮次结果。
 
 `[agent_optimizer]` 配置节字段说明（均可选）：
 

@@ -81,6 +81,8 @@ python .agents/skills/optix-assistant/scripts/export_best_config.py --run-dir <r
 
 无复测证据时可省略 `--verification-plan`，状态保持 pending。汇总保留每次指标、median 和范围；verified 表示重复证据满足约定，不自动表示有性能提升。
 
+两个延迟 penalty 均为 `0` 时，复测结果中的 `slo_violated` 为 `null`。汇总只在该轮归档的执行记录能够证明两道延迟门禁均已关闭时，才将这类成功的完整测量计入独立复测。
+
 导出使用胜出轮归档，产物为 `serve_command_pd.json`、`best_deployment/` 和 handoff。包含原插件实际生成的 P/D/代理脚本、代理依赖、配置与节点清单。缺失必要产物时拒绝导出。final_report 说明资源布局、覆盖范围、失败、复测状态和尚未完成的集群验收。
 
 ## 集群验收
