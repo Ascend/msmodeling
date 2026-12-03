@@ -66,6 +66,7 @@ ALL_ATTENTION_FUNCTIONS["tensor_cast"] = flash_attention_forward
 _EXTRA_TC_KWARGS_KEYS = (
     "attention_meta",
     "kv_cache_by_layers",
+    "indexer_cache_by_layers",
     "kv_cache_per_token",
     "sampling_metadata",
     "attention_by_layers",
@@ -537,6 +538,16 @@ class TransformerModel(ModelWrapperBase):
         if attention_by_layers is not None:
             tc_kwargs["attention_by_layers"] = attention_by_layers
         full_kwargs = {**kwargs, **tc_kwargs}
+
+        pipeline_body = getattr(self, "_pipeline_body_path", None)
+        if pipeline_body is not None:
+            body = self._inner.get_submodule(pipeline_body)
+            stage = self._pipeline_stage
+            hidden = body.forward_pipeline(input_ids, position_ids, inputs_embeds, stage, **full_kwargs)
+            if not stage.is_last:
+                return hidden
+            selected = select_lm_head_hidden_states(hidden, kwargs.get("sampling_metadata"), mode="target")
+            return self._inner.lm_head(selected)
 
         context = contextlib.nullcontext()
         if not torch.compiler.is_compiling():

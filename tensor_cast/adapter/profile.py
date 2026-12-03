@@ -177,6 +177,10 @@ def validate_profile(profile: Any) -> ProfileValidationReport:
         issues.append(ProfileValidationIssue("patch_method", "must be callable"))
     if profile.quant_config_resolver is not None and not callable(profile.quant_config_resolver):
         issues.append(ProfileValidationIssue("quant_config_resolver", "must be callable"))
+    for field in ("post_shard_method", "mla_class_resolver", "reuse_mlp_only", "pipeline_stage_config"):
+        value = getattr(profile, field, None)
+        if value is not None and not callable(value):
+            issues.append(ProfileValidationIssue(field, "must be callable"))
     if profile.custom_expert_module_type is not None and not callable(profile.custom_expert_module_type):
         issues.append(ProfileValidationIssue("custom_expert_module_type", "must be callable"))
 

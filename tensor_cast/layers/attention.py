@@ -32,12 +32,14 @@ def is_dcp_decode_batch(
     query_lens: Optional[torch.Tensor],
     seq_lens_values: Optional[list[int]] = None,
     query_lens_values: Optional[list[int]] = None,
+    is_decode_values: Optional[list[bool]] = None,
 ) -> bool:
     """Return True when this batch is a genuine DCP-eligible decode step.
 
     Decode Context Parallel is a decode-only optimization, so it must fire on
     ordinary decode *and* MTP/speculative decode (``query_len = 1 + num_spec``)
-    while staying off for prefill. We mirror the cost model's decode rule
+    while staying off for prefill. Explicit scheduler phases take precedence;
+    legacy metadata without phases mirrors the cost model's decode rule
     (``query_len < _PREDICTIVE_DECODING_THRESHOLD``) rather than the stricter
     ``query_len == 1`` proxy, and additionally require every request to already
     hold KV context (``seq_len > query_len``) so a short *prefill*
@@ -61,6 +63,15 @@ def is_dcp_decode_batch(
     Refining this to a request-granular mask is a deferred non-goal
     (rfc_context_parallel_dcp §1.3 #8).
     """
+    if is_decode_values is not None:
+        # Scheduler phases also cover long speculative verification windows.
+        if not is_decode_values or not all(is_decode_values):
+            return False
+        if seq_lens_values is not None and query_lens_values is not None:
+            return len(is_decode_values) == len(seq_lens_values) == len(query_lens_values) and all(
+                q > 0 and s > q for s, q in zip(seq_lens_values, query_lens_values)
+            )
+        return False
     if seq_lens_values is not None and query_lens_values is not None:
         return all(q < _PREDICTIVE_DECODING_THRESHOLD for q in query_lens_values) and all(
             s > q for s, q in zip(seq_lens_values, query_lens_values)
@@ -132,6 +143,7 @@ class AttentionMetadataBase:
             self.query_lens,
             self.seq_lens_values,
             self.query_lens_values,
+            self.is_decode_values,
         )
 
 

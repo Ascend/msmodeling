@@ -21,7 +21,7 @@ Covers M1 (config-layer ``dcp_size`` plumbing + validation, incl. the GQA-only
 ``dcp_size`` with the per-token cost held physically constant, gated off for
 V4/SFA caches), and M2-compute/M3 (decode detection incl. MTP, GQA
 attention cost invariance under DCP, MLA all_gather Q + ``seq_lens / dcp`` KV
-sharding, and the fp32 ``output + lse`` all_to_all merge).
+sharding, and the dtype-preserving packed ``output + lse`` all_to_all merge).
 See Wiki RFC ``rfc_context_parallel_dcp_en.md``.
 """
 
@@ -572,6 +572,7 @@ class TestMlaDcpAbsorbHeadAccounting:
 
     _MLA_FAMILY_SUFFIXES = (
         "multihead_latent_attention.default",
+        "multihead_latent_attention_with_lse.default",
         "mla_kv_projection.default",
         "mla_q_absorb_projection.default",
         "mla_v_up_projection.default",
@@ -580,7 +581,9 @@ class TestMlaDcpAbsorbHeadAccounting:
     @staticmethod
     def _mla_event(events):
         for event in events:
-            if str(event.op_invoke_info.func).endswith("multihead_latent_attention.default"):
+            if str(event.op_invoke_info.func).endswith(
+                ("multihead_latent_attention.default", "multihead_latent_attention_with_lse.default")
+            ):
                 return event
         raise AssertionError("no multihead_latent_attention event found")
 
@@ -643,7 +646,9 @@ class TestMlaDcpSeqLenSharding:
     def _op_seq_lens(events):
         """The ``seq_lens`` tensor actually passed to the MLA attention op (arg 6)."""
         for event in events:
-            if str(event.op_invoke_info.func).endswith("multihead_latent_attention.default"):
+            if str(event.op_invoke_info.func).endswith(
+                ("multihead_latent_attention.default", "multihead_latent_attention_with_lse.default")
+            ):
                 return event.op_invoke_info.args[6].tolist()
         raise AssertionError("no multihead_latent_attention event found")
 
@@ -721,7 +726,7 @@ class TestDcpShardedNumBlocks:
 
 
 class TestMlaDcpMerge:
-    """M3.2: the MLA DCP merge models an fp32 a2a and reduces heads back to h_q/tp."""
+    """M3.2: the MLA DCP merge models a packed output/LSE a2a and reduces heads back to h_q/tp."""
 
     def _make_mla_stub(self, dcp_group, heads_per_rank=8, v_head_dim=128):
         from tensor_cast.layers.mla import MultiheadLatentAttentionTensorCast
@@ -732,7 +737,7 @@ class TestMlaDcpMerge:
         stub.v_head_dim = v_head_dim
         return stub
 
-    def test_merge_reduces_heads_and_uses_fp32(self):
+    def test_merge_reduces_heads_and_preserves_output_dtype(self):
         from tensor_cast.layers.mla import MultiheadLatentAttentionTensorCast
 
         dcp_group = ParallelGroup(rank=0, rank_groups=[[0, 1, 2, 3]], global_world_size=4)
@@ -745,13 +750,15 @@ class TestMlaDcpMerge:
 
         pm = AnalyticPerformanceModel(TEST_DEVICE)
         with Runtime(pm, TEST_DEVICE) as rt:
-            out = MultiheadLatentAttentionTensorCast._dcp_merge_all_to_all(stub, attn_output, batch, seq)
+            lse = torch.empty((num_tokens, gathered, 1), dtype=torch.float32, device="meta")
+            out = MultiheadLatentAttentionTensorCast._dcp_merge_all_to_all(stub, attn_output, batch, seq, lse)
 
         # Heads reduced back to h_q/tp for o_proj.
         assert out.shape == (num_tokens, heads_per_rank, v_head_dim)
         a2a = [e for e in rt.event_list if str(e.op_invoke_info.func).endswith("all_to_all.default")]
         assert len(a2a) == 1
-        assert a2a[0].op_invoke_info.args[0].dtype == torch.float32
+        assert a2a[0].op_invoke_info.args[0].dtype == torch.bfloat16
+        assert a2a[0].op_invoke_info.args[0].shape == (4, heads_per_rank, num_tokens, v_head_dim + 4)
 
 
 class TestIsDcpDecodeBatch:

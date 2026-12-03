@@ -807,6 +807,46 @@ class TestTaskRunner(unittest.TestCase):
 
         self.assertEqual(reset.call_count, 2)
 
+    def test_dspark_decode_passes_representative_history_before_model_build(self):
+        cases = (
+            (model_id, prefix_hit_rate)
+            for model_id in (
+                "moonshotai/Kimi-K3.1-Pro",
+                "Qwen/Qwen3-8B",
+                "MiniMaxAI/MiniMax-M3.1",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+            )
+            for prefix_hit_rate in (0.0, 0.9)
+        )
+        for model_id, prefix_hit_rate in cases:
+            with self.subTest(model_id=model_id, prefix_hit_rate=prefix_hit_rate):
+                user_config = UserInputConfig.from_args(self.args)
+                user_config.model_id = model_id
+                user_config.speculative_method = "dspark"
+                user_config.num_speculative_tokens = 3
+                user_config.acceptance_length = 1.7
+                optimizer_data = OptimizerData(
+                    input_length=131072,
+                    output_length=1024,
+                    prefix_cache_hit_rate=prefix_hit_rate,
+                    tpot_limits=30,
+                )
+                task_runner = ParallelRunner(self.args)
+                with patch.object(task_runner, "_build_static_runner", return_value=(None, None)) as build:
+                    task_runner._submit_task(user_config, optimizer_data, disagg_mode=True)
+                assert build.call_args.args[0].context_length == 131584
+                assert user_config.context_length == 0
+
+    def test_dspark_prefill_does_not_force_decode_context(self):
+        user_config = UserInputConfig.from_args(self.args)
+        user_config.speculative_method = "dspark"
+        user_config.num_speculative_tokens = 3
+        optimizer_data = OptimizerData(input_length=131072, output_length=1024, ttft_limits=20000)
+        task_runner = ParallelRunner(self.args)
+        with patch.object(task_runner, "_build_static_runner", return_value=(None, None)) as build:
+            task_runner._submit_task(user_config, optimizer_data, disagg_mode=True)
+        assert build.call_args.args[0].context_length == 0
+
     @pytest.mark.nightly
     def test_submit_task(self):
         """Test _submit_task method"""

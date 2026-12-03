@@ -1,3 +1,4 @@
+from typing import List, Optional, Tuple
 # -------------------------------------------------------------------------
 # This file is part of the MindStudio project.
 # Copyright (c) 2026 Huawei Technologies Co.,Ltd.
@@ -14,7 +15,6 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-from typing import List, Optional, Tuple
 
 import torch
 
@@ -641,3 +641,133 @@ def _(
     Head and dimension scaling are part of scoring, not separate projections.
     """
     return torch.empty(query.shape[0], topk_limit, dtype=torch.long, device=query.device)
+
+
+@register_tensor_cast_op("mla_prolog_v3", mutates_args=("cache",))
+def prolog(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    wqa: torch.Tensor,
+    wqb: torch.Tensor,
+    wkv: torch.Tensor,
+    wuk: torch.Tensor,
+    qa_gamma: torch.Tensor,
+    kv_gamma: torch.Tensor,
+    qa_scale: Optional[torch.Tensor],
+    qb_scale: Optional[torch.Tensor],
+    kv_scale: Optional[torch.Tensor],
+    cache: torch.Tensor,
+    slots: torch.Tensor,
+    heads: int,
+    qrank: int,
+    latent: int,
+    nope: int,
+    extra: int,
+    local_tokens: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse quantized projections, RMSNorm, dense Q absorb and KV append.
+
+    Quantized Q latent and its token scale feed the indexer Q quantized MM
+    directly. No external Q absorption is needed in either phase.
+    """
+    t = x.shape[0]
+    return (
+        torch.empty((t, heads, latent), dtype=torch.bfloat16, device=x.device),
+        torch.empty((t, heads, extra), dtype=torch.bfloat16, device=x.device),
+        torch.empty((t, qrank), dtype=torch.int8, device=x.device),
+        torch.empty((t, 1), dtype=torch.float32, device=x.device),
+    )
+
+
+@register_tensor_cast_op("multihead_latent_attention_with_lse")
+def _(
+    q: torch.Tensor,
+    projected_kv: torch.Tensor,
+    absorbed_q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_lens: Optional[torch.Tensor],
+    v_head_dim: int,
+    kv_lora_rank: int,
+    topk_limit: Optional[int] = None,
+    topk_indices: Optional[torch.Tensor] = None,
+    *,
+    is_decode_values: Optional[list[bool]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dense MLA core with FP32 decode LSE, usable by context-parallel merging."""
+    del is_decode_values
+    return (
+        torch.empty(projected_kv.shape[0], projected_kv.shape[1], v_head_dim, dtype=q.dtype, device="meta"),
+        torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], kv_lora_rank, dtype=q.dtype, device="meta"),
+        torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], 1, dtype=torch.float32, device=q.device),
+    )
+
+
+@register_tensor_cast_op("multihead_latent_attention_quant_with_lse")
+def _(
+    q: torch.Tensor,
+    projected_kv: torch.Tensor,
+    absorbed_q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_lens: Optional[torch.Tensor],
+    v_head_dim: int,
+    kv_lora_rank: int,
+    topk_limit: Optional[int],
+    topk_indices: Optional[torch.Tensor],
+    query_scale: torch.Tensor,
+    query_offset: Optional[torch.Tensor],
+    kv_scale: torch.Tensor,
+    kv_offset: Optional[torch.Tensor],
+    v_scale: torch.Tensor,
+    v_offset: Optional[torch.Tensor],
+    attention_prob_scale: torch.Tensor,
+    attention_prob_offset: Optional[torch.Tensor],
+    out_scale: Optional[torch.Tensor],
+    out_offset: Optional[torch.Tensor],
+    out_dtype: Optional[torch.dtype],
+    *,
+    is_decode_values: Optional[list[bool]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dense MLA core with FP32 decode LSE, usable by context-parallel merging."""
+    del is_decode_values
+    if out_dtype is None:
+        out_dtype = q.dtype
+    return (
+        torch.empty(projected_kv.shape[0], projected_kv.shape[1], v_head_dim, dtype=out_dtype, device="meta"),
+        torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], kv_lora_rank, dtype=out_dtype, device="meta"),
+        torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], 1, dtype=torch.float32, device=q.device),
+    )
+
+
+@register_tensor_cast_op("multihead_latent_attention_hif8_kv_with_lse")
+def multihead_latent_attention_hif8_kv_with_lse(
+    q: torch.Tensor,
+    projected_kv: torch.Tensor,
+    absorbed_q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_lens: Optional[torch.Tensor],
+    v_head_dim: int,
+    kv_lora_rank: int,
+    topk_limit: Optional[int],
+    topk_indices: Optional[torch.Tensor],
+    kv_scale: torch.Tensor,
+    *,
+    is_decode_values: Optional[List[bool]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    validate_hif8_kv_payload(kv_cache, kv_scale)
+    for x in (q, projected_kv, absorbed_q):
+        if x.dtype != torch.bfloat16:
+            raise ValueError("HIF8 KV MLA requires BF16 queries and projections")
+    return (
+        torch.empty(projected_kv.shape[0], projected_kv.shape[1], v_head_dim, dtype=q.dtype, device=q.device),
+        torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], kv_lora_rank, dtype=q.dtype, device=q.device),
+        torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], 1, dtype=torch.float32, device=q.device),
+    )

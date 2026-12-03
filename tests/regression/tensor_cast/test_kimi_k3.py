@@ -1854,7 +1854,7 @@ class TestSituPerformanceModel(unittest.TestCase):
         up = torch.empty((4, 8), dtype=torch.bfloat16, device="meta")
         out = torch.empty((4, 8), dtype=torch.bfloat16, device="meta")
         props = self._props(op, [gate, up], out=out)
-        compute = props.compute_ops[torch.bfloat16]
+        compute = props.compute_ops[torch.float32]
         self.assertEqual(compute.gp_ops, 4 * 8 * _SITU_OPS_PER_ELEM)
         self.assertEqual(compute.mma_ops, 0)
 

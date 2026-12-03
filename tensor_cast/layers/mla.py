@@ -660,6 +660,8 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             if attention_meta is not None and not fuse_mlapo:
                 self._write_unfused_mla_cache(kv_c_normed, k_rot, kv_cache, attention_meta.slot_mapping)
 
+        if apply_dcp and getattr(self, "supports_replicated_indexer_dcp", False):
+            pre_attn_out = self._remap_dcp_topk(pre_attn_out)
         extra_backend_kwargs = {
             "topk_limit": None,
             "topk_indices": None,
@@ -700,7 +702,7 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                 **extra_backend_kwargs,
             )
 
-        prefill_output, decode_latent_output = attention_backend(
+        core_kwargs = dict(
             q=q_states,
             projected_kv=projected_kv,
             absorbed_q=absorbed_q,
@@ -710,16 +712,35 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             seq_lens=seq_lens,
             query_lens=query_lens,
         )
+        # Only the common dense backend opts into the LSE-producing core.
+        # Model-owned sparse backends keep their existing output/statistics ABI.
+        core_name = getattr(attention_backend.func, "_qualified_op_name", "").split("::")[-1]
+        dense_names = {
+            "multihead_latent_attention",
+            "multihead_latent_attention_quant",
+            "multihead_latent_attention_hif8_kv",
+        }
+        decode_lse = None
+        if apply_dcp and core_name in dense_names:
+            lse_core = getattr(torch.ops.tensor_cast, core_name + "_with_lse")
+            prefill_output, decode_latent_output, decode_lse = lse_core(**attention_backend.keywords, **core_kwargs)
+        else:
+            prefill_output, decode_latent_output = attention_backend(**core_kwargs)
 
         # --- Decode Context Parallel merge ---
         # Each rank produced partial attention for h_q*dcp/tp gathered heads over its
         # local S/dcp KV. Redistribute (output + lse) across the DCP group so every
         # rank can online-softmax-merge its own h_q/tp heads from the dcp partials.
-        # vllm-ascend upcasts output & lse to fp32 before this all_to_all, so the
-        # communication volume must be counted in fp32 (4 bytes/elem) regardless of
-        # the model/KV dtype - enforced here purely via the fp32 meta tensor.
+        # Native pack preserves the output dtype and encodes FP32 LSE explicitly.
         if apply_dcp:
-            decode_latent_output = self._dcp_merge_all_to_all(decode_latent_output, batch_size, seq_length)
+            if decode_lse is not None:
+                decode_latent_output = self._dcp_merge_all_to_all(
+                    decode_latent_output, batch_size, seq_length, decode_lse
+                )
+            else:
+                decode_latent_output = self._legacy_sparse_dcp_merge_all_to_all(
+                    decode_latent_output, batch_size, seq_length
+                )
 
         v_up_projection_op = (
             torch.ops.tensor_cast.mla_v_up_projection_quant
@@ -758,6 +779,25 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         return attn_output, attn_weights
 
     def _dcp_merge_all_to_all(
+        self,
+        attn_output: torch.Tensor,
+        batch_size: int,
+        seq_length: int,
+        softmax_lse: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Pack local attention/LSE, exchange head shards, then normalize across owners."""
+        if softmax_lse is None:
+            raise ValueError("DCP merge requires LSE from the attention core")
+        if attn_output.shape[0] != batch_size * seq_length:
+            raise ValueError("DCP output token count disagrees with the batch")
+        dcp = self.dcp_group.world_size
+        if attn_output.shape[1] != self._num_heads_per_rank * dcp:
+            raise ValueError("DCP output head count disagrees with TP/DCP layout")
+        packed = torch.ops.tensor_cast.pack_dcp_output_lse(attn_output, softmax_lse, dcp)
+        exchanged = self.dcp_group.all_to_all(packed, [1] * dcp, [1] * dcp)
+        return torch.ops.tensor_cast.dcp_lse_combine(exchanged)
+
+    def _legacy_sparse_dcp_merge_all_to_all(
         self,
         attn_output: torch.Tensor,
         batch_size: int,
@@ -1044,7 +1084,8 @@ class DeepseekSparseAttentionIndexer(ModelWrapperBase):
             self.k_norm_eps,
         ).to(hidden_states.dtype)
         k_rope, k_nope = k.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
-        k_rope = torch.ops.tensor_cast.apply_rope_single(k_rope, cos, sin, False, False)
+        if self.qk_rope_head_dim:
+            k_rope = torch.ops.tensor_cast.apply_rope_single(k_rope, cos, sin, False, False)
         k = torch.cat((k_rope, k_nope), dim=-1)
         slots = attention_meta.slot_mapping if attention_meta is not None else None
         if slots is not None:
@@ -1052,7 +1093,8 @@ class DeepseekSparseAttentionIndexer(ModelWrapperBase):
         weights = self.weights_proj(hidden)
         q = self.wq_b(qa).view(-1, self.num_heads, self.head_dim)
         q_rope, q_nope = q.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
-        q_rope = torch.ops.tensor_cast.apply_rope_single(q_rope, cos, sin, False, False)
+        if self.qk_rope_head_dim:
+            q_rope = torch.ops.tensor_cast.apply_rope_single(q_rope, cos, sin, False, False)
         q = torch.cat((q_rope, q_nope), dim=-1)
         topk = self.topk_limit
         if attention_meta is not None:

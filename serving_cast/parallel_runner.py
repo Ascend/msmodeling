@@ -148,7 +148,7 @@ class ParallelRunner:
                     if method == "dspark":
                         dspark_block_size = resolved_block
                         dspark_acceptance_length = acceptance_length
-                        dspark_markov_rank = int(getattr(self.args, "dspark_markov_rank", 256))
+                        dspark_markov_rank = getattr(self.args, "dspark_markov_rank", None)
                     else:
                         dflash_block_size = resolved_block
                         dflash_acceptance_length = acceptance_length
@@ -1078,6 +1078,18 @@ class ParallelRunner:
             # then served from the latency table, so dynamic calibration only adds
             # expensive forwards for current large-model searches.
             resolved_disagg_mode = self.args.disagg if disagg_mode is None else disagg_mode
+            if (
+                resolved_disagg_mode
+                and task_optimizer_data.ttft_limits is None
+                and user_input.speculative_method == "dspark"
+            ):
+                # The target RequestInfo adds the verification query separately.
+                # Draft attention owns its query window too, but needs the same
+                # representative history (including the generated-output midpoint).
+                user_input = copy.copy(user_input)
+                user_input.context_length = (
+                    task_optimizer_data.get_decode_context_length() + task_optimizer_data.output_length // 2
+                )
             model_runner, strategy = self._build_static_runner(user_input, resolved_disagg_mode)
             if model_runner is None or strategy is None:
                 return None

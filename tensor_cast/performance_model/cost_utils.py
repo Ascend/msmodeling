@@ -62,3 +62,9 @@ def accumulate_compute_ops(
 
 def byte_count(num_elements: int, dtype: torch.dtype) -> int:
     return int(bytes_of_elements(num_elements, dtype))
+
+
+def mla_projection_mma_ops(tokens, hidden, qrank, heads, qdim, kvdim):
+    """Q(A/B) and KV-A projections; no normalization or Q-absorb included."""
+    q = hidden * heads * qdim if qrank is None else hidden * qrank + qrank * heads * qdim
+    return 2 * tokens * (q + hidden * kvdim)

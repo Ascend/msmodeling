@@ -50,11 +50,16 @@ _ATTENTION_CORE_OPS = frozenset(
         "minimax_sparse_attention",
         "multihead_latent_attention",
         "multihead_latent_attention_quant",
+        "multihead_latent_attention_with_lse",
+        "multihead_latent_attention_quant_with_lse",
+        "multihead_latent_attention_hif8_kv_with_lse",
         "mla_sparse_attention",
         "mla_sparse_attention_quant",
+        "latent_sparse_attention",
         "kimi_delta_attention_core",
         "sparse_attn_sharedkv",
         "linear_attn_chunk_gated_delta_rule",
+        "linear_attn_varlen_chunk_gated_delta_rule",
         "linear_attn_recurrent_gated_delta_rule",
     }
 )

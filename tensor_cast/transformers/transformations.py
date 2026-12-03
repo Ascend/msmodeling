@@ -296,11 +296,15 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         else None
     )
     is_glm5_dsa = getattr(effective_hf_config, "model_type", None) == "glm_moe_dsa"
+    profile = get_model_profile(getattr(getattr(model, "hf_config", None), "model_type", None))
+    profile_mlp_only = profile.reuse_mlp_only(model) if profile and profile.reuse_mlp_only else False
+
     reuse_stateful_mlp_only = (
         is_deepseek_v41
         or getattr(effective_hf_config, "model_type", None) in ("glm5_next", "glm5_next_text")
         or glm5_indexer_types is not None
         or (is_glm5_dsa and config.compilation.passes.enable_sequence_parallel)
+        or profile_mlp_only
     )
     processed_module_lists: set[int] = set()
 
@@ -365,19 +369,22 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         if id(layers) in processed_module_lists:
             return
         mlps = []
+        mlp_names = []
         for layer in layers:
-            mlp = getattr(layer, "mlp", None)
+            mlp_name = "block_sparse_moe" if hasattr(layer, "block_sparse_moe") else "mlp"
+            mlp = getattr(layer, mlp_name, None)
             if mlp is None:
                 # Keep the generic behavior for synthetic or unsupported layer
                 # containers that do not expose the standard decoder MLP.
                 reuse_layers(layers)
                 return
             mlps.append(mlp)
+            mlp_names.append(mlp_name)
 
         processed_module_lists.add(id(layers))
         reuse_modules(mlps)
-        for layer, mlp in zip(layers, mlps):
-            layer.mlp = mlp
+        for layer, name, mlp in zip(layers, mlp_names, mlps):
+            setattr(layer, name, mlp)
 
     unwrapped = model.unwrap()
     if hasattr(unwrapped, "layers"):
@@ -629,7 +636,7 @@ def patch_mla(
 
     named_modules = list(model._inner.named_modules())
     for name, module in named_modules:
-        # Dflash/DSpark draft is Qwen3 GQA; never apply target MLA patches under draft.*.
+        # Draft families own their attention modules; never apply target MLA patches under draft.*.
         if config_has_draft_spec(model.model_config) and (name == "draft" or name.startswith("draft.")):
             continue
         if type(module).__name__ == mla_config.module_name:
@@ -1145,7 +1152,7 @@ def shard_model_by_tp(
             if self.model_config.mtp_config is not None:
                 tp_plan.update({"mtp.lm_head": (COLWISE_LINEAR, params)})
 
-            # Dflash/DSpark draft: Qwen3 GQA shard; shared lm_head/embed follow target plan only.
+            # Draft-owned attention/FFN plans; shared lm_head/embed follow the target plan only.
             # DSparkWrapper subclasses DflashWrapper, so isinstance covers both.
             draft_enabled = config_has_draft_spec(self.model_config)
             if draft_enabled:
@@ -1173,19 +1180,23 @@ def shard_model_by_tp(
                         "head_num": draft_hf.num_attention_heads,
                     }
                     mlp_params = {"tp_group": mlp_tp_group, "global_tp_group": tp_group}
-                    tp_plan.update(
-                        {
-                            # Head-major fused context KV; same head_num as k/v_proj.
-                            "draft.context_kv_proj": (COLWISE_LINEAR, kv_params),
-                            f"{draft_prefix}.self_attn.q_proj": (COLWISE_LINEAR, q_params),
-                            f"{draft_prefix}.self_attn.k_proj": (COLWISE_LINEAR, kv_params),
-                            f"{draft_prefix}.self_attn.v_proj": (COLWISE_LINEAR, kv_params),
-                            f"{draft_prefix}.self_attn.o_proj": (ROWWISE_LINEAR, o_params),
-                            f"{draft_prefix}.mlp.gate_proj": (COLWISE_LINEAR, mlp_params),
-                            f"{draft_prefix}.mlp.up_proj": (COLWISE_LINEAR, mlp_params),
-                            f"{draft_prefix}.mlp.down_proj": (ROWWISE_LINEAR, mlp_params),
-                        }
-                    )
+                    draft = self._inner.draft
+                    if callable(getattr(draft, "build_tp_plan", None)):
+                        tp_plan.update(draft.build_tp_plan(self.parallel_group_manager))
+                    else:
+                        tp_plan.update(
+                            {
+                                # Head-major fused context KV; same head_num as k/v_proj.
+                                "draft.context_kv_proj": (COLWISE_LINEAR, kv_params),
+                                f"{draft_prefix}.self_attn.q_proj": (COLWISE_LINEAR, q_params),
+                                f"{draft_prefix}.self_attn.k_proj": (COLWISE_LINEAR, kv_params),
+                                f"{draft_prefix}.self_attn.v_proj": (COLWISE_LINEAR, kv_params),
+                                f"{draft_prefix}.self_attn.o_proj": (ROWWISE_LINEAR, o_params),
+                                f"{draft_prefix}.mlp.gate_proj": (COLWISE_LINEAR, mlp_params),
+                                f"{draft_prefix}.mlp.up_proj": (COLWISE_LINEAR, mlp_params),
+                                f"{draft_prefix}.mlp.down_proj": (ROWWISE_LINEAR, mlp_params),
+                            }
+                        )
                     # DSpark: markov_bias must use the same ColumnParallel policy as lm_head
                     # (same tp_group / gather_output). Do not give it a divergent vocab layout.
                     if getattr(getattr(self._inner, "draft", None), "markov_head", None) is not None:
@@ -1299,8 +1310,61 @@ def _find_dflash_wrapper(model: "ModelWrapperBase"):
     return None
 
 
+def _independent_bf16_head(head):
+    """Create an independent meta BF16 head without copying quantized storage.
+
+    TP wrappers already own sharded dimensions: replace only their local Linear
+    and preserve the original group objects and gather/slice policy.
+    """
+    from ..layers.parallel_linear import ParallelLinearBase
+
+    inner = head._inner if isinstance(head, ParallelLinearBase) else head
+    if not isinstance(inner, (torch.nn.Linear, QuantLinearBase)):
+        raise TypeError("Independent draft head requires a Linear or parallel Linear")
+    dense = torch.nn.Linear(
+        inner.in_features, inner.out_features, bias=inner.bias is not None, device="meta", dtype=torch.bfloat16
+    )
+    if isinstance(head, ParallelLinearBase):
+        result = copy.copy(head)
+        result._modules = dict(head._modules)
+        result._parameters = dict(head._parameters)
+        result._buffers = dict(head._buffers)
+        result._inner = dense
+        result.is_quant = False
+        result.inner_weight_name = "weight"
+        return result
+    return dense
+
+
+def _draft_head_layout(head):
+    """Shape and communication policy, excluding quantization/storage identity."""
+    from ..layers.parallel_linear import ParallelLinearBase
+
+    inner = head._inner if isinstance(head, ParallelLinearBase) else head
+    return (
+        inner.in_features,
+        inner.out_features,
+        inner.bias is not None,
+        type(head),
+        getattr(head, "in_features", None),
+        getattr(head, "out_features", None),
+        tuple(getattr(getattr(head, "tp_group", None), "rank_group", ())),
+        tuple(getattr(getattr(head, "global_tp_group", None), "rank_group", ())),
+        getattr(head, "gather_output", None),
+        getattr(head, "gather_slice_data", None),
+    )
+
+
+def _configure_independent_draft_head(draft, target_head):
+    layout = _draft_head_layout(target_head)
+    if not getattr(draft, "_independent_lm_head", False) or getattr(draft, "_lm_head_layout", None) != layout:
+        draft.lm_head = _independent_bf16_head(target_head)
+        draft._independent_lm_head = True
+        draft._lm_head_layout = layout
+
+
 def _resync_dflash_shared_vocab(model: "ModelWrapperBase") -> None:
-    """Rebind draft shared embed/lm_head after TP replaces target modules.
+    """Share target embedding and configure an independent BF16 draft head after TP.
 
     ``draft.set_shared`` runs before ``shard_model``. Replacing ``embed_tokens`` /
     ``lm_head`` with ParallelEmbedding / ColumnParallelLinear leaves draft aliases
@@ -1334,7 +1398,8 @@ def _resync_dflash_shared_vocab(model: "ModelWrapperBase") -> None:
         if lm_head is None and hasattr(unwrapped, "get_output_embeddings"):
             lm_head = unwrapped.get_output_embeddings()
     if embed is not None and lm_head is not None:
-        wrapper.draft.set_shared(embed, lm_head)
+        _configure_independent_draft_head(wrapper.draft, lm_head)
+        wrapper.draft.embed_tokens = embed
     # After rebind (or if rebind skipped), force Markov vocab TP == lm_head TP.
     _unify_dspark_markov_tp_with_lm_head(model)
 
@@ -1467,6 +1532,12 @@ def shard_model(model: "ModelWrapperBase") -> "ModelWrapperBase":
     shard_model_by_tp(model)
     # shard_model_by_tp already resyncs; keep a second call cheap/no-op if missing.
     _resync_dflash_shared_vocab(model)
+    wrapper = _find_dflash_wrapper(model)
+    if wrapper is not None and callable(getattr(wrapper.draft, "configure_parallel", None)):
+        wrapper.draft.configure_parallel(model.parallel_group_manager)
+    profile = get_model_profile(model.hf_config.model_type)
+    if profile is not None and profile.post_shard_method is not None:
+        profile.post_shard_method(model)
     return model
 
 

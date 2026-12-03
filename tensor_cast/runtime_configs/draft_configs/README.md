@@ -99,12 +99,39 @@ python -m cli.inference.text_generate /data/models/Qwen3-32B \
 ## 6 约束与注意
 
 - `--speculative-method` 与 MTP（`--num-mtp-tokens`）互斥；`dflash` / `dspark` 通过 `--speculative-method` 单选。
-- DSpark 复用同一套 draft JSON 骨架；Markov 相关参数通过 `--dspark-markov-rank` / `--dspark-markov-head` 配置，不写在该 JSON 中。
+- 通用 DSpark 复用 draft JSON 骨架；Markov 参数可由 CLI 指定。已注册的 checkpoint 解析器也可声明读取文件中的 Markov/Confidence 参数；显式 CLI Markov 参数优先，无文件声明时仍默认 rank=256、vanilla。
+
+### Kimi MLA DSpark preview
+
+`--draft-model-config-path` 可指向 `Inferact/Kimi-K3.1-Pro-DSpark-preview` 的本地 `config.json`。
+入口按 `architectures: ["K3DSparkModel"]` 注册到 `kimi_mla`，构建每层独立 latent cache 的 dense MLA 草稿，
+不会根据 `num_key_value_heads` 将它误建为 Qwen3 GQA。配置解析仅消费仿真需要的结构与部署字段。
+
+- 默认采用文件中的层数、特征抽取层、MLA维度、RoPE及Markov/Confidence参数；CLI可覆盖草稿层数、投机窗口和Markov参数。
+- 当前支持 BF16、SiLU dense FFN、全上下文 causal attention、sample-from-anchor，以及与主模型同维度/词表的共享embedding和独立draft LM head。
+- `sample_from_anchor=true` 时，n步投机使用n个草稿query位置；主模型验证仍为n+1。主模型产生的辅助特征/cache更新与草稿noise长度分开处理，吞吐按接受长度加anchor折算。
+- 每层 cache 宽度为 `kv_lora_rank + qk_rope_head_dim`，TP不切latent宽度；MLA草稿接入DCP的按请求整页分配、Q收集和输出归并，使用现有interleave=1所有权口径。
+- MLA使用现有非MLAPO投影、dense MLA核心与V恢复成本；主模型CLI线性/attention量化不覆盖草稿。
+- 配置不支持的结构应在构建前报错；上游嵌套格式 `DSparkDraftModel` 不属于这一适配。
+- 这是性能仿真适配，不加载checkpoint张量做数值推理；主模型辅助特征沿用现有wrapper的建模表达。
 - `--num-draft-layers` 不得大于主模型 `num_hidden_layers`。内置 `target_layer_ids`（按 64 层 Qwen3 标定）在主模型更浅时会按层数等间隔重采样，而不是直接报错。
 - draft 自有 Linear 不参与 `--quantize-linear-action` 量化。
 - `--acceptance-length` 仅用于 `throughput_optimizer` 的 Decode 吞吐折算，不参与 `text_generate` 构图。
 
 ## 7 Draft 扩展注册
+
+DSpark 的 MLA 实现位于 `dspark_mla.py`，配置规范化位于 `dspark_config.py`。
+无专用解析器时，`attention_type=mla` 或 MLA latent 字段会触发完整的 MLA 字段校验和路由，
+不依赖 Kimi 模型名；与 `attention_type=gqa` 冲突或缺少必要字段时明确报错。
+`K3DSparkModel` 仅通过薄解析器提供 checkpoint 的后端默认值。
+当前 MLA 草稿支持非融合投影后端，`disable_mlapo=false` 明确拒绝，避免将尚未验证的融合路径泛化。
+Dense MLA 的 `multihead_latent_attention[_quant|_hif8_kv]_with_lse` 变体额外返回 FP32 LSE；
+命名描述输出契约，DCP 的 pack、通信及 combine 仍在核心算子外。原双输出接口保持不变。
+`latent_sparse_attention` 则表示 Prefill/Decode 均在 latent 空间执行的 packed-cache 稀疏核心，
+不绑定模型名或 DCP；它返回 latent 输出与 softmax max/sum 统计。
+
+`sample_from_anchor` 由公共 DSpark wrapper 消费：显式 true 使用 n 个草稿 query，
+false 使用 n+1；未提供时保留原内置 GQA 的 query 数口径。主模型验证窗口始终不变。
 
 `tensor_cast/layers/draft_registry.py` 提供配置解析器和 DSpark 类型注册接口：
 
@@ -119,3 +146,13 @@ python -m cli.inference.text_generate /data/models/Qwen3-32B \
 MiniMax 的配置转换与注册位于轻量模块 `minimax_m31_draft_config.py`，由 layers 包初始化登记；
 该模块不导入主模型、Draft 基类或 transformations。具体实现仍位于 `minimax_m31_dspark.py`。
 新增家族应遵循相同分层，避免在配置加载或基础 Draft 层硬编码模型类型分支。
+
+## 8 Optimizer 的 Decode 历史上下文
+
+PD 分离的 DSpark Decode 搜索在构建模型前传入代表性历史长度：完整输入长度加输出长度的一半。
+Prefix cache 命中率不减少 Decode 的可见历史；该设置作用于公共 DSpark 入口，不以 Kimi 模型名为条件。
+仅更新当前任务的配置副本，Prefill 和非 DSpark 路径保持原有行为。
+
+历史长度由具体草稿 attention 解释：通用 GQA 和全上下文 MLA 使用完整历史；
+MiniMax 的 sliding attention 按每层窗口截断；DeepSeek 原生 DSpark 保留固定大小的环形窗口，
+不会因传入长上下文而扩展为全历史 KV。当前目标特征的投影/写入长度与 attention 可见历史长度分开。

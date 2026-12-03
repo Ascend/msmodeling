@@ -1,3 +1,4 @@
+from typing import List, Optional, Tuple
 # -------------------------------------------------------------------------
 # This file is part of the MindStudio project.
 # Copyright (c) 2026 Huawei Technologies Co.,Ltd.
@@ -15,7 +16,6 @@
 # -------------------------------------------------------------------------
 
 from math import prod
-from typing import Optional
 
 import torch
 
@@ -304,3 +304,181 @@ def _(
         sparsity: skipped KV-block ratio in [0.0, 1.0)
     """
     return torch.empty_like(query).contiguous()
+
+
+@register_tensor_cast_op("index_cache_write", mutates_args=("cache", "scales"))
+def index_write(
+    k: torch.Tensor,
+    scale: torch.Tensor,
+    cache: torch.Tensor,
+    scales: torch.Tensor,
+    slots: torch.Tensor,
+    local_tokens: int,
+) -> None:
+    """Write only owner-local K and scale rows; never read the full cache."""
+
+
+@register_tensor_cast_op("context_parallel_owner_slots")
+def owner_slots(slots: torch.Tensor, owners: int, rank: int) -> torch.Tensor:
+    """Interleave=1 slot mapping, non-owner slots are invalid (-1)."""
+    return torch.empty_like(slots)
+
+
+@register_tensor_cast_op("quant_lightning_indexer_local")
+def qli(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    q_scale: torch.Tensor,
+    cache: torch.Tensor,
+    scales: torch.Tensor,
+    lengths: List[int],
+    queries: List[int],
+    phases: List[bool],
+    owners: int,
+    rank: int,
+    topk: int,
+    metadata: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Score every causal owner-local key, return padded local candidates."""
+    shape = (q.shape[0], 1, topk)
+    return (
+        torch.empty(shape, dtype=torch.int32, device=q.device),
+        torch.empty(shape, dtype=torch.float32, device=q.device),
+    )
+
+
+@register_tensor_cast_op("indexer_candidate_pack")
+def candidate_pack(ids: torch.Tensor, scores: torch.Tensor, owners: int, rank: int) -> torch.Tensor:
+    """Pack global INT32 ID and FP32 score bits, including local sort."""
+    return torch.empty((ids.shape[0], ids.shape[-1], 2), dtype=torch.int32, device=ids.device)
+
+
+@register_tensor_cast_op("indexer_candidate_merge")
+def candidate_merge(packed: torch.Tensor, tokens: int, topk: int, owners: int, rank: int) -> torch.Tensor:
+    """Exact global Top-K followed by owner compaction, padded to topk."""
+    return torch.empty((tokens, 1, topk), dtype=torch.int32, device=packed.device)
+
+
+@register_tensor_cast_op("latent_sparse_attention")
+def sparse_attention(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    ids: torch.Tensor,
+    lengths: List[int],
+    queries: List[int],
+    owners: int,
+    rank: int,
+    latent: int,
+    extra: int,
+    topk: int,
+    quantization: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Packed C8 SFA with the actual TP-local or DCP-gathered query heads.
+
+    Returns latent output, max and sum for the genuine DCP softmax merge.
+    ``quantization`` is 0=unquantized, 1=FP8 and 2=INT8.
+    """
+    t, h = q.shape[:2]
+    out = torch.empty((t, h, latent), dtype=q.dtype, device=q.device)
+    stats = torch.empty((t, h, 1), dtype=torch.float32, device=q.device)
+    return out, stats, torch.empty_like(stats)
+
+
+@register_tensor_cast_op("attention_cp_pack")
+def dcp_pack(out: torch.Tensor, maximum: torch.Tensor, total: torch.Tensor, owners: int) -> torch.Tensor:
+    """BF16 payload preserves FP32 LSE with four encoded BF16 elements."""
+    t, h, d = out.shape
+    return torch.empty((owners, h // owners, t, d + 4), dtype=out.dtype, device=out.device)
+
+
+@register_tensor_cast_op("attention_cp_combine")
+def dcp_combine(packed: torch.Tensor) -> torch.Tensor:
+    """Decode LSE and softmax-weight partial results across source ranks."""
+    return torch.empty(
+        (packed.shape[2], packed.shape[1], packed.shape[-1] - 4), dtype=packed.dtype, device=packed.device
+    )
+
+
+def dcp_lse_width(dtype: torch.dtype) -> int:
+    """Native FP32 payload stores one LSE; 16-bit payloads encode it in four lanes."""
+    if dtype == torch.float32:
+        return 1
+    if dtype in (torch.bfloat16, torch.float16):
+        return 4
+    raise ValueError("DCP output must be FP32, BF16 or FP16")
+
+
+@register_tensor_cast_op("pack_dcp_output_lse")
+def pack_dcp_output_lse(out: torch.Tensor, lse: torch.Tensor, owners: int) -> torch.Tensor:
+    if out.ndim != 3 or lse.shape != (*out.shape[:2], 1):
+        raise ValueError("DCP expects output [T,H,D] and LSE [T,H,1]")
+    if lse.dtype != torch.float32 or lse.device != out.device:
+        raise ValueError("DCP LSE must be FP32 on the output device")
+    if owners < 1 or out.shape[1] % owners:
+        raise ValueError("DCP heads must be divisible by owner count")
+    t, h, d = out.shape
+    return torch.empty((owners, h // owners, t, d + dcp_lse_width(out.dtype)), dtype=out.dtype, device=out.device)
+
+
+@register_tensor_cast_op("dcp_lse_combine")
+def dcp_lse_combine(packed: torch.Tensor) -> torch.Tensor:
+    lanes = dcp_lse_width(packed.dtype)
+    if packed.ndim != 4 or packed.shape[-1] <= lanes or any(n < 1 for n in packed.shape[:3]):
+        raise ValueError("DCP combine expects [owners,heads,tokens,D+LSE]")
+    return torch.empty(
+        (packed.shape[2], packed.shape[1], packed.shape[-1] - lanes), dtype=packed.dtype, device=packed.device
+    )
+
+
+@register_tensor_cast_op("attn_res_fused")
+def attn_res_fused(
+    prefix: torch.Tensor,
+    addend: Optional[torch.Tensor],
+    blocks: torch.Tensor,
+    score_norm: torch.Tensor,
+    score_proj: torch.Tensor,
+    output_norm: torch.Tensor,
+    eps: float,
+    mix: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """BF16 residual add, block mixture and output RMSNorm in one kernel.
+
+    The raw prefix is returned for subsequent residual points; the normalized
+    output feeds Attention/MLP. No history means an identity mixture.
+    """
+    if prefix.ndim != 2 or blocks.ndim != 3 or blocks.shape[0] != prefix.shape[0]:
+        raise ValueError("AttnRes expects [tokens, hidden] and [tokens, blocks, hidden]")
+    if addend is not None and addend.shape != prefix.shape:
+        raise ValueError("AttnRes addend must match the prefix")
+    return torch.empty_like(prefix), torch.empty_like(prefix)
+
+
+@register_tensor_cast_op("quant_lightning_indexer_metadata")
+def indexer_metadata(
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    heads: int,
+    head_dim: int,
+    topk: int,
+    owners: int,
+    rank: int,
+) -> torch.Tensor:
+    """QLI scheduling metadata: 1024 INT32 entries in the native C8 ABI.
+
+    Built once per forward/cache group and consumed by each compatible layer.
+    Does not read the KV cache or perform QK scoring.
+    """
+    if heads < 1 or head_dim < 1 or topk < 1 or owners < 1 or not 0 <= rank < owners:
+        raise ValueError("Invalid QLI metadata geometry")
+    return torch.empty(1024, dtype=torch.int32, device=query_start_loc.device)
+
+
+@register_tensor_cast_op("query_gather_prep_head_major")
+def query_gather_prep_head_major(q_nope: torch.Tensor, q_rope: torch.Tensor) -> torch.Tensor:
+    """Fuse query concatenation and T/H transpose into one contiguous write."""
+    if q_nope.ndim != 3 or q_rope.ndim != 3 or q_nope.shape[:2] != q_rope.shape[:2]:
+        raise ValueError("Query gather preparation requires matching [tokens, heads, dim] inputs")
+    if q_nope.dtype != q_rope.dtype or q_nope.device != q_rope.device:
+        raise ValueError("Query fragments must share dtype and device")
+    tokens, heads, width = q_nope.shape
+    return torch.empty((heads, tokens, width + q_rope.shape[-1]), dtype=q_nope.dtype, device=q_nope.device)

@@ -25,6 +25,7 @@ except ImportError:
 from typing import Callable, Dict, List, Optional, Type, Union
 
 import torch
+
 from torch._subclasses.fake_tensor import FakeTensor
 from transformers import PretrainedConfig
 from transformers.utils.quantization_config import QuantizationConfigMixin
@@ -590,6 +591,8 @@ class DsparkConfig:
     layer_types: Optional[List[str]] = None
     sample_from_anchor: bool = True
     markov_rank: int = 256
+    markov_rank_override: int | None = None
+    markov_head_override: str | None = None
     markov_head_type: str = "vanilla"
     enable_confidence_head: bool = True
     confidence_head_with_markov: bool = True

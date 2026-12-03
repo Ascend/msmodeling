@@ -352,6 +352,13 @@ class AutoModelConfigLoader:
         model_id = source_info.model_id
         self.resolved_model_id = model_id
 
+        from .custom_model_registry import load_registered_config
+
+        registered = load_registered_config(source_info)
+        if registered is not None:
+            self.is_transformers_natively_supported = False
+            return registered
+
         # DeepSeek V4.1 is not present in Transformers 5.13.1.  Detect a local
         # checkpoint config before probing AutoConfig so the built-in parser is
         # selected deterministically and remote-code loading is never required.
@@ -511,6 +518,26 @@ class AutoModelConfigLoader:
         if "trust_remote_code" in kwargs:
             trust_remote_code = kwargs.pop("trust_remote_code")
 
+        profile = get_model_profile(getattr(hf_config, "model_type", None))
+        code_revision = getattr(profile, "remote_code_revision", None)
+        if trust_remote_code and code_revision:
+            # AutoModel may cache a remote class as an explicit local mapping.
+            # Passing code_revision on later PP stages then leaks it into the
+            # model constructor. Resolve/register the reviewed class first and
+            # never forward Hub-only kwargs to a model's __init__.
+            from transformers import AutoModel
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+            mappings = getattr(hf_config, "auto_map", {})
+            key = "AutoModel" if "AutoModel" in mappings else "AutoModelForCausalLM"
+            reference = mappings[key]
+            repository, reference = (
+                reference.split("--", 1) if "--" in reference else (hf_config.name_or_path, reference)
+            )
+            model_class = get_class_from_dynamic_module(reference, repository, code_revision=code_revision)
+            auto_class = AutoModel if key == "AutoModel" else AutoModelForCausalLM
+            auto_class.register(type(hf_config), model_class, exist_ok=True)
+            return auto_class.from_config(hf_config, dtype=dtype, trust_remote_code=True)
         return self.try_to_load_model(
             hf_config,
             dtype=dtype,

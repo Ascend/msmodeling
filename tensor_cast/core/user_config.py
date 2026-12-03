@@ -133,8 +133,8 @@ class UserInputConfig:
     dspark_adaptive_verification: bool = False
     dspark_acceptance_rates: Optional[List[float]] = None
     dspark_adaptive_max_evaluations: int = 32
-    dspark_markov_rank: int = 256
-    dspark_markov_head: str = "vanilla"
+    dspark_markov_rank: int | None = None
+    dspark_markov_head: str | None = None
     num_hidden_layers_override: int = 0
     disable_repetition: bool = False
     reserved_memory_gb: float = 0

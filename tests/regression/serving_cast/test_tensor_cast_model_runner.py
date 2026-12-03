@@ -1174,6 +1174,11 @@ class TestModelRunnerIntegration(unittest.TestCase):
         with patch.object(runner.tensor_cast_model_runner, "run_inference", return_value=metrics):
             blocks, block_size = runner.warmup()
         self.assertEqual(blocks, int(16.0 / metrics.kv_cache_per_token_gb // block_size))
+        metrics.kv_capacity_per_global_token_gb = 0.00025
+        metrics.kv_cache_token_capacity_factor = 8
+        with patch.object(runner.tensor_cast_model_runner, "run_inference", return_value=metrics):
+            blocks, block_size = runner.warmup()
+        self.assertEqual(blocks, int(16.0 / 0.00025 // block_size))
         runner.shutdown()
 
     def test_apply_interpolation_model_not_ready(self):

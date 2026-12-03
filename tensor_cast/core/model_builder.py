@@ -96,6 +96,7 @@ def _supports_pipeline_text_path(model_config) -> bool:
 
 def _narrow_pipeline_vl_stage_to_language_model(
     stage_model: TransformerModel,
+    stage_spec=None,
 ) -> TransformerModel:
     """Run pipeline stages through the VL profile's language module only."""
     if not getattr(stage_model, "is_vl_model", False) or not hasattr(stage_model, "unwrap"):
@@ -114,6 +115,18 @@ def _narrow_pipeline_vl_stage_to_language_model(
     if language_model is None:
         return stage_model
 
+    from .resident_memory import resident_memory_policy
+
+    if resident_memory_policy(stage_model).retain_vision and (stage_spec is None or stage_spec.is_first):
+        # Keep the deployed vision tower resident on the first PP stage even
+        # though the PP execution path is narrowed to language-only forward.
+        visual = get_visual(stage_model)
+        if visual is not None:
+            stage_model.add_module("_resident_vision", visual)
+        mm = getattr(stage_model.unwrap(), "mm_projector", None)
+        if mm is not None:
+            stage_model.add_module("_resident_mm_projector", mm)
+
     dtype_context = (
         stage_model.set_default_dtype() if hasattr(stage_model, "set_default_dtype") else contextlib.nullcontext()
     )
@@ -127,6 +140,17 @@ def _narrow_pipeline_vl_stage_to_language_model(
     else:
         stage_model._inner = language_wrapper
     stage_model.is_vl_model = False
+    if getattr(stage_model, "_pipeline_body_path", None) is not None:
+        # Model-owned bodies expose a stage-forward protocol; narrowing may
+        # change their path, but common construction never imports model types.
+        matches = [
+            name
+            for name, module in stage_model._inner.named_modules()
+            if callable(getattr(module, "forward_pipeline", None))
+        ]
+        if len(matches) != 1:
+            raise ValueError("PP narrowing requires exactly one pipeline execution body")
+        stage_model._pipeline_body_path = matches[0]
     return stage_model
 
 
@@ -166,7 +190,7 @@ def _build_pipeline_model(
             and model_config.hf_config.model_type == "minimax_m3_vl"
             and user_input.image_batch_size is not None
         ):
-            stage_model = _narrow_pipeline_vl_stage_to_language_model(stage_model)
+            stage_model = _narrow_pipeline_vl_stage_to_language_model(stage_model, stage_spec)
         apply_stage_boundaries(stage_model, stage_spec)
         if user_input.do_compile:
             import torch

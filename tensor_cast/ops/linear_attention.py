@@ -1,3 +1,4 @@
+from typing import List, Optional, Tuple
 # -------------------------------------------------------------------------
 # This file is part of the MindStudio project.
 # Copyright (c) 2026 Huawei Technologies Co.,Ltd.
@@ -14,7 +15,6 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-from typing import Optional, Tuple
 
 import torch
 
@@ -41,7 +41,18 @@ def _(
 def _(
     mixed_qkv: torch.Tensor,
     conv_kernel_size: int,
+    query_lens: Optional[List[int]] = None,
+    save_intermediate_states: bool = False,
 ) -> torch.Tensor:
+    """Request boundaries do not imply speculative checkpoint retention.
+
+    save_intermediate_states explicitly requests acceptance/rollback states;
+    ordinary multi-token requests retain only the final state.
+    """
+    if query_lens is not None and (
+        not query_lens or any(n < 1 for n in query_lens) or sum(query_lens) != mixed_qkv.shape[0] * mixed_qkv.shape[2]
+    ):
+        raise ValueError("Causal convolution request lengths do not cover packed tokens")
     return torch.empty_like(mixed_qkv).contiguous()
 
 
@@ -144,7 +155,18 @@ def _(
     g: torch.Tensor,
     state_read_passes: int,
     state_write_passes: int,
+    query_lens: Optional[List[int]] = None,
+    save_intermediate_states: bool = False,
 ) -> torch.Tensor:
+    """Request boundaries do not imply speculative checkpoint retention.
+
+    save_intermediate_states explicitly requests acceptance/rollback states;
+    ordinary multi-token requests retain only the final state.
+    """
+    if query_lens is not None and (
+        not query_lens or any(n < 1 for n in query_lens) or sum(query_lens) != query.shape[0] * query.shape[1]
+    ):
+        raise ValueError("Recurrent request lengths do not cover packed tokens")
     del key, beta, g, state_read_passes, state_write_passes
     batch_size, seq_len, num_v_heads, _ = query.shape
     head_v_dim = value.shape[-1]
@@ -165,3 +187,40 @@ def _(
 ) -> torch.Tensor:
     del z, weight, eps, activation
     return torch.empty_like(core_attn_out).contiguous()
+
+
+@register_tensor_cast_op("linear_attn_varlen_causal_conv")
+def kda_prefill_conv(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    kweight: torch.Tensor,
+    vweight: torch.Tensor,
+    queries: List[int],
+    contexts: List[int],
+    kernel: int,
+) -> torch.Tensor:
+    """Packed varlen causal conv: reset at each request, carry history per chunk."""
+    if sum(queries) != x.shape[-1] or len(queries) != len(contexts) or any(n < 1 for n in queries):
+        raise ValueError("K3.1 KDA conv request boundaries do not match packed tokens")
+    if kernel < 1 or any(n < 0 for n in contexts):
+        raise ValueError("K3.1 KDA conv requires a positive kernel and nonnegative contexts")
+    return torch.empty_like(x)
+
+
+@register_tensor_cast_op("linear_attn_varlen_chunk_gated_delta_rule")
+def kda_prefill_chunk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    gate: torch.Tensor,
+    queries: List[int],
+    contexts: List[int],
+    chunk: int,
+) -> torch.Tensor:
+    """One varlen KDA kernel invocation; each request owns independent state."""
+    if sum(queries) != q.shape[0] * q.shape[1] or len(queries) != len(contexts):
+        raise ValueError("K3.1 KDA request boundaries do not match packed tokens")
+    if any(n < 1 for n in queries) or any(n < 0 for n in contexts):
+        raise ValueError("K3.1 KDA requires positive queries and nonnegative contexts")
+    return torch.empty_like(v)

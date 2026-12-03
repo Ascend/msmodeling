@@ -32,7 +32,7 @@ from .cost_utils import (
     l2norm_ops,
     rmsnorm_ops,
 )
-from .op_invoke_info import OpInvokeInfo
+from .op_invoke_info import OpInvokeInfo, get_named_args
 
 
 _SCRATCH_ROUND_TRIP_TRAFFIC_FACTOR = 2
@@ -267,7 +267,18 @@ def _causal_conv_properties(op_invoke_info: OpInvokeInfo, include_state: bool) -
     accumulate_compute_ops(properties, mixed_qkv.dtype, gp_ops=conv_gp_ops)
     properties.memory_read_bytes += byte_count(conv_dim * conv_kernel_size, mixed_qkv.dtype)
     if include_state:
-        properties.memory_readwrite_bytes += byte_count(batch_size * conv_dim * conv_kernel_size, mixed_qkv.dtype)
+        query_lens = op_invoke_info.args[2] if len(op_invoke_info.args) > 2 else op_invoke_info.kwargs.get("query_lens")
+        requests = len(query_lens) if query_lens is not None else batch_size
+        history = max(0, conv_kernel_size - 1)
+        if query_lens is None:
+            # Preserve the existing generic decode contract.
+            properties.memory_readwrite_bytes += byte_count(requests * conv_dim * conv_kernel_size, mixed_qkv.dtype)
+        else:
+            properties.memory_read_bytes += byte_count(requests * conv_dim * history, mixed_qkv.dtype)
+            # Retain history and every speculative token for acceptance rollback.
+            save_intermediate = get_named_args(op_invoke_info).get("save_intermediate_states", False)
+            written = sum(history + n - 1 if save_intermediate else history for n in query_lens)
+            properties.memory_write_bytes += byte_count(written * conv_dim, mixed_qkv.dtype)
     return properties
 
 
@@ -363,16 +374,24 @@ def _recurrent_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpIn
     head_k_dim = query.size(3)
     head_v_dim = value.size(3)
 
+    query_lens = op_invoke_info.args[7] if len(op_invoke_info.args) > 7 else op_invoke_info.kwargs.get("query_lens")
     properties = op_invoke_info.get_memory_access_properties()
     _add_state_memory(
         properties,
-        batch_size,
+        len(query_lens) if query_lens is not None else batch_size,
         num_v_heads,
         head_k_dim,
         head_v_dim,
         state_read_passes,
         state_write_passes,
     )
+    if query_lens is not None and get_named_args(op_invoke_info).get("save_intermediate_states", False):
+        # Speculation keeps a checkpoint for each verification token; the
+        # initial history is loaded only once for each independent request.
+        extra_states = sum(query_lens) - len(query_lens)
+        properties.memory_write_bytes += (
+            state_write_passes * extra_states * _state_bytes(1, num_v_heads, head_k_dim, head_v_dim)
+        )
     recurrent_mma_ops, hidden_gp_ops, fp32_gp_ops = recurrent_gated_delta_rule_ops(
         batch_size,
         seq_len,
@@ -408,3 +427,36 @@ def _gated_rmsnorm_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.Perf
     gated_rmsnorm_gp_ops = rmsnorm_ops(num_rows, head_v_dim) + num_elements + activation_ops + num_elements
     accumulate_compute_ops(properties, torch.float32, gp_ops=gated_rmsnorm_gp_ops)
     return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.linear_attn_varlen_causal_conv.default)
+def _varlen_causal_conv_properties(info):
+    a = get_named_args(info)
+    x = a["x"]
+    # Only this TP rank's convolution channels participate. Weights remain
+    # registered in their runtime-owned layout; avoid charging all TP copies.
+    p = info.get_memory_access_properties(exclude_input_ids={"qweight", "kweight", "vweight"})
+    channels = x.shape[1]
+    p.memory_read_bytes += byte_count(channels * a["kernel"], a["qweight"].dtype)
+    tail_bytes = byte_count(channels * (a["kernel"] - 1), x.dtype)
+    p.memory_read_bytes += sum(c > 0 for c in a["contexts"]) * tail_bytes
+    p.memory_write_bytes += len(a["queries"]) * tail_bytes
+    accumulate_compute_ops(p, x.dtype, gp_ops=x.numel() * a["kernel"] * 2 + elementwise_silu_ops(x.numel()))
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.linear_attn_varlen_chunk_gated_delta_rule.default)
+def _varlen_chunk_properties(info):
+    a = get_named_args(info)
+    p = info.get_memory_access_properties()
+    q, v = a["q"], a["v"]
+    heads, kd, vd = q.shape[2], q.shape[3], v.shape[3]
+    for n, context in zip(a["queries"], a["contexts"]):
+        _add_state_memory(p, 1, heads, kd, vd, int(context > 0), 1)
+        p.memory_readwrite_bytes += chunk_gated_delta_rule_scratch_bytes(1, n, heads, kd, vd, a["chunk"], q.dtype)
+        mma, hidden_gp, fp32_gp = chunk_gated_delta_rule_ops(1, n, heads, kd, vd, a["chunk"])
+        accumulate_compute_ops(p, q.dtype, gp_ops=hidden_gp)
+        accumulate_compute_ops(p, torch.float32, mma_ops=mma, gp_ops=fp32_gp)
+    # Kernel launches are shared by all requests, not multiplied by batch.
+    p.extra_static_cost_count += CHUNK_EXTRA_STATIC_KERNELS
+    return p

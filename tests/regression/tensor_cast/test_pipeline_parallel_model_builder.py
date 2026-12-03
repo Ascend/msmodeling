@@ -81,6 +81,84 @@ from tensor_cast.runtime import Runtime
 from tensor_cast.transformers.utils import get_attention_quant_config
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_k3_family_sp_stage_rebases_attention_types_without_losing_global_boundary(monkeypatch, sparse):
+    from tensor_cast import config
+
+    monkeypatch.setattr(config.compilation.passes, "enable_sequence_parallel", True)
+    cfg = _make_model_config(num_layers=6, pp_size=2, world_size=4)
+    text = cfg.hf_config.get_text_config()
+    cfg.hf_config.model_type = "kimi_k3"
+    text.linear_attn_config = {"full_attn_layers": [2, 6], "kda_layers": [1, 3, 4, 5]}
+    if sparse:
+        text.dsa_config = {"dsa_layers": [2, 6]}
+    stage = PipelineStageSpec(1, 2, 3, 6, False, True)
+    local = build_stage_model_config(cfg, stage)
+    assert local.hf_config._kimi_pipeline_stage == stage
+    assert local.hf_config.get_text_config().linear_attn_config == {"full_attn_layers": [3], "kda_layers": [1, 2]}
+    if sparse:
+        assert local.hf_config.get_text_config().dsa_config["dsa_layers"] == [3]
+    assert local.hf_config.get_text_config().num_hidden_layers == 3
+    assert text.linear_attn_config["full_attn_layers"] == [2, 6]
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_k3_family_pp4_keeps_last_full_attention_layer(monkeypatch, sparse):
+    from tensor_cast import config
+
+    monkeypatch.setattr(config.compilation.passes, "enable_sequence_parallel", True)
+    cfg = _make_model_config(num_layers=93, pp_size=4, world_size=32)
+    cfg.hf_config.model_type = "kimi_k3"
+    text = cfg.hf_config.get_text_config()
+    full = [*range(4, 93, 4), 93]
+    kda = [i for i in range(1, 94) if i not in full]
+    text.linear_attn_config = {"full_attn_layers": full, "kda_layers": kda}
+    if sparse:
+        text.dsa_config = {"dsa_layers": full}
+    total_full = total_kda = start = 0
+    for index, count in enumerate((24, 24, 24, 21)):
+        stage = PipelineStageSpec(index, 4, start, start + count, index == 0, index == 3)
+        local = build_stage_model_config(cfg, stage).hf_config.get_text_config()
+        attention = local.linear_attn_config
+        assert len(attention["full_attn_layers"]) == 6
+        assert set(attention["full_attn_layers"]) | set(attention["kda_layers"]) == set(range(1, count + 1))
+        assert not set(attention["full_attn_layers"]) & set(attention["kda_layers"])
+        if sparse:
+            assert local.dsa_config["dsa_layers"] == attention["full_attn_layers"]
+        total_full += len(attention["full_attn_layers"])
+        total_kda += len(attention["kda_layers"])
+        start += count
+    assert (total_full, total_kda) == (24, 69)
+    assert 21 in attention["full_attn_layers"]  # global layer 93 on the last stage
+    assert text.linear_attn_config == {"full_attn_layers": full, "kda_layers": kda}
+
+
+def test_pp_passes_sparse_indexer_scales_to_local_dsa_layers():
+    stage = PipelineStageSpec(1, 2, 2, 4, False, True)
+    kv = {i: torch.empty(1, 128, 16, device="meta") for i in range(4)}
+    idx = {
+        1: torch.empty(1, 128, 128, dtype=torch.int8, device="meta"),
+        3: torch.empty(1, 128, 128, dtype=torch.int8, device="meta"),
+    }
+    scales = {i: torch.empty(1, 128, 1, dtype=torch.float32, device="meta") for i in idx}
+    kwargs, stats = build_pipeline_stage_kwargs(
+        stage,
+        {
+            "position_ids": torch.empty(1, 2, dtype=torch.int64, device="meta"),
+            "kv_cache_by_layers": kv,
+            "kv_cache_per_token": 16,
+            "indexer_cache_by_layers": idx,
+            "indexer_cache_per_token": 132,
+            "indexer_scale_cache_by_layers": scales,
+            "indexer_scale_cache_per_token": 4,
+        },
+        hidden_states=torch.empty(1, 2, 16, device="meta"),
+    )
+    assert kwargs["indexer_scale_cache_by_layers"] == {1: scales[3]}
+    assert stats.indexer_cache_bytes == 128 * (128 + 4)
+    assert stats.indexer_cache_per_token_bytes == 66
+
+
 @dataclass
 class _FakeTextConfig:
     num_hidden_layers: int
@@ -2685,3 +2763,26 @@ def test_build_pipeline_plan_rejects_draft_deeper_than_last_stage():
     plan = build_pipeline_plan(model_config, pp_size=2)
     assert [s.num_layers for s in plan.stages] == [4, 4]
     assert plan.stages[-1].extra_draft_layers == 4
+
+
+def test_pipeline_stage_config_uses_generic_profile_hook(monkeypatch):
+    from tensor_cast.transformers import custom_model_registry as registry
+
+    cfg = _make_model_config(num_layers=6, pp_size=2, world_size=4)
+    cfg.hf_config.model_type = "synthetic_stage_adapter"
+    calls = []
+
+    def configure(local, spec):
+        calls.append(spec)
+        local.hf_config.get_text_config().adapter_stage_start = spec.layer_start
+
+    monkeypatch.setitem(
+        registry._MODEL_PROFILE_REGISTRY,
+        "synthetic_stage_adapter",
+        registry.ModelProfile(model_type="synthetic_stage_adapter", pipeline_stage_config=configure),
+    )
+    stage = PipelineStageSpec(1, 2, 3, 6, False, True)
+    local = build_stage_model_config(cfg, stage)
+    assert calls == [stage]
+    assert local.hf_config.get_text_config().adapter_stage_start == 3
+    assert not hasattr(cfg.hf_config.get_text_config(), "adapter_stage_start")

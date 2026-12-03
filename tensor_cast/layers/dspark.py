@@ -22,6 +22,7 @@ sampling. See Wiki RFC ``rfc_throughoutput_dflash-dspark_suppport.md``.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -37,6 +38,8 @@ from .dflash import (
     resolve_target_embed_and_lm_head,
     sync_target_layer_ids,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class MarkovHead(torch.nn.Module):
@@ -191,6 +194,19 @@ class DsparkWrapper(DflashWrapper):
         )
         self.dspark_config = dspark_config
 
+    def _draft_query_length(self) -> int:
+        # Missing field preserves the historical built-in GQA simulation.
+        return self.dflash_block_size - int(getattr(self.draft_hf_config, "sample_from_anchor", False))
+
+    def _block_position_ids(self, batch_size, block, *, device, dtype):
+        if getattr(self.draft_hf_config, "draft_position_from_context", False):
+            return (
+                torch.arange(self.draft.context_length, self.draft.context_length + block, device=device, dtype=dtype)
+                .view(1, block)
+                .expand(batch_size, block)
+            )
+        return super()._block_position_ids(batch_size, block, device=device, dtype=dtype)
+
     def _exclude_anchor_from_lm_head(self) -> bool:
         """DSpark samples all ``block_size`` slots (``sample_from_anchor=True``)."""
         return False
@@ -311,6 +327,13 @@ def apply_cli_overrides_to_dspark_config(
         cli_num_draft_layers=cli_num_draft_layers,
         prefer_existing=prefer_existing,
     )
+    if source.get("tensor_cast_dspark_head_config", False):
+        scfg.markov_rank = int(
+            scfg.markov_rank_override if scfg.markov_rank_override is not None else source.get("markov_rank", 256)
+        )
+        scfg.markov_head_type = scfg.markov_head_override or source.get("markov_head_type", "vanilla")
+        scfg.enable_confidence_head = bool(source.get("enable_confidence_head", True))
+        scfg.confidence_head_with_markov = bool(source.get("confidence_head_with_markov", True))
     scfg.dspark_block_size = int(dcfg.dflash_block_size)
     scfg.num_draft_layers = int(dcfg.num_draft_layers)
     scfg.aux_hidden_state_layer_ids = list(dcfg.aux_hidden_state_layer_ids) if dcfg.aux_hidden_state_layer_ids else None
@@ -346,6 +369,9 @@ def build_dspark_draft_and_wrapper(
         target_vocab_size=target_vocab_size,
         target_max_position_embeddings=target_max_position_embeddings,
     )
+    if getattr(draft_hf_config, "tensor_cast_strict_target_layers", False):
+        if max(dcfg.aux_hidden_state_layer_ids) >= num_target_hidden_layers:
+            raise ValueError("Draft target_layer_ids exceed the target model depth")
     sync_target_layer_ids(dcfg, num_target_hidden_layers)
     scfg.aux_hidden_state_layer_ids = list(dcfg.aux_hidden_state_layer_ids)
 
@@ -355,6 +381,17 @@ def build_dspark_draft_and_wrapper(
         default=(DsparkDraftModel, DsparkWrapper),
     )
     draft = draft_cls(draft_hf_config, dcfg, scfg, layer_idx_offset=layer_idx_offset)
+    logger.info(
+        "DSpark draft=%s layers=%s Q_heads=%s KV_heads=%s kv_lora_rank=%s target_layers=%s Markov=%s/%s",
+        draft_cls.__name__,
+        scfg.num_draft_layers,
+        draft_hf_config.num_attention_heads,
+        draft_hf_config.num_key_value_heads,
+        getattr(draft_hf_config, "kv_lora_rank", None),
+        scfg.aux_hidden_state_layer_ids,
+        scfg.markov_rank,
+        scfg.markov_head_type,
+    )
     embed, lm_head = resolve_target_embed_and_lm_head(model)
     draft.set_shared(embed, lm_head)
     if dtype is not None:

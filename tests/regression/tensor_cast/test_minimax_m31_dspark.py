@@ -279,3 +279,28 @@ def test_peep_hole_only_sinks_nonempty_leading_singleton(shape):
     should_sink = shape == (1, 8, 4)
     assert (collective.args[0].op == "placeholder") == should_sink
     assert graph(x).shape == shape
+
+
+@pytest.mark.parametrize("history", [16, 131584])
+def test_minimax_decode_history_respects_window(history):
+    from tensor_cast.layers.dflash import build_draft_attention_metadata
+
+    _, _, _, draft = _tiny_draft()
+    draft.context_length = history
+    expected_context = min(history, 4096)
+    assert draft.max_l_ctx() == expected_context
+    noise = torch.randn(1, 7, 64)
+    # Only current target features are projected/written; prior history stays in KV.
+    context = torch.randn(1, 4, draft.fc.in_features)
+    positions = torch.arange(history, history + 7).unsqueeze(0)
+    attention_layers = {i: AttentionTensorCast() for i in range(60, 65)}
+    with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime, torch.no_grad():
+        draft(noise, context, positions, attn_use_configured_context=True, attention_by_layers=attention_layers)
+    calls = [
+        e.op_invoke_info for e in runtime.event_list if str(e.op_invoke_info.func) == "tensor_cast.attention.default"
+    ]
+    assert len(calls) == 5
+    _, expected = build_draft_attention_metadata(1, expected_context, 7, device=noise.device)
+    for call in calls:
+        assert call.args[6].tolist() == expected.seq_lens.tolist()
+        assert call.args[7].tolist() == [7]

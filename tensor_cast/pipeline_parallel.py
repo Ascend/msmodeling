@@ -414,6 +414,11 @@ def build_stage_model_config(model_config: ModelConfig, stage_spec: PipelineStag
     """Derive a stage-local ModelConfig from the global model config."""
     stage_config = copy.deepcopy(model_config)
     text_config = stage_config.hf_config.get_text_config()
+    from .transformers.custom_model_registry import get_model_profile
+
+    profile = get_model_profile(stage_config.hf_config.model_type)
+    if profile is not None and profile.pipeline_stage_config is not None:
+        profile.pipeline_stage_config(stage_config, stage_spec)
     _rebase_dense_prefix_policy(text_config, stage_spec)
     _slice_hf_layer_metadata(text_config, stage_spec.layer_start, stage_spec.layer_end)
     _rebase_attention_quant_config(stage_config.quant_config, stage_spec)
@@ -633,6 +638,11 @@ class PipelineStageModel(torch.nn.Module):
         if position_ids is None:
             raise ValueError("PipelineStageModel.forward requires position_ids.")
 
+        if getattr(self.model, "_pipeline_body_path", None) is not None:
+            return self.model.forward(
+                input_ids=input_ids, position_ids=position_ids, inputs_embeds=hidden_states, **kwargs
+            )
+
         if self.stage_spec.is_first:
             if input_ids is None:
                 raise ValueError("The first pipeline stage requires input_ids.")
@@ -809,6 +819,7 @@ def build_pipeline_stage_kwargs(
     for cache_key, metric_key in (
         ("kv_cache_by_layers", "kv_cache_per_token"),
         ("indexer_cache_by_layers", "indexer_cache_per_token"),
+        ("indexer_scale_cache_by_layers", "indexer_scale_cache_per_token"),
     ):
         excluded_layers = kv_excluded_layers if cache_key == "kv_cache_by_layers" else frozenset()
         cache_by_layers, cache_bytes, cache_per_token = _slice_layer_cache(
@@ -842,6 +853,8 @@ def build_pipeline_stage_kwargs(
         )
     _, kv_cache_per_token = cache_stats["kv_cache_by_layers"]
     _, indexer_cache_per_token = cache_stats["indexer_cache_by_layers"]
+    # The indexer metric already includes scale bytes in the global allocator.
+    # Scale tensors are sliced separately for forward, never added twice.
     kv_cache_bytes = (
         sum(
             entry.token_pool_bytes
@@ -887,7 +900,7 @@ def _slice_layer_cache(
     if not isinstance(cache_by_layers, dict):
         raise ValueError(f"{cache_key} must be a layer-indexed dict for pipeline parallel execution.")
 
-    allow_sparse_layers = cache_key == "indexer_cache_by_layers"
+    allow_sparse_layers = cache_key in ("indexer_cache_by_layers", "indexer_scale_cache_by_layers")
     layer_end = stage_spec.layer_end + stage_spec.extra_tail_layers + stage_spec.extra_draft_layers
     if not allow_sparse_layers:
         missing_layers = [

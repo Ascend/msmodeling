@@ -31,6 +31,7 @@ from ..ops.mla import local_mla_phase_token_counts
 from ..utils import HIF8_STORAGE_DTYPE, is_fp8_dtype, performance_dtype, SimFormat
 from .bound_analyzer import StatsKey
 from .base import PerformanceModel
+from .cost_utils import accumulate_compute_ops, mla_projection_mma_ops
 from .cost_utils import (
     accumulate_compute_ops as _accumulate_compute_ops,
     elementwise_sigmoid_ops as _elementwise_sigmoid_ops,
@@ -41,6 +42,7 @@ from .cost_utils import (
 from .op_estimator_registry import register_op_estimator
 from .op_invoke_info import OpInvokeInfo, get_named_args
 from .utils import bytes_of_elements, bytes_of_tensor, is_noop_self_copy_op, is_view_op
+
 
 logger = logging.getLogger(__name__)
 # Deduplication: Each (dtype, category) combination is warned only once to avoid hundreds of duplicate logs
@@ -1401,19 +1403,8 @@ def _mlapo_properties_helper(
     total_mma_ops = 0
     total_gp_ops = 0
 
-    # Fused MLA preprocessing op that models RMS norm, matmuls, and RoPE
-
-    if q_lora_rank is None:
-        # Direct q_proj: (num_tokens, hidden_size) @
-        # (hidden_size, num_heads * qk_head_dim).
-        op1_ops = num_tokens * hidden_size * num_heads * qk_head_dim * 2
-        op2_ops = 0
-        op3_ops = 0
-    else:
-        # LoRA q path: q_a_proj + RMSNorm + q_b_proj.
-        op1_ops = num_tokens * hidden_size * q_lora_rank * 2
-        op2_ops = num_tokens * q_lora_rank * 5
-        op3_ops = num_tokens * q_lora_rank * num_heads * qk_head_dim * 2
+    # Norm work is separate from the shared Q/KV projection formula below.
+    op2_ops = 0 if q_lora_rank is None else num_tokens * q_lora_rank * 5
 
     # Op4: q_RoPE
     # Each RoPE element (multiply by cos, rotate + multiply by sin, add) is approximated as ~3 FLOPs.
@@ -1421,7 +1412,6 @@ def _mlapo_properties_helper(
 
     # Op5: kv_a_proj_with_mqa
     # Shapes: (num_tokens, hidden_size) @ (hidden_size, kv_lora_rank + qk_rope_head_dim)
-    op5_ops = num_tokens * hidden_size * (kv_lora_rank + qk_rope_head_dim) * 2
 
     # Op6: kv_a_layernorm
     op6_ops = num_tokens * kv_lora_rank * 5
@@ -1429,7 +1419,9 @@ def _mlapo_properties_helper(
     # Op7: k_RoPE
     op7_ops = num_tokens * qk_rope_head_dim * 3
 
-    total_mma_ops += op1_ops + op3_ops + op5_ops
+    total_mma_ops += mla_projection_mma_ops(
+        num_tokens, hidden_size, q_lora_rank, num_heads, qk_head_dim, kv_lora_rank + qk_rope_head_dim
+    )
     total_gp_ops += op2_ops + op4_ops + op6_ops + op7_ops
 
     fusion_args = get_named_args(op_invoke_info)
@@ -1999,6 +1991,7 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     return OpInvokeInfo.PerformanceProperties()
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.multihead_latent_attention_with_lse.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.multihead_latent_attention.default)
 def _(
     op_invoke_info: OpInvokeInfo,
@@ -2201,6 +2194,7 @@ def _mla_quant_analytic_properties(
     return properties
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.multihead_latent_attention_hif8_kv_with_lse.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.multihead_latent_attention_hif8_kv.default)
 def _hif8_kv_mla_properties(info):
     # Do not inherit BF16 sparse-kernel fitted memory efficiency for an unverified
@@ -2228,6 +2222,7 @@ def _hif8_kv_mla_properties(info):
     return properties
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.multihead_latent_attention_quant_with_lse.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.multihead_latent_attention_quant.default)
 def _(
     op_invoke_info: OpInvokeInfo,
@@ -2742,7 +2737,7 @@ _SITU_OPS_PER_ELEM = 18  # tanh×2 + sigmoid + mul×3 (conservative, design doc 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.situ.default)
 def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     gate = op_invoke_info.args[0]
-    dtype = gate.dtype
+    dtype = torch.float32  # Native SiTU evaluates tanh/sigmoid/products in FP32.
     properties = op_invoke_info.get_memory_access_properties()
     # gate and up have the same shape; output has the same shape as gate.
     output_numel = gate.numel()
@@ -3364,6 +3359,7 @@ def _estimate_hif8(info, device_profile):
 
 @register_op_estimator(torch.ops.tensor_cast.hif8_kv_cache_write.default, None)
 @register_op_estimator(torch.ops.tensor_cast.attention_hif8_kv.default, None)
+@register_op_estimator(torch.ops.tensor_cast.multihead_latent_attention_hif8_kv_with_lse.default, None)
 @register_op_estimator(torch.ops.tensor_cast.multihead_latent_attention_hif8_kv.default, None)
 def _estimate_hif8_kv(info, device_profile):
     # Storage-only quantization must not depend on HIF8 matrix throughput.
@@ -4794,3 +4790,216 @@ def _dsa_indexer_properties(op_invoke_info):
     )
     properties.memory_read_bytes += cache_traffic["historical_effective_read_bytes"]
     return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.rotary_cache_lookup.default)
+def _dsa_rotary_lookup_properties(info):
+    a = get_named_args(info)
+    p = info.get_memory_access_properties(exclude_input_ids={"cache"})
+    # Lookup traffic scales with requested positions, not the resident cache.
+    p.memory_read_bytes += 2 * a["positions"].numel() * a["dim"] * torch.empty((), dtype=a["out_dtype"]).element_size()
+    return p
+
+
+def causal_local_lengths(lengths, queries, owners, rank):
+    """Interleave=1, causal visibility BEFORE local Top-K, including spec tokens."""
+    if len(lengths) != len(queries) or owners < 1 or not 0 <= rank < owners:
+        raise ValueError("invalid K3.1 owner or request lengths")
+    return [
+        max(0, (s - n + i + owners - 1 - rank) // owners) for s, n in zip(lengths, queries) for i in range(1, n + 1)
+    ]
+
+
+def _dsa_gp(properties, tensor, count):
+    accumulate_compute_ops(properties, tensor.dtype, gp_ops=count)
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.mla_prolog_v3.default)
+def _dsa_prolog_properties(info):
+    a = get_named_args(info)
+    x = a["x"]
+    t, hidden = x.shape
+    p = info.get_memory_access_properties(exclude_input_ids={"cache"})
+    projections = mla_projection_mma_ops(
+        t, hidden, a["qrank"], a["heads"], a["nope"] + a["extra"], a["latent"] + a["extra"]
+    )
+    accumulate_compute_ops(p, a["wqa"].dtype, mma_ops=projections)
+    # Q absorption is dense BF16 even when the three Linear projections are W8A8.
+    accumulate_compute_ops(p, a["wuk"].dtype, mma_ops=2 * t * a["heads"] * a["nope"] * a["latent"])
+    _dsa_gp(
+        p,
+        a["qa_gamma"],
+        t * (9 * a["qrank"] + 9 * a["latent"] + 3 * a["heads"] * (a["nope"] + a["extra"])),
+    )
+    # slot ownership affects writes, not the preceding replicated projections.
+    written = a["local_tokens"]
+    width = a["latent"] + 2 * a["extra"] + 4 * math.ceil(a["latent"] / 128)
+    p.memory_write_bytes += written * width
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.context_parallel_owner_slots.default)
+def _dsa_slot_properties(info):
+    p = info.get_memory_access_properties()
+    accumulate_compute_ops(p, torch.float32, gp_ops=4 * info.args[0].numel())
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.index_cache_write.default)
+def _dsa_index_write_properties(info):
+    a = get_named_args(info)
+    p = info.get_memory_access_properties(exclude_input_ids={"cache", "scales"})
+    count = a["local_tokens"]
+    p.memory_write_bytes += count * (a["k"].shape[-1] + 4)
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.quant_lightning_indexer_local.default)
+def _dsa_qli_properties(info):
+    a = get_named_args(info)
+    q = a["q"]
+    local = causal_local_lengths(a["lengths"], a["queries"], a["owners"], a["rank"])
+    if len(local) != q.shape[0]:
+        raise ValueError("K3.1 QLI token count disagrees with request metadata")
+    p = info.get_memory_access_properties(exclude_input_ids={"cache", "scales"})
+    pairs = sum(local)
+    accumulate_compute_ops(p, q.dtype, mma_ops=2 * pairs * q.shape[1] * q.shape[2])
+    # Score scaling, ReLU, head mixing, reduction and top-k comparator work.
+    accumulate_compute_ops(
+        p, torch.float32, gp_ops=4 * pairs * q.shape[1] + pairs * max(1, math.ceil(math.log2(a["topk"])))
+    )
+    # Decode reads the causal local K/scale rows once per query at efficiency 1.
+    # Prefill retains the explicit eight-query reuse assumption.
+    offset = 0
+    for n, decode in zip(a["queries"], a["phases"]):
+        visible = local[offset : offset + n]
+        offset += n
+        if decode:
+            effective = sum(visible)
+        else:
+            effective = sum(max(visible[i : i + 8], default=0) for i in range(0, len(visible), 8))
+        p.memory_read_bytes += math.ceil(effective * (q.shape[-1] + 4))
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.indexer_candidate_pack.default)
+def _dsa_candidate_pack_properties(info):
+    p = info.get_memory_access_properties()
+    ids = info.args[0]
+    accumulate_compute_ops(p, torch.float32, gp_ops=ids.numel() * (4 + math.ceil(math.log2(ids.shape[-1]))))
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.indexer_candidate_merge.default)
+def _dsa_candidate_merge_properties(info):
+    p = info.get_memory_access_properties()
+    # Sorted candidate lists: comparison/owner compaction over all incoming IDs.
+    a = get_named_args(info)
+    accumulate_compute_ops(
+        p, torch.float32, gp_ops=a["packed"].numel() // 2 * (4 + max(1, math.ceil(math.log2(a["owners"]))))
+    )
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.latent_sparse_attention.default)
+def _dsa_sparse_properties(info):
+    a = get_named_args(info)
+    q = a["q"]
+    local = causal_local_lengths(a["lengths"], a["queries"], a["owners"], a["rank"])
+    # Worst-rank selected candidates, not an unsupported K/owners uniformity.
+    pairs = sum(min(a["topk"], n) for n in local)
+    p = info.get_memory_access_properties(exclude_input_ids={"cache"})
+    width = a["latent"] + a["extra"]
+    compute_dtype = {0: q.dtype, 1: torch.float8_e4m3fn, 2: torch.int8}.get(a["quantization"])
+    if compute_dtype is None:
+        raise ValueError(f"unsupported K3.1 sparse attention quantization: {a['quantization']}")
+    accumulate_compute_ops(p, compute_dtype, mma_ops=2 * pairs * q.shape[1] * (width + a["latent"]))
+    accumulate_compute_ops(p, torch.float32, gp_ops=6 * pairs * q.shape[1])
+    # KV loads are shared across heads; math follows the actual Q head count.
+    packed_width = a["latent"] + 2 * a["extra"] + 4 * math.ceil(a["latent"] / 128)
+    p.memory_read_bytes += pairs * packed_width
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.attention_cp_pack.default)
+def _dsa_dcp_pack_properties(info):
+    p = info.get_memory_access_properties()
+    out = info.args[0]
+    accumulate_compute_ops(p, torch.float32, gp_ops=out.shape[0] * out.shape[1] * 18)
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.pack_dcp_output_lse.default)
+def _dense_dcp_pack_properties(info):
+    p = info.get_memory_access_properties()
+    out = info.args[0]
+    # FP32 LSE encoding into four 16-bit lanes, matching the native pack.
+    if out.dtype != torch.float32:
+        accumulate_compute_ops(p, torch.float32, gp_ops=out.shape[0] * out.shape[1] * 18)
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.dcp_lse_combine.default)
+def _dense_dcp_combine_properties(info):
+    from ..ops.attention import dcp_lse_width
+
+    p = info.get_memory_access_properties()
+    x = info.args[0]
+    owners, heads, tokens, width = x.shape
+    lanes = dcp_lse_width(x.dtype)
+    dim = width - lanes
+    rows = heads * tokens
+    # Native combine scans LSE twice: max, then exp/weighted reduction.
+    p.memory_read_bytes += owners * rows * lanes * x.element_size()
+    # Per source: max + exp/sub + weight sum + vector FMA; final normalize.
+    work = rows * (owners * (1 + 9 + 2 * dim) + dim)
+    if lanes == 4:
+        work += owners * rows * 2 * 18  # two FP32-LSE decode passes
+    accumulate_compute_ops(p, torch.float32, gp_ops=work)
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.attention_cp_combine.default)
+def _dsa_dcp_combine_properties(info):
+    p = info.get_memory_access_properties()
+    x = info.args[0]
+    owners, heads, tokens, width = x.shape
+    accumulate_compute_ops(p, torch.float32, gp_ops=owners * heads * tokens * (18 + 2 * (width - 4)))
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.attn_res_fused.default)
+def _attn_res_fused_properties(info):
+    a = get_named_args(info)
+    prefix, blocks = a["prefix"], a["blocks"]
+    mix = a.get("mix", True)
+    p = info.get_memory_access_properties(exclude_input_ids={"blocks", "score_norm", "score_proj"})
+    count = prefix.numel()
+    gp = count if a["addend"] is not None else 0
+    if mix and blocks.shape[1]:
+        rows = prefix.shape[0] * (blocks.shape[1] + 1)
+        elements = rows * prefix.shape[-1]
+        gp += 9 * elements + 5 * rows  # norm, scores, softmax, weighted reduction
+        p.memory_read_bytes += blocks.numel() * blocks.element_size()
+        p.memory_read_bytes += a["score_norm"].numel() * a["score_norm"].element_size()
+        p.memory_read_bytes += a["score_proj"].numel() * a["score_proj"].element_size()
+    gp += _rmsnorm_ops(prefix.shape[0], prefix.shape[-1])
+    accumulate_compute_ops(p, torch.float32, gp_ops=gp)
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.quant_lightning_indexer_metadata.default)
+def _qli_metadata_properties(info):
+    a = get_named_args(info)
+    p = info.get_memory_access_properties()
+    # Ideal request-bound scan and per-core descriptor emission, no KV scan.
+    requests = a["seq_lens"].numel()
+    accumulate_compute_ops(p, torch.float32, gp_ops=12 * requests + info.out.numel())
+    return p
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.query_gather_prep_head_major.default)
+def _query_gather_prep_properties(info):
+    # Pure layout/copy kernel: both input fragments read once, output written
+    # once. No materialized token-major concatenation or second copy.
+    return info.get_memory_access_properties()

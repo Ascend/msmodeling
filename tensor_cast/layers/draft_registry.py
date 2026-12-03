@@ -24,6 +24,7 @@ from collections.abc import Callable
 from importlib import import_module
 
 _CONFIG_PARSERS: dict[str, Callable[[dict], dict]] = {}
+_ATTENTION_PARSERS: dict[str, Callable[[dict], dict]] = {}
 _DSPARK_FAMILIES: dict[str, tuple[str, str]] = {}
 
 
@@ -32,6 +33,14 @@ def register_draft_config_parser(architecture: str, parser: Callable[[dict], dic
     if previous is not None and previous is not parser:
         raise ValueError(f"Draft config parser already registered: {architecture}")
     _CONFIG_PARSERS[architecture] = parser
+
+
+def register_draft_attention_parser(attention_type: str, parser: Callable[[dict], dict]) -> None:
+    """Register geometry normalization without importing a concrete draft adapter."""
+    previous = _ATTENTION_PARSERS.get(attention_type)
+    if previous is not None and previous is not parser:
+        raise ValueError(f"Draft attention parser already registered: {attention_type}")
+    _ATTENTION_PARSERS[attention_type] = parser
 
 
 def register_dspark_family(family: str, draft_type: str, wrapper_type: str) -> None:
@@ -45,6 +54,18 @@ def register_dspark_family(family: str, draft_type: str, wrapper_type: str) -> N
 def normalize_draft_config(source: dict) -> dict:
     parsers = [_CONFIG_PARSERS[name] for name in source.get("architectures", []) if name in _CONFIG_PARSERS]
     if not parsers:
+        mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
+        attention = source.get("attention_type")
+        has_mla = any(source.get(key) is not None for key in mla_fields)
+        if attention == "mla" or has_mla:
+            if attention not in (None, "mla"):
+                raise ValueError("Draft attention_type conflicts with MLA geometry")
+            parser = _ATTENTION_PARSERS.get("mla")
+            if parser is None:
+                raise ValueError("No draft attention parser registered for MLA")
+            return parser(source)
+        if attention not in (None, "gqa"):
+            raise ValueError(f"Unsupported draft attention_type: {attention}")
         return source
     if any(parser is not parsers[0] for parser in parsers[1:]):
         raise ValueError("Draft config matches multiple architecture parsers")

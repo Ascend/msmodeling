@@ -43,7 +43,11 @@ from ..performance_model.memory_tracker import MemoryTracker
 from ..performance_model.profiling_database import InterpolatingDataSource, ProfilingDataSource
 from ..pipeline_parallel import PipelineModel, PipelineProfile, PipelineRunResult, PipelineRunner
 from ..runtime import Runtime
-from .input_generator import collect_cache_memory, dcp_kv_token_capacity_factor
+from .input_generator import (
+    collect_cache_memory,
+    dcp_kv_token_capacity_factor,
+    explicit_layout_capacity_bytes_per_token,
+)
 from .input_generator import (
     generate_inputs_varlen,
     get_multimodal_h2d_num_bytes,
@@ -845,6 +849,7 @@ class ModelRunner:
         # per-token cost above stays the true physical cost; the capacity gain is
         # surfaced as a multiplier that warmup() applies to ``num_blocks``.
         kv_cache_token_capacity_factor = dcp_kv_token_capacity_factor(self.model)
+        capacity_bytes = explicit_layout_capacity_bytes_per_token(self.model, input_kwargs)
         summary = tracker.get_forward_memory_summary()
         model_weight_size_gb = self.model_weight_size_gb
         model_activation_size_gb = summary.activation_peak_bytes / 1024**3
@@ -879,6 +884,7 @@ class ModelRunner:
             fixed_cache_size_gb=fixed_cache_bytes / 1024**3,
             kv_cache_per_token_gb=kv_cache_per_token_gb,
             kv_cache_token_capacity_factor=kv_cache_token_capacity_factor,
+            kv_capacity_per_global_token_gb=None if capacity_bytes is None else capacity_bytes / 1024**3,
             indexer_cache_size_gb=indexer_cache_bytes / 1024**3,
             indexer_cache_per_token_gb=input_kwargs.get("indexer_cache_per_token", 0) / 1024**3,
             model_activation_size_gb=model_activation_size_gb,
@@ -1046,6 +1052,8 @@ class ModelRunnerMetrics:
     """Per-card KV token capacity multiplier from DCP (1 when DCP is off, and when the
     token shard buys no real per-card saving). warmup() multiplies ``num_blocks`` by
     this; see ``dcp_kv_token_capacity_factor``."""
+    kv_capacity_per_global_token_gb: Optional[float] = None
+    """Device bytes/GiB per global token for warmup; excludes fixed state."""
     fixed_cache_size_gb: float = 0.0
     """Subset of KV cache that cannot be reclaimed for token blocks."""
     indexer_cache_size_gb: float = 0.0

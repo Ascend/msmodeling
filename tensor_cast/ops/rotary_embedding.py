@@ -1,3 +1,4 @@
+from typing import Tuple
 # -------------------------------------------------------------------------
 # This file is part of the MindStudio project.
 # Copyright (c) 2026 Huawei Technologies Co.,Ltd.
@@ -14,7 +15,6 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-from typing import Tuple
 
 import torch
 
@@ -124,3 +124,15 @@ def _(
     """
     del cos_sin, rotary_dim, is_neox_style
     return query.clone(), key.clone()
+
+
+@register_tensor_cast_op("rotary_cache_lookup")
+def rotary_lookup(
+    cache: torch.Tensor, positions: torch.Tensor, dim: int, out_dtype: torch.dtype
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Lookup from an opaque runtime-owned RoPE cache (capacity modeled separately)."""
+    shape = (*positions.shape, dim)
+    return (
+        torch.empty(shape, dtype=out_dtype, device=cache.device),
+        torch.empty(shape, dtype=out_dtype, device=cache.device),
+    )

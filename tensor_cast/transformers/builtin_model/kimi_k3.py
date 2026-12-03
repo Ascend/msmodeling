@@ -24,7 +24,7 @@ Kimi K3 (``model_type="kimi_k3"``) is a 2.8T VL model with:
   - AttnRes cross-layer residual (every 12 layers)
   - KimiDynamicCache (custom cache with conv_states / recurrent_states)
 
-All patches are gated by ``model_type == "kimi_k3"`` and isolated to this
+All patches are gated by ``model_type in ("kimi_k3", "kimi_k31")`` and isolated to this
 file. The adaptation follows the design document at
 Wiki design ``kimi_k3_adaptation_design.md`` and reuses patterns from
 ``kimi_k25.py`` (VL framework, MLA RoPE patch, MoE stub) and
@@ -34,6 +34,17 @@ Patch numbering follows the design doc  scheme:
   config-level:  ``_patch_hf_config_for_kimi_k3``
   class-level:  ``_patch_model_classes_for_kimi_k3``
 """
+
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Callable
+from torch import nn
+from torch.nn import functional as F
+from transformers.modeling_outputs import BaseModelOutputWithPast
+from ... import config
+from ...layers.moe_layer import ParallelMoELayer
+from ...layers.parallel_linear import RowParallelLinear, ParallelLinearBase
+from ...layers.utils import ModelWrapperBase
 
 import contextlib
 import contextvars
@@ -53,6 +64,48 @@ from ...layers.internal import CopyLayerWrapper, RegionMarkerWrapper
 from ...memory_accounting import CacheMemoryEntry, register_cache_memory_collector
 
 logger = logging.getLogger(__name__)
+
+# Config-only variants reuse this reviewed implementation, not moving Hub main.
+KIMI_K3_IMPLEMENTATION_REVISION = "f831ab66814297da540d832a5235f8e904f29d06"
+
+
+@dataclass(frozen=True)
+class KimiVariant:
+    """Variant-owned behavior consumed by the shared family implementation."""
+
+    matches: Callable
+    prepare_config: Callable
+    configure_precision: Callable
+    mla_class: type
+
+
+_KIMI_VARIANTS: dict[str, KimiVariant] = {}
+
+
+def register_kimi_variant(name: str, variant: KimiVariant):
+    previous = _KIMI_VARIANTS.get(name)
+    if previous is not None and previous != variant:
+        raise ValueError(f"Kimi variant already registered: {name}")
+    _KIMI_VARIANTS[name] = variant
+
+
+def resolve_kimi_variant(hf_config):
+    matches = [variant for variant in _KIMI_VARIANTS.values() if variant.matches(hf_config)]
+    if len(matches) > 1:
+        raise ValueError("Multiple Kimi variants match the configuration")
+    return matches[0] if matches else None
+
+
+def patch_kimi_attention_constructor(source, patch_name, transform):
+    """Resolve upstream classes and retain patch ownership in the shared family."""
+    _get_k3_class_from_source("modeling_kimi_k3.KimiK3ForConditionalGeneration", source, "auto")
+    cls = _get_k3_class_from_source("modeling_kimi_linear.KimiMLAAttention", source, "auto")
+    original = cls.__init__
+    replacement = transform(original)
+    if replacement is not original:
+        _K3_PATCH_ORIGINALS.setdefault(patch_name, (cls, original))
+        cls.__init__ = replacement
+
 
 # ============================================================
 # Global patch tracking — stores original references for test cleanup
@@ -972,7 +1025,7 @@ def _install_non_expert_quant_exclusion_patch():
     # actually calls ``quantize_linear_modules``) to inject K3 patterns into
     # ``model.model_config.quant_config.modules_to_not_convert`` right before
     # quantization happens.  This is guaranteed to run AFTER K3 patches are
-    # installed, and is guarded by ``model_type == "kimi_k3"`` so non-K3
+    # installed, and is guarded by ``model_type in ("kimi_k3", "kimi_k31")`` so non-K3
     # models are completely unaffected.
     from tensor_cast.transformers import transformations as _transformations_module
 
@@ -985,7 +1038,7 @@ def _install_non_expert_quant_exclusion_patch():
             hf_config = getattr(model_config, "hf_config", None)
             model_type = getattr(hf_config, "model_type", None) if hf_config else None
             # Only inject patterns for K3 models
-            if model_type == "kimi_k3":
+            if model_type in ("kimi_k3", "kimi_k31"):
                 quant_cfg = model_config.quant_config
                 if quant_cfg is not None:
                     # Check if user explicitly enabled non-expert quantization
@@ -1243,6 +1296,12 @@ def _restore_k3_global_state() -> None:
         MultiheadLatentAttentionTensorCast.build_tp_plan_extras = classmethod(_orig_tp_plan)
 
     # 5. Clear the originals dict so the next install cycle starts fresh.
+    if "KimiK31.indexer_constructor" in _K3_PATCH_ORIGINALS:
+        cls, original = _K3_PATCH_ORIGINALS["KimiK31.indexer_constructor"]
+        cls.__init__ = original
+    if "KimiLinearModel.forward_metadata" in _K3_PATCH_ORIGINALS:
+        cls, original = _K3_PATCH_ORIGINALS["KimiLinearModel.forward_metadata"]
+        cls.forward = original
     _K3_PATCH_ORIGINALS.clear()
 
     logger.info("Restored all K3 global patches to pre-installation state.")
@@ -1502,7 +1561,7 @@ def _patch_hf_config_for_kimi_k3(config) -> bool:
     Returns ``True`` if any patch was applied.
     """
     model_type = getattr(config, "model_type", None)
-    if model_type != "kimi_k3":
+    if model_type not in ("kimi_k3", "kimi_k31"):
         return False
 
     patched = False
@@ -1851,7 +1910,12 @@ def _get_k3_class_from_source(class_ref: str, model_id: str, remote_source: str 
         try:
             from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-            return get_class_from_dynamic_module(class_ref, model_id, force_download=False)
+            return get_class_from_dynamic_module(
+                class_ref,
+                model_id,
+                force_download=False,
+                **({"code_revision": KIMI_K3_IMPLEMENTATION_REVISION} if model_id == "moonshotai/Kimi-K3" else {}),
+            )
         except Exception as hf_error:
             # Fall back to ModelScope: sync the repo (config + code only) and
             # load the module from the snapshot directory. The module is
@@ -1870,7 +1934,12 @@ def _get_k3_class_from_source(class_ref: str, model_id: str, remote_source: str 
 
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-    return get_class_from_dynamic_module(class_ref, model_id, force_download=False)
+    return get_class_from_dynamic_module(
+        class_ref,
+        model_id,
+        force_download=False,
+        **({"code_revision": KIMI_K3_IMPLEMENTATION_REVISION} if model_id == "moonshotai/Kimi-K3" else {}),
+    )
 
 
 def _load_k3_class_from_modelscope(class_ref: str, model_id: str):
@@ -2027,7 +2096,7 @@ def _k3_kda_state_bytes_per_layer(model, batch_size: int = 1) -> int:
         if model_config is None:
             return 0
         hf_config = getattr(model_config, "hf_config", None)
-        if hf_config is None or getattr(hf_config, "model_type", None) != "kimi_k3":
+        if hf_config is None or getattr(hf_config, "model_type", None) not in ("kimi_k3", "kimi_k31"):
             return 0
         # K3 is a VL model; ``linear_attn_config`` lives on ``text_config``.
         # ModelWrapper exposes ``text_config`` on the wrapped model; fall
@@ -2068,17 +2137,20 @@ def _k3_kda_state_bytes_per_layer(model, batch_size: int = 1) -> int:
         return 0
 
 
+@register_cache_memory_collector("kimi_k31")
 @register_cache_memory_collector("kimi_k3")
 def _collect_kimi_kda_cache_entries(model, input_kwargs, excluded) -> tuple[CacheMemoryEntry, ...]:
     """Describe K3 fixed state separately from its forward-only placeholders."""
     if not excluded:
         return ()
 
-    attention_meta = input_kwargs.get("attention_meta")
-    seq_lens = getattr(attention_meta, "seq_lens", None)
-    batch_size = int(seq_lens.numel()) if isinstance(seq_lens, torch.Tensor) else 1
+    batch_size = _k3_kda_request_count(input_kwargs)
+    if batch_size is None:
+        raise ValueError("K3-family KDA cache requires materialized request metadata")
     per_layer_bytes = _k3_kda_state_bytes_per_layer(model, batch_size=batch_size)
-    layer_indices = sorted(excluded)
+    # Layer-count overrides materialize only part of the checkpoint config.
+    # PP ownership is applied later to this global inventory.
+    layer_indices = sorted(excluded.intersection(input_kwargs["kv_cache_by_layers"]))
     entries = []
     for layer_idx in layer_indices:
         placeholder = input_kwargs["kv_cache_by_layers"][layer_idx]
@@ -2092,6 +2164,18 @@ def _collect_kimi_kda_cache_entries(model, input_kwargs, excluded) -> tuple[Cach
             )
         )
     return tuple(entries)
+
+
+def _k3_kda_request_count(inputs):
+    """Count request rows, independently of query length, SP and draft depth."""
+    metadata = inputs.get("attention_meta")
+    if metadata is None:
+        return None
+    values = getattr(metadata, "seq_lens_values", None)
+    if values is not None:
+        return len(values)
+    seq_lens = getattr(metadata, "seq_lens", None)
+    return seq_lens.numel() if seq_lens is not None else None
 
 
 def _make_k3_mla_prolog_hook(original_compute_mla_prolog):
@@ -2387,7 +2471,7 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
     patched class object is the one actually instantiated.
     """
     model_type = getattr(config, "model_type", None)
-    if model_type != "kimi_k3" or model_id is None:
+    if model_type not in ("kimi_k3", "kimi_k31") or model_id is None:
         return False
 
     # Prefer config.name_or_path (resolved local snapshot path) over the raw
@@ -2850,6 +2934,13 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # per-request lengths (every request contributes exactly 1 new
             # token on top of a non-empty context).
             has_previous_state = _k3_kda_has_previous_state(cache_position)
+            prefill_queries = None
+            prefill_contexts = None
+            if getattr(self, "_kimi_varlen_prefill", False) and attention_meta is not None:
+                phases = getattr(attention_meta, "is_decode_values", None)
+                if phases and not any(phases):
+                    prefill_queries = attention_meta.query_lens_values
+                    prefill_contexts = [s - q for s, q in zip(attention_meta.seq_lens_values, prefill_queries)]
             _cp_absent = cache_position is None
             _cp_is_meta = bool(getattr(cache_position, "is_meta", False))
             _is_decode = _k3_is_decode_batch(attention_meta)
@@ -2857,11 +2948,19 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             use_recurrent = (
                 _is_decode or _inferred_decode or (seq_len == 1 and (has_previous_state or _cp_absent or _cp_is_meta))
             )
-            # When decoding with MTP (seq_len > 1), flatten batch*seq_len into
-            # the batch dim so the recurrent kernel sees seq_len==1 per item.
-            flatten_decode_batch = use_recurrent and seq_len != 1
-            core_batch_size = batch_size * seq_len if flatten_decode_batch else batch_size
-            core_seq_len = 1 if flatten_decode_batch else seq_len
+            if prefill_queries is not None:
+                use_recurrent = False
+            # Packed decode must retain per-request verification windows;
+            # adjacent requests never share convolution/recurrent history.
+            decode_queries = getattr(attention_meta, "query_lens_values", None) if use_recurrent else None
+            if decode_queries is not None:
+                if not decode_queries or sum(decode_queries) != batch_size * seq_len:
+                    raise ValueError("KDA decode request lengths disagree with packed tokens")
+                uniform_decode = len(set(decode_queries)) == 1
+                core_batch_size = len(decode_queries) if uniform_decode else batch_size
+                core_seq_len = decode_queries[0] if uniform_decode else seq_len
+            else:
+                core_batch_size, core_seq_len = batch_size, seq_len
 
             # --- 1. Q/K/V projections (→ aten.mm) ---
             q_proj_states = self.q_proj(hidden_states)
@@ -2878,7 +2977,26 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                 if use_recurrent
                 else torch.ops.tensor_cast.linear_attn_causal_conv
             )
-            mixed_qkv = conv_op(mixed_qkv, conv_kernel_size)
+            if prefill_queries is not None:
+                mixed_qkv = torch.ops.tensor_cast.linear_attn_varlen_causal_conv(
+                    mixed_qkv,
+                    self.q_conv1d.weight,
+                    self.k_conv1d.weight,
+                    self.v_conv1d.weight,
+                    prefill_queries,
+                    prefill_contexts,
+                    conv_kernel_size,
+                )
+            elif decode_queries is not None:
+                mixed_qkv = mixed_qkv.transpose(1, 2).reshape(core_batch_size, core_seq_len, -1).transpose(1, 2)
+                mixed_qkv = conv_op(
+                    mixed_qkv,
+                    conv_kernel_size,
+                    decode_queries,
+                    core_seq_len > 1 or (decode_queries is not None and max(decode_queries) > 1),
+                )
+            else:
+                mixed_qkv = conv_op(mixed_qkv, conv_kernel_size)
             mixed_qkv = mixed_qkv.transpose(1, 2)
 
             # Split back and reshape to (b, t, h, d)
@@ -2897,8 +3015,11 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # is TP-local (12 heads × 128 = 1536 at TP=8). The -1 auto-infers
             # the local head count from the sharded output size, matching
             # query's local_num_v_heads. Profiling alignment: NPU runs 128→1536.
-            g_delta = self.f_a_proj(hidden_states)
-            g_delta = self.f_b_proj(g_delta)
+            if hasattr(self, "f_proj"):
+                g_delta = self.f_proj(hidden_states)
+            else:
+                g_delta = self.f_a_proj(hidden_states)
+                g_delta = self.f_b_proj(g_delta)
             g_delta = g_delta.reshape(core_batch_size, core_seq_len, -1, head_v_dim)
 
             # --- 4. beta — 1 GEMM (→ aten.mm) ---
@@ -2911,7 +3032,19 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # --- 5. Delta rule (→ linear_attn_[chunk|recurrent]_gated_delta_rule) ---
             if use_recurrent:
                 core_attn_out = torch.ops.tensor_cast.linear_attn_recurrent_gated_delta_rule(
-                    query, key, value, beta, g_delta, 1, 1
+                    query,
+                    key,
+                    value,
+                    beta.reshape(core_batch_size, core_seq_len, -1),
+                    g_delta,
+                    1,
+                    1,
+                    decode_queries,
+                    decode_queries is not None and max(decode_queries) > 1,
+                )
+            elif prefill_queries is not None:
+                core_attn_out = torch.ops.tensor_cast.linear_attn_varlen_chunk_gated_delta_rule(
+                    query, key, value, beta, g_delta, prefill_queries, prefill_contexts, 64
                 )
             else:
                 chunk_size = 64
@@ -2995,6 +3128,17 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             return attention_mask
 
         linear_model_cls._update_linear_attn_mask = _patched_update_linear_attn_mask
+        if not getattr(linear_model_cls.forward, "_kimi_forward_metadata", False):
+            original_forward = linear_model_cls.forward
+
+            def forward_with_metadata(self, *args, **kwargs):
+                # Scope producer reuse to this invocation, including non-SP.
+                kwargs["_kimi_qli_metadata_cache"] = {}
+                return original_forward(self, *args, **kwargs)
+
+            forward_with_metadata._kimi_forward_metadata = True
+            _K3_PATCH_ORIGINALS.setdefault("KimiLinearModel.forward_metadata", (linear_model_cls, original_forward))
+            linear_model_cls.forward = forward_with_metadata
         patched = True
 
     except Exception as e:
@@ -3256,19 +3400,16 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # On meta device, implement AttnRes using the fused op
             if self.use_attn_residuals and hidden_states.is_meta:
                 batch_size, seq_len, hidden_size = hidden_states.shape
-                prefix_sum = hidden_states
-
-                # ① Apply AttnRes BEFORE attention (if block_residual has
-                #    accumulated blocks from previous 12-layer groups).
-                #    Uses self_attention_res_proj / self_attention_res_norm.
-                if block_residual is not None and block_residual.shape[1] > 0:
-                    hidden_states = torch.ops.tensor_cast.apply_attn_res(
-                        prefix_sum.view(-1, hidden_size),
-                        block_residual,
-                        self.self_attention_res_norm.weight,
-                        self.self_attention_res_proj.weight.squeeze(0),
-                        self.self_attention_res_norm.variance_epsilon,
-                    ).view(batch_size, seq_len, hidden_size)
+                if block_residual is None:
+                    block_residual = hidden_states.new_empty(batch_size * seq_len, 0, hidden_size)
+                hidden_states, prefix_sum = _kimi_fused_residual(
+                    hidden_states,
+                    None,
+                    block_residual,
+                    self.self_attention_res_norm,
+                    self.self_attention_res_proj,
+                    self.input_layernorm,
+                )
 
                 # ② Accumulate block_residual every attn_res_block_size
                 #    layers (default 12). The current prefix_sum is snapshotted
@@ -3283,7 +3424,7 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                     prefix_sum = None
 
                 # ③ Input layernorm + Self Attention
-                hidden_states = self.input_layernorm(hidden_states)
+                # Input RMSNorm is part of the fused residual point.
 
                 # Recover tensor_cast-specific kwargs filtered by the VL
                 # forward. P6 stores attention_meta / kv_cache_by_layers
@@ -3325,24 +3466,14 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                 if isinstance(attn_out, tuple):
                     attn_out = attn_out[0]
 
-                # ④ Update prefix_sum (residual add with attention output)
-                if prefix_sum is not None:
-                    prefix_sum = prefix_sum + attn_out
-                else:
-                    prefix_sum = attn_out
-
-                # ⑤ Apply AttnRes AFTER attention, BEFORE MLP.
-                #    Uses mlp_res_proj / mlp_res_norm.
-                hidden_states = torch.ops.tensor_cast.apply_attn_res(
-                    prefix_sum.view(-1, hidden_size),
+                hidden_states, prefix_sum = _kimi_fused_residual(
+                    attn_out if prefix_sum is None else prefix_sum,
+                    None if prefix_sum is None else attn_out,
                     block_residual,
-                    self.mlp_res_norm.weight,
-                    self.mlp_res_proj.weight.squeeze(0),
-                    self.mlp_res_norm.variance_epsilon,
-                ).view(batch_size, seq_len, hidden_size)
-
-                # ⑥ Post attention layernorm + Fully Connected (MoE or MLP)
-                hidden_states = self.post_attention_layernorm(hidden_states)
+                    self.mlp_res_norm,
+                    self.mlp_res_proj,
+                    self.post_attention_layernorm,
+                )
                 if hasattr(self, "block_sparse_moe"):
                     hidden_states = self.block_sparse_moe(hidden_states)
                 else:
@@ -3940,13 +4071,17 @@ def _hf_config_patch_for_kimi_k3(config, model_id=None):
     requiring ``remote_source`` to be threaded through the public API.
     """
     model_type = getattr(config, "model_type", None)
-    if model_type != "kimi_k3":
+    if model_type not in ("kimi_k3", "kimi_k31"):
         return
 
     # Config-level patches (always run for every new config)
     config_patched = _patch_hf_config_for_kimi_k3(config)
 
-    # Class-level patches (self-guarded per remote module, requires model_id)
+    variant = resolve_kimi_variant(config)
+    if variant is not None:
+        variant.prepare_config(config, getattr(config, "name_or_path", None) or model_id)
+
+    # Upstream guards patches per remote module, not globally per process.
     classes_patched = _patch_model_classes_for_kimi_k3(config, model_id)
 
     if config_patched or classes_patched:
@@ -4033,7 +4168,7 @@ def _k3_is_k3_model(model) -> bool:
         if model_config is None:
             return False
         hf_config = getattr(model_config, "hf_config", None)
-        return getattr(hf_config, "model_type", None) == "kimi_k3"
+        return getattr(hf_config, "model_type", None) in ("kimi_k3", "kimi_k31")
     except Exception:
         return False
 
@@ -4128,6 +4263,7 @@ def _patch_model_for_kimi_k3(model) -> None:
         to K3's ``run_inference`` window. The installed wrapper is inert in
         concurrent non-K3 execution contexts.
     """
+    prepare_kimi_resident_weights(model)
     import operator as _operator
 
     from ..custom_model_registry import get_language_layers as _get_lang_layers
@@ -4176,7 +4312,7 @@ def _patch_model_for_kimi_k3(model) -> None:
 
         def _k3_prepare_vl_compile(m):
             model_type = getattr(getattr(m, "hf_config", None), "model_type", None)
-            if model_type == "kimi_k3":
+            if model_type in ("kimi_k3", "kimi_k31"):
                 logger.info(
                     "Skipping _prepare_vl_compile torch._dynamo.disable for K3 "
                     "— allowing single-graph compile to preserve region-marker pairing"
@@ -4314,6 +4450,396 @@ def _patch_model_for_kimi_k3(model) -> None:
     return
 
 
+# Shared K3-family activation layout and resident ownership. Communication
+# primitives remain on the common TP group; only layer/AttnRes boundaries live here.
+
+
+def kimi_sequence_parallel_enabled(model):
+    if not config.compilation.passes.enable_sequence_parallel:
+        return False
+    hf = model.model_config.hf_config
+    if getattr(hf, "model_type", None) not in ("kimi_k3", "kimi_k31"):
+        return False
+    return model.model_config.parallel_config.tensor_parallel_size > 1
+
+
+def _kimi_fused_residual(prefix, addend, blocks, score_norm, score_proj, output_norm):
+    width = prefix.shape[-1]
+    hidden, raw = torch.ops.tensor_cast.attn_res_fused(
+        prefix.reshape(-1, width),
+        None if addend is None else addend.reshape(-1, width),
+        blocks,
+        score_norm.weight,
+        score_proj.weight.squeeze(0),
+        output_norm.weight,
+        output_norm.variance_epsilon,
+    )
+    return hidden.reshape(prefix.shape), raw.reshape(prefix.shape)
+
+
+def _kimi_parallel_moe(module):
+    if isinstance(module, CopyLayerWrapper):
+        module = module.representative
+    while isinstance(module, ModelWrapperBase) and not isinstance(module, ParallelMoELayer):
+        module = module._inner
+    return module if isinstance(module, ParallelMoELayer) else None
+
+
+def _kimi_partial_output(projection, group):
+    if not isinstance(projection, RowParallelLinear):
+        raise ValueError("K3-family SP requires a TP row-parallel output projection")
+    if projection.tp_group.rank_group != group.rank_group or projection.gather_slice_data:
+        raise ValueError("K3-family SP requires output/MLP TP to match Attention TP")
+    projection.reduce_output = False
+
+
+def _kimi_pad_rows(x, divisor):
+    return F.pad(x, (0, 0, 0, (-x.shape[0]) % divisor)) if x.shape[0] % divisor else x
+
+
+class KimiSPTextModel(ModelWrapperBase):
+    """Shared K3-family layout: local residuals, gathered Attention/TP MLPs.
+
+    The wrapped upstream body, layer modules, caches and draft stay intact.
+    Attention receives the original packed tokens and request metadata. SP only
+    partitions layer activations, never recurrent history or paged caches.
+    """
+
+    def __init__(self, body, group):
+        super().__init__(body)
+        self.sp_group = group
+        self.layer_offset = 0
+        if not body.use_attn_residuals:
+            raise ValueError("K3-family SP currently requires AttnRes decoder layers")
+        for layer in body.layers:
+            if all(hasattr(layer.self_attn, attr) for attr in ("q_conv1d", "f_a_proj", "f_b_proj")):
+                layer.self_attn._kimi_varlen_prefill = True
+            _kimi_partial_output(layer.self_attn.o_proj, group)
+            mlp = getattr(layer, "block_sparse_moe", None)
+            if mlp is None:
+                mlp = layer.mlp
+            moe = _kimi_parallel_moe(mlp)
+            layer._kimi_sp_moe = moe is not None
+            if moe is not None:
+                if not moe.has_ep or moe.num_external_shared_experts:
+                    raise ValueError("K3-family SP requires EP without external shared experts")
+                moe.sequence_parallel_input = True
+                if moe._inner.fused_moe.shared_experts is not None and moe._inner.moe_config.enable_shared_expert_tp:
+                    _kimi_partial_output(moe._inner.fused_moe.shared_experts.down_proj, group)
+            else:
+                dense = mlp.representative if isinstance(mlp, CopyLayerWrapper) else mlp
+                _kimi_partial_output(dense.down_proj, group)
+
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        past_key_values=None,
+        inputs_embeds=None,
+        cache_position=None,
+        use_cache=False,
+        **kwargs,
+    ):
+        extra = getattr(self.layers[0].self_attn, "_extra_forward_kwargs", {})
+        meta = kwargs.get("attention_meta", extra.get("attention_meta"))
+        phases = getattr(meta, "is_decode_values", None)
+        if not phases or (any(phases) and not all(phases)):
+            raise ValueError("K3-family SP requires a pure Prefill or pure Decode batch")
+        if use_cache or past_key_values is not None:
+            raise ValueError("K3-family SP uses TensorCast cache metadata, not HF past_key_values")
+        hidden = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        if not hidden.is_meta:
+            raise ValueError("K3-family SP wrapper is for meta simulation only")
+        original_shape = hidden.shape
+        tokens, width = hidden.numel() // hidden.shape[-1], hidden.shape[-1]
+        hidden = self.sp_group.slice(_kimi_pad_rows(hidden.reshape(-1, width), self.sp_group.world_size), dim=0)
+        hidden = hidden.unsqueeze(0)
+        block_residual = hidden.new_zeros(hidden.shape[1], 0, width)
+        hidden, block_residual, pending = self._run_layers(
+            hidden, block_residual, tokens, attention_mask, position_ids, cache_position, kwargs
+        )
+        hidden = self._finish_residual(hidden, block_residual, pending)
+        hidden = self.sp_group.all_gather(hidden.reshape(-1, width), dim=0)[:tokens]
+        return BaseModelOutputWithPast(last_hidden_state=hidden.reshape(original_shape))
+
+    def _run_layers(self, hidden, block_residual, tokens, attention_mask, position_ids, cache_position, kwargs):
+        kwargs = dict(kwargs)
+        kwargs["_kimi_qli_metadata_cache"] = {}
+        pending = None
+        for layer in self.layers:
+            kwargs["_kimi_pending_mlp"] = pending
+            hidden, block_residual, pending = self._decoder(
+                layer,
+                hidden,
+                block_residual,
+                tokens,
+                attention_mask,
+                position_ids,
+                cache_position,
+                kwargs,
+            )
+        return hidden, block_residual, pending
+
+    def _finish_residual(self, hidden, blocks, pending):
+        if all(hasattr(self._inner, name) for name in ("output_attn_res_norm", "output_attn_res_proj")):
+            return _kimi_fused_residual(
+                hidden,
+                pending,
+                blocks,
+                self._inner.output_attn_res_norm,
+                self._inner.output_attn_res_proj,
+                self.norm,
+            )[0]
+        # Lightweight/custom bodies may not expose the final AttnRes modules.
+        return self.norm(self._inner._apply_output_attn_res(hidden + pending, blocks))
+
+    def forward_pipeline(self, input_ids, position_ids, payload, stage, **kwargs):
+        """Close SP at each PP boundary; pack hidden and AttnRes as one payload.
+
+        Payload shape is [B,S,(1+num_blocks)*H]. Packing lets the existing PP
+        communicator count every residual byte, without retaining state on the
+        Python module across microbatches or chunks.
+        """
+        meta = kwargs.get("attention_meta")
+        phases = getattr(meta, "is_decode_values", None)
+        if not phases or any(phases):
+            raise ValueError("K3-family PP SP currently supports pure Prefill without speculation")
+        if stage.is_first:
+            if input_ids is None:
+                raise ValueError("The first K3-family PP stage requires input_ids")
+            hidden = self.embed_tokens(input_ids)
+            original_shape = hidden.shape
+            tokens, width = hidden.numel() // hidden.shape[-1], hidden.shape[-1]
+            hidden = self.sp_group.slice(_kimi_pad_rows(hidden.reshape(-1, width), self.sp_group.world_size), dim=0)
+            blocks = hidden.new_empty(hidden.shape[0], 0, width)
+        else:
+            if payload is None:
+                raise ValueError("Non-first K3-family PP stages require a packed hidden/residual payload")
+            width = self._inner.config.hidden_size
+            tokens = position_ids.numel()
+            expected_blocks = (stage.layer_start + self.layers[0].attn_res_block_size - 1) // self.layers[
+                0
+            ].attn_res_block_size
+            if payload.shape[-1] != (expected_blocks + 1) * width:
+                raise ValueError("K3-family PP AttnRes payload width does not match global layer boundary")
+            original_shape = (*payload.shape[:-1], width)
+            full = payload.reshape(tokens, -1)
+            local = self.sp_group.slice(_kimi_pad_rows(full, self.sp_group.world_size), dim=0)
+            hidden = local[:, :width]
+            blocks = local[:, width:].reshape(local.shape[0], expected_blocks, width)
+        hidden = hidden.unsqueeze(0)
+        hidden, blocks, pending = self._run_layers(
+            hidden, blocks, tokens, kwargs.get("attention_mask"), position_ids, kwargs.get("cache_position"), kwargs
+        )
+        if stage.is_last:
+            hidden = self._finish_residual(hidden, blocks, pending)
+            full = self.sp_group.all_gather(hidden.reshape(-1, width), dim=0)[:tokens]
+            return full.reshape(original_shape)
+        # PP transfers the materialized prefix, not a Python pending addend.
+        hidden = hidden + pending
+        packed = torch.cat((hidden.reshape(-1, width), blocks.flatten(1)), dim=-1)
+        full = self.sp_group.all_gather(packed, dim=0)[:tokens]
+        return full.reshape(*original_shape[:-1], full.shape[-1])
+
+    def _decoder(self, layer, hidden, blocks, tokens, mask, positions, cache_position, kwargs):
+        width = hidden.shape[-1]
+        hidden, prefix = _kimi_fused_residual(
+            hidden,
+            kwargs.get("_kimi_pending_mlp"),
+            blocks,
+            layer.self_attention_res_norm,
+            layer.self_attention_res_proj,
+            layer.input_layernorm,
+        )
+        if (self.layer_offset + layer.layer_idx) % layer.attn_res_block_size == 0:
+            blocks = torch.cat((blocks, prefix.reshape(-1, width).unsqueeze(1)), dim=1)
+            prefix = None
+        gathered = self.sp_group.all_gather(hidden.reshape(-1, width), dim=0)[:tokens].unsqueeze(0)
+        attention_kwargs = dict(getattr(layer.self_attn, "_extra_forward_kwargs", {}))
+        attention_kwargs.update(kwargs)
+        attention_kwargs.update(
+            attention_mask=mask, position_ids=positions, cache_position=cache_position, use_cache=False
+        )
+        out = layer.self_attn(hidden_states=gathered, **attention_kwargs)
+        if isinstance(out, tuple):
+            out = out[0]
+        out = self.sp_group.reduce_scatter(
+            _kimi_pad_rows(out.reshape(-1, width), self.sp_group.world_size), dim=0
+        ).unsqueeze(0)
+        hidden, prefix = _kimi_fused_residual(
+            out if prefix is None else prefix,
+            None if prefix is None else out,
+            blocks,
+            layer.mlp_res_norm,
+            layer.mlp_res_proj,
+            layer.post_attention_layernorm,
+        )
+        mlp = getattr(layer, "block_sparse_moe", None)
+        if mlp is None:
+            mlp = layer.mlp
+        if layer._kimi_sp_moe:
+            out = mlp(hidden)
+        else:
+            full = self.sp_group.all_gather(hidden.reshape(-1, width), dim=0)
+            out = mlp(full)
+            out = self.sp_group.reduce_scatter(out.reshape(-1, width), dim=0).unsqueeze(0)
+        return prefix, blocks, out
+
+
+def configure_kimi_sequence_parallel(model):
+    if not kimi_sequence_parallel_enabled(model):
+        return
+    bodies = [
+        (name, module) for name, module in model._inner.named_modules() if type(module).__name__ == "KimiLinearModel"
+    ]
+    if len(bodies) != 1:
+        raise ValueError("K3-family SP requires exactly one target KimiLinearModel")
+    name, body = bodies[0]
+    wrapper = KimiSPTextModel(body, model.parallel_group_manager.tp_group)
+    stage = getattr(model.model_config.hf_config, "_kimi_pipeline_stage", None)
+    if stage is not None:
+        wrapper.layer_offset = stage.layer_start
+        if model.model_config.has_draft_spec() or model.model_config.mtp_config is not None:
+            raise ValueError("K3-family PP SP currently requires Prefill without speculative models")
+        model._pipeline_body_path = name
+        model._pipeline_stage = stage
+    model._inner.set_submodule(name, wrapper)
+
+
+class KimiDraftRotaryCache(nn.Module):
+    """Opaque runtime RoPE lookup cache with an explicit resident-byte budget.
+
+    The generic draft remains a structural stand-in. Its output shapes are
+    preserved; a deployment explicitly supplies the resident byte budget.
+    """
+
+    def __init__(self, rotary, cache_bytes):
+        super().__init__()
+        self.dim = rotary.cos_cache.shape[-1]
+        self.act_dtype = rotary.act_dtype
+        self.register_buffer("cache", torch.empty(int(cache_bytes), dtype=torch.uint8, device="meta"), persistent=False)
+
+    def forward(self, x, position_ids, layer_type=None):
+        return torch.ops.tensor_cast.rotary_cache_lookup(self.cache, position_ids, self.dim, self.act_dtype)
+
+
+def prepare_kimi_resident_weights(model):
+    """Retain independent full-precision vision layers before quantization."""
+    if not _k3_is_k3_model(model):
+        return
+    from ..custom_model_registry import get_visual_layers
+
+    layers = get_visual_layers(model)
+    if layers is not None:
+        # K3 unwraps reusable vision regions to aliases of one representative.
+        # Every real ViT block owns its weights even in a text-only deployment.
+        for i, layer in enumerate(layers):
+            layers[i] = deepcopy(layer)
+
+
+def configure_kimi_resident_weights(model):
+    """Apply the shared K3/K3.1 contract once, after local EP/TP sharding."""
+    if not _k3_is_k3_model(model) or getattr(model, "_kimi_resident_configured", False):
+        return
+    from ...core.resident_memory import ResidentMemoryPolicy
+
+    model.resident_memory_policy = ResidentMemoryPolicy(retain_vision=True)
+    variant = resolve_kimi_variant(model.hf_config)
+    if variant is not None:
+        variant.configure_precision(model)
+    root = model._inner
+    deployment = getattr(model.hf_config, "tensor_cast_deployment", {}) or {}
+    is_k31 = getattr(model, "_k31_precision_configured", False)
+    for module in list(root.modules()):
+        if (
+            not is_k31
+            or not deployment.get("merge_kda_f", True)
+            or not all(attr in module._modules for attr in ("q_conv1d", "f_a_proj", "f_b_proj"))
+        ):
+            continue
+        # Optional backend deployment transform, not the checkpoint's native shape.
+        fb = module.f_b_proj
+        inner = fb._inner if isinstance(fb, ParallelLinearBase) else fb
+        local_out = inner.weight.shape[0]
+        hidden = module.f_a_proj.weight.shape[1]
+        module.f_proj = nn.Linear(hidden, local_out, bias=False, dtype=torch.bfloat16, device="meta")
+
+    from ..transformations import _find_dflash_wrapper
+
+    wrapper = _find_dflash_wrapper(model)
+    if wrapper is not None:
+        # Draft head ownership is configured by the generic DSpark path.
+        rotary = getattr(wrapper, "rotary_emb", None)
+        if (
+            rotary is not None
+            and getattr(rotary, "cos_cache", None) is not None
+            and deployment.get("draft_rope_cache_bytes")
+        ):
+            wrapper.rotary_emb = KimiDraftRotaryCache(rotary, deployment["draft_rope_cache_bytes"])
+            wrapper.draft.rotary_emb = wrapper.rotary_emb
+    if deployment.get("main_rope_cache_bytes"):
+        model.register_buffer(
+            "_kimi_main_rope_cache",
+            torch.empty(int(deployment["main_rope_cache_bytes"]), dtype=torch.uint8, device="meta"),
+            persistent=False,
+        )
+    model._kimi_resident_configured = True
+
+
+def _resolve_kimi_quant_config(quant_config, *, hf_config=None):
+    if hf_config is None:
+        return quant_config
+    text = (
+        hf_config.get_text_config()
+        if hasattr(hf_config, "get_text_config")
+        else getattr(hf_config, "text_config", hf_config)
+    )
+    if hf_config.model_type != "kimi_k31" and not getattr(text, "dsa_config", None):
+        return quant_config
+    attention = quant_config.attention_configs.get(-1)
+    packed = attention is not None and attention.get_quant_dtype() in (torch.float8_e4m3fn, torch.int8)
+    patterns = ("*.indexer.wk", "*.indexer.weights_proj") if packed else ("*.indexer.*",)
+    excluded = list(quant_config.modules_to_not_convert or [])
+    for pattern in patterns:
+        if pattern not in excluded:
+            excluded.append(pattern)
+    quant_config.modules_to_not_convert = excluded
+    return quant_config
+
+
+def _resolve_kimi_mla_class(hf_config):
+    from ...layers.mla import MultiheadLatentAttentionTensorCast
+
+    variant = resolve_kimi_variant(hf_config)
+    return variant.mla_class if variant is not None else MultiheadLatentAttentionTensorCast
+
+
+def _configure_kimi_pipeline_stage(stage_config, stage_spec):
+    # Layer ownership is structural, independent of SP and TP geometry.
+    text = stage_config.hf_config.get_text_config()
+    for key in ("full_attn_layers", "kda_layers"):
+        text.linear_attn_config[key] = [
+            i - stage_spec.layer_start
+            for i in text.linear_attn_config[key]
+            if stage_spec.layer_start < i <= stage_spec.layer_end
+        ]
+    if getattr(text, "dsa_config", None):
+        text.dsa_config["dsa_layers"] = [
+            i - stage_spec.layer_start
+            for i in text.dsa_config["dsa_layers"]
+            if stage_spec.layer_start < i <= stage_spec.layer_end
+        ]
+    text.num_hidden_layers = stage_spec.num_layers
+    if config.compilation.passes.enable_sequence_parallel and stage_config.parallel_config.tensor_parallel_size > 1:
+        stage_config.hf_config._kimi_pipeline_stage = stage_spec
+
+
+def _post_shard_kimi_family(model):
+    configure_kimi_sequence_parallel(model)
+    configure_kimi_resident_weights(model)
+
+
 register_model_profile(
     ModelProfile(
         model_type="kimi_k3",
@@ -4356,5 +4882,11 @@ register_model_profile(
         # avoid graph-break region-marker pairing failures in multimodal
         # compile mode (runs after maybe_reuse_layers via patch_model).
         patch_method=_patch_model_for_kimi_k3,
+        post_shard_method=_post_shard_kimi_family,
+        remote_code_revision=KIMI_K3_IMPLEMENTATION_REVISION,
+        quant_config_resolver=_resolve_kimi_quant_config,
+        mla_class_resolver=_resolve_kimi_mla_class,
+        reuse_mlp_only=kimi_sequence_parallel_enabled,
+        pipeline_stage_config=_configure_kimi_pipeline_stage,
     )
 )

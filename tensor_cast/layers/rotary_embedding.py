@@ -15,10 +15,43 @@
 # -------------------------------------------------------------------------
 
 from typing import Optional, Tuple, Union
+from dataclasses import dataclass
 
 import torch
 
 from ..patch_torch import support_autocast_for_meta
+
+
+@dataclass(frozen=True)
+class RotaryCacheLayout:
+    """Backend-declared table storage; dimensions count stored values per position."""
+
+    max_positions: int
+    rotary_dim: int
+    dtype: torch.dtype
+    retain_packed: bool = False
+    expanded_pair: bool = True
+
+    def buffer_shapes(self):
+        if self.max_positions < 1 or self.rotary_dim < 1:
+            raise ValueError("RoPE cache dimensions must be positive")
+        shapes = {}
+        if self.retain_packed:
+            shapes["packed"] = (self.max_positions, self.rotary_dim)
+        if self.expanded_pair:
+            shapes["cos"] = shapes["sin"] = (self.max_positions, self.rotary_dim)
+        return shapes
+
+    @property
+    def size_bytes(self):
+        return sum(a * b for a, b in self.buffer_shapes().values()) * torch.empty((), dtype=self.dtype).element_size()
+
+    def register(self, owner, prefix="_rope_storage"):
+        """Make backend-declared tables visible to common resident accounting."""
+        for name, shape in self.buffer_shapes().items():
+            owner.register_buffer(
+                f"{prefix}_{name}", torch.empty(shape, dtype=self.dtype, device="meta"), persistent=False
+            )
 
 
 def _call_rotary_emb(rotary_emb: torch.nn.Module, x: torch.Tensor, position_ids: torch.Tensor, layer_type=None):
@@ -70,6 +103,24 @@ class CachingRotaryEmb(torch.nn.Module):
                 self.use_3d_position_index = True
             self.register_buffer("cos_cache", cos, persistent=False)
             self.register_buffer("sin_cache", sin, persistent=False)
+            layout = getattr(rotary_emb, "rope_cache_layout", None)
+            if layout is not None:
+                if not isinstance(layout, RotaryCacheLayout):
+                    raise TypeError("rope_cache_layout must be RotaryCacheLayout")
+                if (
+                    not layout.expanded_pair
+                    or cos.shape != (layout.max_positions, layout.rotary_dim)
+                    or sin.shape != cos.shape
+                    or cos.dtype != layout.dtype
+                    or sin.dtype != layout.dtype
+                ):
+                    raise ValueError("declared RoPE layout disagrees with generated tables")
+                if layout.retain_packed:
+                    self.register_buffer(
+                        "packed_cache",
+                        torch.empty(layout.max_positions, layout.rotary_dim, dtype=layout.dtype, device="meta"),
+                        persistent=False,
+                    )
         else:
             self.cos_cache = None
             self.sin_cache = None

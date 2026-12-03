@@ -434,13 +434,17 @@ class ModelRunner:
         # Only the token-dependent part can be reclaimed for KV blocks.
         variable_kv_cache_gb = inference_metrics.kv_cache_size_gb - inference_metrics.fixed_cache_size_gb
         all_mem_for_kv_cache = inference_metrics.device_memory_available_gb + variable_kv_cache_gb
-        num_blocks = int(all_mem_for_kv_cache / inference_metrics.kv_cache_per_token_gb // block_size)
+        capacity_cost = getattr(inference_metrics, "kv_capacity_per_global_token_gb", None)
+        explicit_capacity = isinstance(capacity_cost, (int, float)) and capacity_cost > 0
+        token_cost = capacity_cost if explicit_capacity else inference_metrics.kv_cache_per_token_gb
+        num_blocks = int(all_mem_for_kv_cache / token_cost // block_size)
         # Decode Context Parallel shards the KV cache along the token dimension, so
         # the same per-card byte budget can hold more tokens. The factor is 1 when DCP
         # is off, and also whenever the shard buys no real per-card saving (GQA with
         # h_kv >= tp, where the KV-head growth cancels the sequence shrink) or is not
         # modeled (V4/SFA caches); see ``dcp_kv_token_capacity_factor``.
-        num_blocks *= inference_metrics.kv_cache_token_capacity_factor
+        if not explicit_capacity:
+            num_blocks *= inference_metrics.kv_cache_token_capacity_factor
         # The multimodal Encoder/Prefix cache is a static startup reservation
         # out of the KV pool, so the scheduler never sees blocks it
         # cannot use. The deduction is validated rather than clamped.

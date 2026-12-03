@@ -578,6 +578,8 @@ class ParallelMoELayer(ModelWrapperBase):
         hidden_states: torch.Tensor,
         input_ids: Optional[torch.Tensor] = None,
     ):
+        if getattr(self, "sequence_parallel_input", False):
+            return self._forward_sequence_parallel(hidden_states, input_ids)
         if self.has_ep and self._inner.moe_config.enable_shared_expert_tp:
             origin_shape = hidden_states.shape
             if len(origin_shape) == 3:
@@ -657,6 +659,24 @@ class ParallelMoELayer(ModelWrapperBase):
                 hidden_states = hidden_states.view(*origin_shape[:2], *hidden_states.shape[1:])
 
         return hidden_states
+
+    def _forward_sequence_parallel(self, hidden_states, input_ids):
+        """Consume an already-local token shard without a second DP transform."""
+        shape = hidden_states.shape
+        hidden_states = hidden_states.reshape(-1, shape[-1])
+        ids, weights = self._inner.route(hidden_states, input_ids=input_ids)
+        fused = self._inner.fused_moe
+        shared = fused.shared_experts is not None and self.num_external_shared_experts == 0
+        out = fused(hidden_states, ids, weights, skip_shared_experts=shared)
+        if shared:
+            if self._inner.moe_config.enable_shared_expert_tp:
+                full = self.global_tp_group.all_gather(hidden_states, dim=0)
+                partial = fused._run_shared_experts(full)
+                shared_out = self.global_tp_group.reduce_scatter(partial, dim=0)
+            else:
+                shared_out = fused._run_shared_experts(hidden_states)
+            out = out + shared_out
+        return out.reshape(shape)
 
 
 class FusedMoETensorCast(FusedMoEBase):

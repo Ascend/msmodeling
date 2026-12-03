@@ -51,13 +51,17 @@ from ..transformers.utils import AutoModelConfigLoader
 logger = logging.getLogger(__name__)
 
 
-def _resolve_model_quant_config(model_type: str | None, quant_config: QuantConfig) -> QuantConfig:
+def _resolve_model_quant_config(model_type: str | None, quant_config: QuantConfig, hf_config=None) -> QuantConfig:
     """Apply the model profile's quantization overrides, when present."""
     profile = get_model_profile(model_type) if model_type else None
     resolver = getattr(profile, "quant_config_resolver", None)
     if resolver is None:
         return quant_config
-    resolved = resolver(quant_config)
+    import inspect
+
+    # Existing adapters keep their one-argument contract.
+    kwargs = {"hf_config": hf_config} if "hf_config" in inspect.signature(resolver).parameters else {}
+    resolved = resolver(quant_config, **kwargs)
     return quant_config if resolved is None else resolved
 
 
@@ -168,7 +172,9 @@ class ConfigResolver:
         else:
             if parallel_config is None or quant_config is None:
                 raise ValueError("When the user input is None,quant_config and parallel_config can not be None")
-        quant_config = _resolve_model_quant_config(getattr(self.hf_config, "model_type", None), quant_config)
+        quant_config = _resolve_model_quant_config(
+            getattr(self.hf_config, "model_type", None), quant_config, self.hf_config
+        )
 
         self.model_config = ModelConfig(
             parallel_config,
@@ -256,8 +262,8 @@ class ConfigResolver:
                 dspark_acceptance_length=self.user_input.acceptance_length,
                 draft_model_config_path=self.user_input.draft_model_config_path,
                 context_length=self.user_input.context_length,
-                markov_rank=int(self.user_input.dspark_markov_rank),
-                markov_head_type=str(self.user_input.dspark_markov_head or "vanilla"),
+                markov_rank=self.user_input.dspark_markov_rank,
+                markov_head_type=self.user_input.dspark_markov_head,
                 adaptive_verification=self.user_input.dspark_adaptive_verification,
             )
         elif speculative_method == "dflash" and draft_block >= 2:
@@ -342,6 +348,8 @@ class ConfigResolver:
                 mla_config = profile.build_mla_config()
                 if mla_config is not None:
                     mla_config.mla_cls = get_mla_module(model_type)
+                    if profile.mla_class_resolver is not None:
+                        mla_config.mla_cls = profile.mla_class_resolver(self.hf_config)
                     mla_config.enable_dsa_cp = enable_dsa_cp
                     self.model_config.mla_config = mla_config
             else:
@@ -484,8 +492,8 @@ class ConfigResolver:
         dspark_acceptance_length: float = 5.0,
         draft_model_config_path=None,
         context_length: int = 0,
-        markov_rank: int = 256,
-        markov_head_type: str = "vanilla",
+        markov_rank: int | None = None,
+        markov_head_type: str | None = None,
         enable_confidence_head: bool = True,
         confidence_head_with_markov: bool = True,
         adaptive_verification: bool = False,
@@ -537,7 +545,9 @@ class ConfigResolver:
             dspark_acceptance_length=float(dspark_acceptance_length),
             draft_model_config_path=draft_model_config_path,
             context_length=int(context_length or 0),
-            markov_rank=int(markov_rank),
+            markov_rank=int(markov_rank) if markov_rank is not None else 256,
+            markov_rank_override=markov_rank,
+            markov_head_override=markov_head_type,
             markov_head_type=head_type,
             enable_confidence_head=bool(enable_confidence_head),
             confidence_head_with_markov=bool(confidence_head_with_markov),

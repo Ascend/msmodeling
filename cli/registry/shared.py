@@ -410,17 +410,17 @@ DRAFT_MODEL_CONFIG_PATH = Param(
 DSPARK_MARKOV_RANK = Param(
     name="dspark-markov-rank",
     data_type="integer",
-    default=256,
+    default=None,
     min=0,
     group="Request",
     cli_metavar="<N>",
-    cli_help="Requires --speculative-method dspark. Markov embedding rank (0 disables MarkovHead). Default: 256.",
+    cli_help="Requires dspark. Markov rank (0 disables it). Default: draft config, otherwise 256.",
 )
 
 DSPARK_MARKOV_HEAD = Param(
     name="dspark-markov-head",
     data_type="string",
-    default="vanilla",
+    default=None,
     choices=["vanilla", "gated", "rnn"],
     group="Request",
     cli_metavar="{vanilla,gated,rnn}",

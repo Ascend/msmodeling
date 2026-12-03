@@ -1521,7 +1521,7 @@ def test_native_dspark_markov_rank_zero_disables_head_and_decodes():
         assert verified.shape[0] == 2
 
 
-def test_dspark_ring_window_consumes_prefill_and_two_decode_updates():
+def test_dspark_ring_window_consumes_prefill_and_long_decode_history():
     config = _tiny_config()
     config.sliding_window = 4
     attention = DeepseekV41DsparkAttention(config)
@@ -1530,7 +1530,7 @@ def test_dspark_ring_window_consumes_prefill_and_two_decode_updates():
     with patch.object(attention, "_project_main_kv", return_value=projected):
         state = {0: attention.prefill(torch.ones(1, 3, 32))}
     torch.testing.assert_close(state[0][:, :3].float(), projected.float())
-    for position, value in ((3, 2.0), (4, 3.0)):
+    for position, value in ((3, 2.0), (4, 3.0), (131584, 4.0)):
         previous = state[0]
         with torch.device("meta"):
             hidden = torch.empty(1, 2, 32)
@@ -1540,6 +1540,7 @@ def test_dspark_ring_window_consumes_prefill_and_two_decode_updates():
         with patch.object(attention, "_project_main_kv", return_value=kv):
             output = attention(hidden, hidden[:, :1], position, state)
         assert output.shape == hidden.shape
+        assert state[0].shape == (1, 4, 32)
         assert state[0] is not previous
         torch.testing.assert_close(state[0][:, position % 4].float(), torch.full((1, 32), value))
     assert state[0][0, 1, 0].float() == 1.0

@@ -244,8 +244,22 @@ class ModelProfile:
     patch_method: Optional[Callable] = None
 
     # Callable method to resolve model-specific quantization config adjustments.
-    # Used to keep common config resolution free of per-model quant logic.
+    # Signature: (quant_config, *, hf_config=None) -> QuantConfig | None.
+    # Legacy one-argument callbacks remain supported. May fill native fallback
+    # metadata; it must preserve the user's existing CLI linear/attention rules.
     quant_config_resolver: Optional[Callable] = None
+
+    # Optional model-owned layout/resident transform after common EP/TP sharding.
+    post_shard_method: Optional[Callable] = None
+
+    # Optional model policies: (hf_config) -> MLA class, (model) -> bool,
+    # (stage_model_config, stage_spec) -> None. Defaults preserve common paths.
+    mla_class_resolver: Optional[Callable] = None
+    reuse_mlp_only: Optional[Callable] = None
+    pipeline_stage_config: Optional[Callable] = None
+
+    # Reviewed remote Python implementation revision; local model sources are unaffected.
+    remote_code_revision: Optional[str] = None
 
     # Optional model-specific MoE gate router callback.
     # Keeps common MoE routing free of model-specific gate semantics.
@@ -390,6 +404,26 @@ def register_model_profile(profile: ModelProfile):
 
     _MODEL_PROFILE_REGISTRY[profile.model_type] = profile
     return profile
+
+
+_CONFIG_LOADERS: Dict[str, Callable] = {}
+
+
+def register_config_loader(name: str, loader: Callable):
+    """Register a config-only adapter: (normalized_source) -> config or None.
+
+    A loader returns None for unowned sources; errors for an owned source must
+    propagate rather than silently select a different model implementation.
+    """
+    _CONFIG_LOADERS[name] = loader
+
+
+def load_registered_config(source):
+    for loader in _CONFIG_LOADERS.values():
+        loaded = loader(source)
+        if loaded is not None:
+            return loaded
+    return None
 
 
 def get_model_profile(model_type: str) -> Optional[ModelProfile]:

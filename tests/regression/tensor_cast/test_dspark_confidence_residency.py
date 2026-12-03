@@ -35,6 +35,46 @@ from tensor_cast.runtime import Runtime
 
 
 class TestDsparkConfidenceResidency(unittest.TestCase):
+    def test_gqa_decode_attention_consumes_full_configured_history(self):
+        from tensor_cast.layers.attention import AttentionTensorCast
+        from tensor_cast.layers.dflash import build_draft_attention_metadata
+
+        history, block = 131584, 4
+        scfg = DsparkConfig(dspark_block_size=block, num_draft_layers=1, context_length=history)
+        apply_cli_overrides_to_dspark_config(scfg, cli_block_size=block, cli_num_draft_layers=1)
+        # Exercise full attention explicitly; the built-in GQA draft uses sliding layers.
+        scfg.layer_types = ["full_attention"]
+        dcfg = scfg.to_dflash_config()
+        hf = Qwen3Config(
+            vocab_size=32,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            max_position_embeddings=262144,
+        )
+        hf._attn_implementation = "tensor_cast"
+        draft = DsparkDraftModel(hf, dcfg, scfg, layer_idx_offset=0)
+        with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime, torch.no_grad():
+            draft(
+                torch.zeros(1, block, 64),
+                torch.zeros(1, block, draft.fc.in_features),
+                torch.arange(history, history + block).unsqueeze(0),
+                attn_use_configured_context=True,
+                attention_by_layers={0: AttentionTensorCast()},
+            )
+        calls = [
+            e.op_invoke_info
+            for e in runtime.event_list
+            if str(e.op_invoke_info.func) == "tensor_cast.attention.default"
+        ]
+        self.assertEqual(len(calls), 1)
+        _, expected = build_draft_attention_metadata(1, history, block, device=torch.device("cpu"))
+        self.assertEqual(calls[0].args[6].tolist(), expected.seq_lens.tolist())
+        self.assertEqual(calls[0].args[7].tolist(), [block])
+
     def test_stacked_confidence_returned_and_recorded(self):
         scfg = DsparkConfig(
             dspark_block_size=4,

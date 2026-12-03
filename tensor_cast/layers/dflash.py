@@ -161,6 +161,9 @@ def build_draft_hf_config(
     """Builtin/optional path → Qwen3Config; CLI fields on ``dcfg`` already applied."""
     source = load_dflash_draft_config_dict(dcfg.draft_model_config_path)
     dflash = source.get("dflash_config", {}) or {}
+    if source.get("tensor_cast_require_matching_target", False):
+        if int(source["hidden_size"]) != target_hidden_size or int(source["vocab_size"]) != target_vocab_size:
+            raise ValueError("Draft hidden_size/vocab_size must match the shared target embedding")
     target_layer_ids = list(
         dcfg.aux_hidden_state_layer_ids or dflash.get("target_layer_ids") or source.get("target_layer_ids") or []
     )

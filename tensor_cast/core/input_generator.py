@@ -398,7 +398,7 @@ def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
         kwargs["compressed_kv_cache_per_token"] = compressed_cache_per_token
 
     sparse_attention_indexer_cache = get_sparse_attention_indexer_cache_info(
-        model, num_blocks, block_size, batch_size, total_kv_tokens
+        model, num_blocks, block_size, batch_size, total_kv_tokens, [seq_len + speculative_tail] * batch_size
     )
     kwargs.update(sparse_attention_indexer_cache)
 
@@ -1343,7 +1343,14 @@ def dcp_sharded_num_blocks(model, num_blocks: int) -> int:
     slightly smaller per-card KV footprint than any real deployment can have (e.g.
     ``num_blocks=17``, factor 8 -> 2 blocks instead of 3). Always >= 1.
     """
-    factor = dcp_kv_token_capacity_factor(model)
+    # Auxiliary indexer and draft allocation policies are handled separately.
+    from .cache_layout import attention_cache_layout
+
+    layout = attention_cache_layout(model)
+    if layout is not None and layout.shard_main_tokens:
+        factor = model.model_config.parallel_config.decode_context_parallel_size
+    else:
+        factor = dcp_kv_token_capacity_factor(model)
     return max(1, -(-num_blocks // factor))
 
 
@@ -1361,6 +1368,18 @@ def _resolve_main_kv_cache_dtype(model, layer_idx: int) -> torch.dtype:
     if (attention_config := get_attention_quant_config(model, layer_idx)) is not None:
         kvcache_dtype = attention_config.get_quant_dtype()
     return kvcache_dtype
+
+
+def _owner_local_page_count(model, num_blocks, block_size, batch_size, total_kv_tokens, lengths=None):
+    """Reserve whole owner-local pages per request, never pool fractional pages."""
+    owners = model.model_config.parallel_config.decode_context_parallel_size
+    if lengths is None:
+        if not batch_size or total_kv_tokens is None:
+            return max(1, (num_blocks + owners - 1) // owners)
+        lengths = [(total_kv_tokens + batch_size - 1) // batch_size] * batch_size
+    from .cache_layout import owner_local_page_count
+
+    return owner_local_page_count(lengths, owners, block_size)
 
 
 def _v4_main_cache_storage(shape, dtype, rope_head_dim):
@@ -1478,7 +1497,7 @@ def kv_cache_excluded_layer_indices(model) -> set[int]:
     # config's ``full_attn_layers`` which includes ``num_hidden_layers`` as the
     # last entry). Convert to 0-based to match the ``range(num_hidden_layers)``
     # convention used by ``_get_kv_cache_info`` and ``ModelRunner``.
-    if model_type != "kimi_k3":
+    if model_type not in ("kimi_k3", "kimi_k31"):
         return set()
     linear_attn_cfg = getattr(
         getattr(model, "text_config", None),
@@ -1630,6 +1649,22 @@ def _get_kv_cache_info(
                     dtype=torch.float8_e4m3fn,
                     device="meta",
                 )
+            elif getattr(draft_hf, "tensor_cast_latent_cache_width", None) is not None:
+                # Latent width is TP-replicated; a declared DCP backend shards tokens.
+                if getattr(draft_hf, "tensor_cast_draft_dcp", False):
+                    layer_num_blocks = _owner_local_page_count(
+                        model,
+                        layer_num_blocks,
+                        block_size,
+                        batch_size,
+                        total_kv_tokens,
+                        [s + draft_tail_tokens for s in request_seq_lens] if request_seq_lens is not None else None,
+                    )
+                kv_cache_by_layers[i] = torch.empty(
+                    [layer_num_blocks, block_size, draft_hf.tensor_cast_latent_cache_width],
+                    dtype=torch.bfloat16,
+                    device="meta",
+                )
             else:
                 # Generic DFlash/DSpark requires its own draft config. The
                 # validation above deliberately prevents falling back to the
@@ -1686,9 +1721,31 @@ def _get_kv_cache_info(
                     model,
                     attention_layer,
                 )
+                from .cache_layout import attention_cache_layout
+
+                layout = attention_cache_layout(model, attention_layer, kvcache_dtype)
+                if layout is not None:
+                    # Backend-declared packed payload includes its scale metadata.
+                    # Byte layout is independent of the activation compute dtype.
+                    kv_cache_width = layout.main_bytes_per_token
+                    kvcache_dtype = torch.uint8
+                    if layout.shard_main_tokens:
+                        layer_num_blocks = _owner_local_page_count(
+                            model,
+                            # This function receives an already-sharded block pool.
+                            # Reconstruct its global capacity for the metadata-free
+                            # fallback instead of applying DCP a second time.
+                            unsharded_num_blocks
+                            if unsharded_num_blocks is not None
+                            else num_blocks * parallel_config.decode_context_parallel_size,
+                            block_size,
+                            batch_size,
+                            total_kv_tokens,
+                            [s + draft_tail_tokens for s in request_seq_lens] if request_seq_lens is not None else None,
+                        )
                 kv_cache_by_layers[i] = torch.empty(
                     [
-                        num_blocks,
+                        layer_num_blocks,
                         block_size,
                         kv_cache_width,
                     ],
@@ -2047,13 +2104,23 @@ def _resolve_decoder_layers(model):
     language_model = getattr(inner, "language_model", None)
     if language_model is not None and hasattr(language_model, "layers"):
         return language_model.layers
+    language_decoder = getattr(language_model, "model", None)
+    if language_decoder is not None and hasattr(language_decoder, "layers"):
+        return language_decoder.layers
     raise AttributeError(
         "Unable to locate decoder layers in `unwrap().layers`, "
         "`unwrap().model.layers`, or `unwrap().language_model.layers`"
     )
 
 
-def get_sparse_attention_indexer_cache_info(model, num_blocks, block_size, batch_size=None, total_kv_tokens=None):
+def get_sparse_attention_indexer_cache_info(
+    model,
+    num_blocks,
+    block_size,
+    batch_size=None,
+    total_kv_tokens=None,
+    request_seq_lens=None,
+):
     """Allocate per-layer auxiliary indexer caches for sparse-attention wrappers.
 
     Despite the older DSA-oriented naming in surrounding code, this helper is
@@ -2170,6 +2237,14 @@ def get_sparse_attention_indexer_cache_info(model, num_blocks, block_size, batch
             total_kv_tokens,
         )
 
+        from .cache_layout import attention_cache_layout
+
+        layout = attention_cache_layout(model, attention_layer, cache_dtype)
+        if layout is not None and layout.shard_indexer_tokens:
+            indexer_num_blocks = _owner_local_page_count(
+                model, indexer_num_blocks, block_size, batch_size, total_kv_tokens, request_seq_lens
+            )
+
         indexer_cache_by_layers[i] = torch.empty(
             [
                 indexer_num_blocks,
@@ -2182,6 +2257,12 @@ def get_sparse_attention_indexer_cache_info(model, num_blocks, block_size, batch
         is_v41 = _is_deepseek_v41_config(model.model_config.hf_config) or _is_deepseek_v41_config(
             getattr(model, "text_config", None)
         )
+        if layout is not None:
+            indexer_scale_cache_by_layers[i] = torch.empty(
+                [indexer_num_blocks, block_size, layout.indexer_scale_width],
+                dtype=layout.indexer_scale_dtype,
+                device="meta",
+            )
         if is_v41:
             indexer_scale_cache_by_layers[i] = torch.empty(
                 [indexer_num_blocks, block_size, (cache_width + 32 - 1) // 32],
@@ -2196,7 +2277,7 @@ def get_sparse_attention_indexer_cache_info(model, num_blocks, block_size, batch
                     indexer_scale_cache_by_layers[i] = indexer_scale_cache_by_layers[owner]
                 continue
         cache_bytes = bytes_of_tensor(indexer_cache_by_layers[i])
-        if is_v41:
+        if is_v41 or layout is not None:
             cache_bytes += bytes_of_tensor(indexer_scale_cache_by_layers[i])
         indexer_cache_per_token += cache_bytes / max(num_blocks * block_size, 1)
 
@@ -2540,7 +2621,7 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
         kwargs["compressed_kv_cache_per_token"] = compressed_cache_per_token
 
     sparse_attention_indexer_cache = get_sparse_attention_indexer_cache_info(
-        model, num_blocks, block_size, batch_size, total_kv_tokens
+        model, num_blocks, block_size, batch_size, total_kv_tokens, [s + speculative_tail for s in seq_lens]
     )
     kwargs.update(sparse_attention_indexer_cache)
 
@@ -2764,3 +2845,45 @@ def collect_cache_inventory(input_kwargs, excluded):
             layer_index = key if cache_field.endswith("_by_layers") and isinstance(key, int) else None
             entries.append(CacheMemoryEntry(f"{cache_field}:{key}", (tensor,), size, 0 if fixed else size, layer_index))
     return CacheMemoryInventory(tuple(entries))
+
+
+def explicit_layout_capacity_bytes_per_token(model, input_kwargs):
+    """Per-global-token device bytes for explicitly declared packed cache layouts.
+
+    Physical transfer costs remain separate. Page rounding is an allocation
+    overhead, not part of the marginal token cost used to size the serving pool.
+    Return None for legacy layouts, which keep their existing capacity factor.
+    """
+    from .cache_layout import attention_cache_layout
+
+    layout = attention_cache_layout(model)
+    if layout is None:
+        return None
+    owners = model.model_config.parallel_config.decode_context_parallel_size
+    excluded = kv_cache_excluded_layer_indices(model)
+    target_layers = model.num_hidden_layers - _draft_layer_count(model.model_config)
+    inner = getattr(model, "_inner", None)
+    draft_hf = getattr(inner, "draft_hf_config", None)
+    total = 0.0
+    seen = set()
+    for cache_field in ("kv_cache_by_layers", "indexer_cache_by_layers", "indexer_scale_cache_by_layers"):
+        for layer, tensor in input_kwargs.get(cache_field, {}).items():
+            if (cache_field == "kv_cache_by_layers" and layer in excluded) or id(tensor) in seen:
+                continue
+            if getattr(tensor, "tensor_cast_fixed_cache", False):
+                continue
+            seen.add(id(tensor))
+            if cache_field == "kv_cache_by_layers":
+                sharded = (
+                    bool(getattr(draft_hf, "tensor_cast_draft_dcp", False))
+                    if layer >= target_layers
+                    else layout.shard_main_tokens
+                )
+            else:
+                sharded = layout.shard_indexer_tokens
+            # Conventional GQA draft caches have a leading K/V axis;
+            # packed latent/indexer caches start directly with pages and rows.
+            page_axis = 1 if tensor.ndim == 5 else 0
+            row_bytes = bytes_of_tensor(tensor) / (tensor.shape[page_axis] * tensor.shape[page_axis + 1])
+            total += row_bytes / (owners if sharded else 1)
+    return total
