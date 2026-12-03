@@ -16,9 +16,11 @@
 
 
 import importlib.util
+import json
 from pathlib import Path
 from copy import deepcopy
 import pytest
+from optix.optimizer.agentic.pd_execution import file_sha256
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -53,6 +55,37 @@ def facts():
     return expected, record
 
 
+def archive_repetition(root, round_no):
+    expected, record = facts()
+    config = root / f"config.round-{round_no}.toml"
+    settings = {"ttft_penalty": 0.0, "tpot_penalty": 0.0, "ttft_slo": 0.5, "tpot_slo": 0.05}
+    config.write_text("".join(f"{key} = {value}\n" for key, value in settings.items()), encoding="utf-8")
+    config_sha256 = file_sha256(config)
+    manifest = {"round": round_no, "attempt": 1, "candidate_id": f"repeat-{round_no}", "purpose": expected["purpose"]}
+    execution_path = root / f"execution.round-{round_no}.attempt-1.json"
+    context = record["context"]
+    context.update(
+        source={"config_toml": str(config)},
+        deployment={"execution_record": str(execution_path), "round_manifest": manifest},
+    )
+    snapshot = root / f"context.round-{round_no}.attempt-1.json"
+    snapshot.write_text(json.dumps(context), encoding="utf-8")
+    candidate = root / f"candidates.round-{round_no}.json"
+    candidate.write_text(
+        json.dumps({"round": round_no, "candidates": [{"candidate_id": manifest["candidate_id"]}]}), encoding="utf-8"
+    )
+    execution = {**manifest, "effective_settings": settings}
+    for key, path in (("config", config), ("context", snapshot), ("candidate", candidate)):
+        execution[key] = {"path": str(path), "sha256": file_sha256(path)}
+    execution_path.write_text(json.dumps(execution), encoding="utf-8")
+    expected["config_sha256"] = config_sha256
+    record["reference"] = f"results.round-{round_no}.json#trials[0]"
+    trial = record["trial"]
+    trial.update(candidate_id=manifest["candidate_id"], slo_violated=None)
+    trial["metadata"] = {"launch_plan": {"config_sha256": config_sha256}, "deployment_proposal": deepcopy(manifest)}
+    return expected, record, execution_path
+
+
 def test_repetitions_report_median_and_range():
     expected, first = facts()
     second = deepcopy(first)
@@ -67,6 +100,52 @@ def test_repetitions_report_median_and_range():
 def test_insufficient_repetitions_stay_pending():
     expected, first = facts()
     assert module.repetition_summary([first], expected, 2)["status"] == "pending"
+
+
+def test_verified_repetitions_with_both_latency_gates_disabled(tmp_path):
+    expected, first, _ = archive_repetition(tmp_path, 3)
+    _, second, _ = archive_repetition(tmp_path, 4)
+    result = module.repetition_summary([first, second], expected, 2)
+    assert result["status"] == "verified"
+    assert result["observed_repetitions"] == 2
+
+
+@pytest.mark.parametrize("change", ["record_missing", "penalty_missing", "active_gate", "config", "wrong_candidate"])
+def test_null_slo_requires_bound_disabled_gates(tmp_path, change):
+    expected, record, execution_path = archive_repetition(tmp_path, 3)
+    execution = json.loads(execution_path.read_text(encoding="utf-8"))
+    if change == "record_missing":
+        execution_path.unlink()
+    elif change == "config":
+        Path(execution["config"]["path"]).write_text("tpot_penalty = 1\n", encoding="utf-8")
+    elif change == "wrong_candidate":
+        record["trial"]["candidate_id"] = "other"
+    else:
+        if change == "penalty_missing":
+            del execution["effective_settings"]["tpot_penalty"]
+        else:
+            execution["effective_settings"]["tpot_penalty"] = 1.0
+        execution_path.write_text(json.dumps(execution), encoding="utf-8")
+    with pytest.raises(ValueError, match="PD (latency SLO gates|repetition)"):
+        module.repetition_summary([record], expected, 2)
+
+
+@pytest.mark.parametrize("change", ["missing_slo", "missing_performance", "slo_violation", "failed", "early_exit"])
+def test_disabled_gate_evidence_does_not_override_invalid_repetition(tmp_path, change):
+    expected, record, _ = archive_repetition(tmp_path, 3)
+    trial = record["trial"]
+    if change == "missing_slo":
+        del trial["slo_violated"]
+    elif change == "missing_performance":
+        del trial["performance"]
+    elif change == "slo_violation":
+        trial["slo_violated"] = True
+    elif change == "failed":
+        trial["error"] = "benchmark failed"
+    else:
+        trial["early_exit"] = True
+    with pytest.raises(ValueError, match="SLO-compliant|Early-exit"):
+        module.repetition_summary([record], expected, 2)
 
 
 @pytest.mark.parametrize("change", ["config", "params", "load", "purpose", "slo", "early"])

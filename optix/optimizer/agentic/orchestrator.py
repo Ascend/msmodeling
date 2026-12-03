@@ -140,6 +140,7 @@ class AgentOptimizer:
         """
         global_best_fitness = float("inf")
         completed_rounds = set()
+        is_pd = getattr(self.pso.scheduler, "engine", None) == "vllm_pd"
 
         for r in range(1, self._max_rounds + 1):
             results_path = self.run_dir / f"results.round-{r}.json"
@@ -149,12 +150,23 @@ class AgentOptimizer:
                 data = json.loads(results_path.read_text(encoding="utf-8"))
                 trials = data.get("trials", [])
                 succeeded = [
-                    t for t in trials if t.get("error") is None and t.get("fitness", float("inf")) < float("inf")
+                    t
+                    for t in trials
+                    if t.get("error") is None
+                    and isinstance((fitness := t.get("fitness")), (int, float))
+                    and isfinite(fitness)
                 ]
                 if succeeded:
                     completed_rounds.add(r)
+                    if is_pd:
+                        succeeded = [
+                            t
+                            for t in succeeded
+                            if ((t.get("metadata") or {}).get("deployment_proposal") or {}).get("purpose", "search")
+                            == "search"
+                        ]
                     round_best = min(
-                        (t.get("fitness", float("inf")) for t in succeeded),
+                        (t["fitness"] for t in succeeded),
                         default=float("inf"),
                     )
                     if round_best < global_best_fitness:
@@ -352,7 +364,9 @@ class AgentOptimizer:
         no_improvement_streak = 0
 
         rounds = range(1, self._max_rounds + 1)
-        if getattr(self.pso.scheduler, "engine", None) == "vllm_pd":
+        is_pd = getattr(self.pso.scheduler, "engine", None) == "vllm_pd"
+        purpose = "search"
+        if is_pd:
             from .pd import positive_integer
 
             manifest = context.get("deployment", {}).get("round_manifest")
@@ -360,7 +374,8 @@ class AgentOptimizer:
                 if "round" not in manifest:
                     raise ValueError("PD round_manifest is missing required round")
                 selected_round = positive_integer(manifest["round"], "PD manifest round")
-                if manifest.get("purpose", "search") == "search" and selected_round > self._max_rounds:
+                purpose = manifest.get("purpose", "search")
+                if purpose == "search" and selected_round > self._max_rounds:
                     raise ValueError("PD experiment search round budget exhausted")
                 rounds = (selected_round,)
         with logger.contextualize(stage=LogStage.SEARCH.value):
@@ -394,12 +409,17 @@ class AgentOptimizer:
                 round_best = result.best_fitness
                 logger.info("Round {} complete: best_fitness={}", round_index, round_best)
 
-                if getattr(self.pso.scheduler, "engine", None) == "vllm_pd":
+                if is_pd:
                     # A PD controller owns one frozen deployment; the Skill restarts
-                    # OptiX with a new configuration for the next candidate. Track the
-                    # best of this round before exiting so the final status reflects it.
-                    if round_best < global_best_fitness:
-                        global_best_fitness = round_best
+                    # OptiX with a new configuration for the next candidate.
+                    if not isfinite(round_best):
+                        logger.error("PD Agent {} round {} failed: no successful trials", purpose, round_index)
+                        return
+                    if purpose != "search":
+                        logger.success("PD Agent {} round {} complete: fitness={}", purpose, round_index, round_best)
+                        return
+                    # Include the current round in the final search status.
+                    global_best_fitness = min(global_best_fitness, round_best)
                     break
 
                 # Convergence check (only counts newly-executed rounds)

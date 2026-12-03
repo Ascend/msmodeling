@@ -29,6 +29,7 @@ from optix.config.config import PerformanceIndex
 from optix.optimizer.agentic.candidates import Candidate
 from optix.optimizer.agentic.strategies import (
     AgentCandidateStrategy,
+    compute_slo_violated,
     default_concurrency_levels,
     select_best_sweep_level,
 )
@@ -148,10 +149,37 @@ def sweep_result(level, speed, tpot=None):
     return {"concurrency": level, "performance": perf}
 
 
-def slo_evaluator(tpot_slo=None, ttft_slo=None):
-    evaluator = Mock(tpot_slo=tpot_slo, ttft_slo=ttft_slo)
+def slo_evaluator(tpot_slo=None, ttft_slo=None, *, tpot_penalty=1, ttft_penalty=1):
+    evaluator = Mock(tpot_slo=tpot_slo, ttft_slo=ttft_slo, tpot_penalty=tpot_penalty, ttft_penalty=ttft_penalty)
     evaluator.minimum_algorithm.side_effect = lambda perf: perf.generate_speed
     return evaluator
+
+
+@pytest.mark.parametrize(
+    "ttft_penalty, tpot_penalty, ttft, tpot, expected",
+    [
+        (0, 1, 117, 0.03, False),
+        (0, 1, 117, 0.06, True),
+        (1, 0, 0.4, 0.06, False),
+        (1, 0, 0.6, 0.06, True),
+        (0, 0, 117, 0.06, None),
+        (1, 1, 0.6, 0.03, True),
+        (1, 1, 0.5, 0.05, False),
+    ],
+)
+def test_slo_violation_uses_only_enabled_latency_limits(ttft_penalty, tpot_penalty, ttft, tpot, expected):
+    evaluator = slo_evaluator(ttft_slo=0.5, tpot_slo=0.05, ttft_penalty=ttft_penalty, tpot_penalty=tpot_penalty)
+    performance = PerformanceIndex(time_to_first_token=ttft, time_per_output_token=tpot)
+    assert compute_slo_violated(performance, evaluator) is expected
+
+
+def test_select_best_sweep_level_ignores_disabled_limit_in_fallback():
+    low = sweep_result(2, 100, tpot=0.01)
+    high = sweep_result(4, 200, tpot=0.02)
+    low["performance"].time_to_first_token = 0.8
+    high["performance"].time_to_first_token = 0.6
+    evaluator = slo_evaluator(ttft_slo=0.5, tpot_slo=0.05, tpot_penalty=0)
+    assert select_best_sweep_level([low, high], fitness_evaluator=evaluator) is high
 
 
 @pytest.mark.parametrize(
@@ -319,15 +347,16 @@ def test_sweep_hit_slo_cliff():
     assert not hit(PerformanceIndex(time_per_output_token=0.05), None, None, 1.2)
 
 
-def test_run_sweep_trial_forwards_early_stop_thresholds(tmp_path):
+@pytest.mark.parametrize("ttft_penalty, expected_ttft", [(0, None), (1, 1.0)])
+def test_run_sweep_trial_forwards_enabled_early_stop_thresholds(tmp_path, ttft_penalty, expected_ttft):
     scheduler = sweep_scheduler([sweep_result(2, 150.0), sweep_result(4, 220.0)])
-    evaluator = slo_evaluator(tpot_slo=0.02, ttft_slo=1.0)
+    evaluator = slo_evaluator(tpot_slo=0.02, ttft_slo=1.0, ttft_penalty=ttft_penalty)
     strategy = AgentCandidateStrategy(tmp_path, fitness_evaluator=evaluator)
     trial = strategy._run_sweep_trial(sweep_validation(levels=(2, 4)), scheduler, [], sweep_context())
     assert trial.error is None
     kwargs = scheduler.run_concurrency_sweep.call_args.kwargs
     assert kwargs["early_stop_tpot"] == 0.02
-    assert kwargs["early_stop_ttft"] == 1.0
+    assert kwargs["early_stop_ttft"] == expected_ttft
 
 
 def test_run_sweep_trial_marks_skipped_levels_and_excludes_them_from_min_check(tmp_path):
