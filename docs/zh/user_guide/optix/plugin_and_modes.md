@@ -122,6 +122,8 @@ Agent 模式从 `[agent_optimizer].run_dir` 对应的运行目录读取 AI agent
 
 PD Agent 每个 OptiX 进程执行一个指定轮次。搜索轮成功后，结束日志汇总本轮与历史搜索轮的最低 fitness。基线与胜出配置的独立复测分别记录轮次结果。
 
+首次 PD 搜索前，可通过 `OPTIX_PD_TOTAL_MAX_TRIALS` 和 `OPTIX_PD_TOTAL_TIME_SECONDS` 配置累计搜索尝试数和秒数。两者默认分别为 `max_rounds`（最小为 1）和 86400 秒。失败启动也计入尝试数。搜索累计用时达到上限时，停止当前搜索并进入清理。启用五步流程时，以先到期的时间预算为准。重启后沿用 `pd_budget.json` 中的冻结上限。
+
 `[agent_optimizer]` 配置节字段说明（均可选）：
 
 |参数|默认值|说明|
@@ -130,7 +132,7 @@ PD Agent 每个 OptiX 进程执行一个指定轮次。搜索轮成功后，结�
 |`run_dir`|空|运行目录，留空时自动解析为 `.agent_optimizer/runs/{run_id}`。|
 |`max_rounds`|`32`|最大寻优轮数，达到后自然终止。|
 |`max_trials`|`12`|单轮执行的 trial 数量上限，超出部分不执行。|
-|`time_limit_minutes`|`1440`|单轮执行 trial 的时长上限（分钟），默认 1440；全局预算由 agent 跨轮累计。|
+|`time_limit_minutes`|`1440`|单轮执行 trial 的时长上限（分钟）。|
 |`convergence_rounds`|`6`|触发收敛检测所需的连续无显著改善轮数。|
 |`min_rounds`|`4`|收敛前至少完成的寻优轮数。|
 |`min_trials`|`4`|收敛前至少完成的 trial 数。Agent 模式每轮 1 个 trial，与 `min_rounds` 等价，取较大者生效。|

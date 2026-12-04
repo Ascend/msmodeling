@@ -1,3 +1,5 @@
+# OptiX Plugins, Installation, and Optimization Modes
+
 <a id="3-plugin-support"></a>
 
 ## 1 Plugin Support
@@ -68,6 +70,8 @@ Setting `ttft_penalty` or `tpot_penalty` to `0` disables the corresponding laten
 
 Each OptiX process in PD agent mode runs one selected round. After a successful search round, the completion log reports the lowest fitness across the current and previous search rounds. Baseline and winner verification rounds report their own results.
 
+Set `OPTIX_PD_TOTAL_MAX_TRIALS` and `OPTIX_PD_TOTAL_TIME_SECONDS` before the first PD search to set the cumulative attempt and time limits. The defaults are `max_rounds` (at least 1) and 86400 seconds. Failed launches consume an attempt. When cumulative search time reaches the limit, the active search stops and cleanup begins. If the five-step workflow is enabled, the earlier deadline applies. Restarts reuse the limits frozen in `pd_budget.json`.
+
 The fields of the `[agent_optimizer]` configuration section (all optional):
 
 | Parameter | Default Value | Description |
@@ -76,7 +80,7 @@ The fields of the `[agent_optimizer]` configuration section (all optional):
 | run_dir | Empty | Run directory. If left empty, it is automatically resolved to `.agent_optimizer/runs/{run_id}`. |
 | max_rounds | 32 | Maximum number of optimization rounds. The optimization terminates naturally when this number is reached. |
 | max_trials | 12 | Maximum number of trials executed per round. Excess trials are not executed. |
-| time_limit_minutes | 1440 | Time limit (minutes) for executing trials in a single round. The default is 1440. The global budget is accumulated by the agent across rounds. |
+| time_limit_minutes | 1440 | Time limit in minutes for executing trials in a single round. |
 | convergence_rounds | 6 | Number of consecutive rounds without significant improvement required to trigger convergence detection. |
 | min_rounds | 4 | Minimum number of optimization rounds to complete before convergence. |
 | min_trials | 4 | Minimum number of trials to complete before convergence. In agent mode, each round runs 1 trial, which is equivalent to `min_rounds`. The larger value takes effect. |

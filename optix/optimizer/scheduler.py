@@ -691,6 +691,7 @@ class Scheduler:
             try:
                 self.run_simulate(params, params_field)
                 time.sleep(1)
+                self._check_workflow_time()
                 logger.debug("starting benchmark subprocess")
                 self._reset_early_exit_window()
                 self.benchmark.run(tuple(self.simulate_run_info))

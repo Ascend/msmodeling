@@ -89,7 +89,6 @@ python .agents/skills/optix-assistant/scripts/export_best_config.py --run-dir <r
 
 离线测试不证明真实 KV 传输、代理路由、设备释放或性能收益。设备到位后按 RFC 执行固定布局闭环、单侧参数隔离、跨轮重分配、失败恢复、双方复测及导出复现。
 
-
 ## 五步容量辅助流程（显式启用）
 
 主干：**先跑通 → 测业务基线 → 按需少量测 P、D → 完整 PD 寻优 → 复测导出**。不要求用户提供调优经验；已有配置优先复用，建议起点与硬约束分开。原固定布局流程仍可独立使用。
@@ -149,7 +148,7 @@ python .agents/skills/optix-assistant/scripts/pd_workflow.py probe \
 `run_pd_round.py --prepare-only` 干跑，把失败挡在预检层（预检拒绝不消耗预算）。
 
 | 错误签名 | 根因 | 处置 |
-|---|---|---|
+| --- | --- | --- |
 | `Errno 2 ... pd_verification_budget.json`（trial 秒败） | 验证相缺独立预算文件 | `pd_workflow.py init-verification --run-dir <run-dir>` 生成后再跑 |
 | `Errno 2 ... best_result.json`（verification_winner） | 未先导出胜出方案 | 先 `export_best_config.py --run-dir <run-dir>` |
 | `Round N already succeeded; preserve its candidate and archived context` | 成功轮不可重跑 | 重复各占新轮次；候选 params 须与锚档案（baseline.json / best_result.json）逐字段一致 |
@@ -166,10 +165,14 @@ python .agents/skills/optix-assistant/scripts/pd_workflow.py probe \
 预算语义：实际启动失败消耗次数，启动前预检拒绝不消耗；验证预算首次执行即冻结
 （`pd_verification_budget.frozen.json`），之后改预算文件无效。
 
-任务级预算覆盖（PD 编排）：`[agent_optimizer].max_trials` 的语义是「每轮候选数」，历史上被
-PD 编排器误用作全局 trial 预算且 `pd_budget.json` 首次生成即冻结。需要改任务级预算时，用
-环境变量 `OPTIX_PD_TOTAL_MAX_TRIALS` / `OPTIX_PD_TOTAL_TIME_SECONDS` 覆盖并重建冻结文件，
-不直接手改 budget 文件。
+`[agent_optimizer].max_trials` 和 `time_limit_minutes` 分别限制每轮的候选数和执行时间。
+新 PD run 可在首次搜索前用环境变量 `OPTIX_PD_TOTAL_MAX_TRIALS` 和 `OPTIX_PD_TOTAL_TIME_SECONDS`
+设置累计搜索尝试数和累计秒数，两者都须为正整数。未设置时，累计尝试数默认等于 `max_rounds`（最小为 1），
+累计时间默认 86400 秒。实际启动的失败尝试也计数。搜索累计用时达到上限时，停止当前搜索并进入清理。
+五步容量辅助流程启用时，搜索同时受两个时间预算约束，以更早到期者为准。业务基线、启动探测和独立复测使用各自的流程约束。
+
+首次搜索启动前将累计上限冻结到 `pd_budget.json`。恢复 run 时沿用已冻结的值，包括升级前创建的 run。
+显式提供不同的累计上限会被拒绝。需要不同预算时，从新 run 开始配置。
 
 ## 无手工基线时的标准起点配置（S6）
 
