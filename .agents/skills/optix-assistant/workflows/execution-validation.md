@@ -39,35 +39,37 @@ benchmark 执行、候选校验、失败分类、进程清理全部由 optix 完
    （裸 nohup 会脱离平台跟踪，崩溃时收不到通知）。启动方式按平台能力分两支：
    - 平台提供受跟踪的后台任务 API（后台任务退出时自动通知 agent）→ 优先使用，
      保留"整轮结束/崩溃"的通知来源：
+
      ```bash
      msmodeling optix -e <engine> -b <benchmark> -c <config.toml> > /tmp/optix-round-N.log 2>&1
      ```
+
    - 平台只有同步 shell 工具（部分平台的 shell 工具在调用超时时会清理整个
      进程组——裸 `nohup` 只挡 SIGHUP、挡不住进程组级 SIGKILL）→
      用 `setsid` 完全脱离会话与进程组：
+
      ```bash
      setsid msmodeling optix -e <engine> -b <benchmark> -c <config.toml> > /tmp/optix-round-N.log 2>&1 < /dev/null &
      ```
+
      代价是进程彻底脱离平台跟踪、失去退出通知，由第 2 条的等待方式兜底；
      拉起前先检查并清理上一轮可能残留的孤儿 serve 进程（`pgrep -f vllm`），
      防止残留进程占着显存，影响对下一轮结果的判断。
    optix 读取 run 目录的 `candidates.round-N.json` 执行本轮 trial，写回
    `results.round-N.json` / `progress.round-N.json`。
 2. **等待方式（强制）**：启动后是否释放控制权，按平台的事件能力分三支——
-   **先判定平台能力，再执行对应分支；无法确认时一律按分支 3 执行**（阻塞等待
-   只是不能中途交互，永远安全；错判成前两支就是无人收结果的早退事故）：
+   **先判定平台能力，再执行对应分支；仅确认后台进程启动不代表 agent 会被唤醒。**
+   无法确认退出通知能恢复当前任务时，在当前工作中持续等待或按平台能力查询，不承诺自动回调：
    - **平台有后台任务退出通知**（后台任务退出时自动回调 agent）：
-     启动后立即结束当前回复，**释放控制权**（不阻塞等待）；用户可自由发消息
+     仅当退出通知明确能唤醒当前任务时可释放控制权；用户可自由发消息
      （询问进度、查看参数、调整方向等）。
    - **平台无退出通知、但有定时唤醒**（cron/提醒类机制能再次激活 agent）：
-     用 `setsid` 启动后立即结束当前回复，并**同时**建好定时巡检任务
-     （查 optix 进程存活 + `progress.round-N.json`），靠定时唤醒兜底推进。
+     仅在平台允许且已确认定时机制可唤醒同一任务时使用；否则在当前任务持续等待或查询。
    - **两者都无**（平台工具列表里既没有受跟踪的后台任务 API，也没有
      cron/提醒类定时唤醒）：**禁止释放控制权**——此时结束回复等于没人再收
      trial 结果（一次性 headless 会话如 `opencode run` 就是这种情况，回复结束
      进程即退出）。用 `setsid` 启动后在当前回复内阻塞等待：
-     `sleep <300~600>` → 查两件事——optix 进程是否存活
-     （`pgrep -f "msmodeling opti[x]"`，字符类防自匹配）、`progress.round-N.json`
+     按平台允许的有界等待方式检查——本轮控制进程或受跟踪任务是否存活、`progress.round-N.json`
      的 `status`/`stage` 是否推进——循环直到本轮 `completed/round_done` 或
      **optix 进程消失**（未 round_done 而进程不在 = 异常退出，立即按第 3 条
      诊断，不等停滞阈值）。
@@ -75,7 +77,7 @@ benchmark 执行、候选校验、失败分类、进程清理全部由 optix 完
    - **收到 trial 完成事件 / 巡检发现 completed 计数变化 → 立即汇报该 trial**
      （模板见 `./agent.md` C3）；
    - **判定整轮结果**（退出通知、巡检发现 optix 退出、或阻塞轮询发现
-     round_done）：
+     round_done；还须确认控制进程退出、结果已完整落盘且清理已确认）：
      - 正常退出 → 读 `results.round-N.json` 汇总（`./agent.md` C5 模板）；
      - 非零退出/崩溃 → 读 `/tmp/optix-round-N.log` 按「失败分类」节
        诊断（`./agent.md` C4 模板）；
@@ -177,7 +179,7 @@ optix（agent 模式的 `strategies.py`）在 trial 失败时已调
 > 匹配，`failure.message` 分级截断、强制保留最后一行异常，并附 `evidence_line`
 > （命中的那一行）；若看到 `category="oom"` 且 trial 秒退（~18s 内、服务从未
 > 就绪），优先怀疑是 speculative-config 等启动期配置错误而非真实 OOM。
-
+>
 > **症状模式对照**：Layer 2 深挖前先对照
 > `<SKILL_ROOT>/knowledge/modeling-diagnosis/symptom-patterns.md`（D1-D9），
 > 命中即复用其诊断动作与处置规程（P1-P3，见

@@ -287,14 +287,38 @@ def verify_shutdown(plan, executor_factory):
                     raise ValueError("Invalid recorded PD process ID")
                 result = executor.run(f"kill -0 {pid}", container_exec=False, hide=True, warn=True)
                 if result.ok:
-                    raise ValueError(f"PD process is still alive: {node['label']}")
+                    state = executor.run(
+                        f"awk '/^State:/ {{print $2; exit}}' /proc/{pid}/status",
+                        container_exec=False,
+                        hide=True,
+                        warn=True,
+                    )
+                    if not state.ok or state.stdout.strip() != "Z":
+                        raise ValueError(f"PD process is still alive or state is unconfirmed: {node['label']}")
                 if "permitted" in str(getattr(result, "stderr", "")).lower():
                     raise ValueError(f"PD process absence cannot be verified: {node['label']}")
             port = int(node["port"])
             if not 1 <= port <= 65535:
                 raise ValueError("Invalid recorded PD endpoint")
+            # Port-listening probe with layered fallbacks: ss -> netstat -> /proc/net/tcp{,6}.
+            # Minimal CI/serving containers may lack iproute2 (`ss`) or ship an ss that
+            # rejects -H; net-tools' netstat prints a header row, so filter it with awk.
+            # All three paths emit only listening data lines (no headers), so an empty
+            # stdout means the port is free. A missing or broken tool exits non-zero and
+            # stays fail-closed (unconfirmed) instead of silently claiming success.
+            hex_port = f"{port:04X}"
             result = executor.run(
-                f"command -v ss >/dev/null && ss -H -ltn 'sport = :{port}'",
+                "if command -v ss >/dev/null 2>&1; then "
+                f"ss -H -ltn 'sport = :{port}'; "
+                "elif command -v netstat >/dev/null 2>&1; then "
+                "ports=$(netstat -tln 2>/dev/null) && "
+                f"printf '%s\\n' \"$ports\" | awk '$4 ~ /:{port}$/'; "
+                "else "
+                f"awk 'NR>1 && $2 ~ /:{hex_port}$/ && $4 == \"0A\"' /proc/net/tcp 2>/dev/null && "
+                "{ if [ -e /proc/net/tcp6 ]; then "
+                f"awk 'NR>1 && $2 ~ /:{hex_port}$/ && $4 == \"0A\"' /proc/net/tcp6 2>/dev/null; "
+                "fi; }; "
+                "fi",
                 container_exec=False,
                 hide=True,
                 warn=True,

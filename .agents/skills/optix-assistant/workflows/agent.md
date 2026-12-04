@@ -33,7 +33,7 @@ PD 分离场景先读 [PD 部署搜索约定](../references/pd.md)，其跨轮�
 agent 分支的详细操作拆为三个阶段文件。这里只定义文件职责；执行顺序以「每轮循环」为准。
 
 | 阶段 | 流程文件 | 覆盖内容 |
-|---|---|---|
+| --- | --- | --- |
 | Round 0 环境准备 | `./environment-preparation.md` | 环境与案例收集、方法卡核对、基础配置集中写入、上下文采集与配置检查、进入首轮优化 |
 | Round N 数据分析与候选生成 | `./data-analysis.md` | 数据读取、knowledge 路由、方向与候选生成、候选校验、轮次总结、收敛检测 |
 | Round N 执行验证 | `./execution-validation.md` | trial 执行、监控、结果回写、失败分类（Layer 1） |
@@ -71,7 +71,7 @@ best-result）；`summary.md` 等 Markdown 是由这些 JSON 生成的
 
 **Agent 进入本分支后第一条消息必须是模式选择，禁止跳过，禁止默认 autonomous。**
 
-```
+```text
 请选择寻优模式：
 
 1. 全自动 — 候选自动生成执行，每完成一个 trial 实时汇报，每轮有总结。不询问确认。
@@ -81,14 +81,20 @@ best-result）；`summary.md` 等 Markdown 是由这些 JSON 生成的
 ```
 
 **两种模式共同行为**：
+
 - 选定后全程不再问"要继续吗？""这个候选可以吗？"
 - 执行过程中每个 trial 完成实时汇报
 - 每轮有总结
 - 收敛后自动输出最终报告
 
 **两种模式区别**：
+
 - 全自动：候选生成 → 校验 → 后台执行 → 进度汇报 → 总结 → 下一轮，全自动流转
 - 交互式：候选生成后暂停，展示候选列表+每个候选的 rationale/expected_effect/risk，用户选择：1.确认执行 2.修改某个候选 3.跳过本轮
+
+全自动模式下，一轮进程退出或完成轮次汇报不等于整个任务完成。核对结果、归档、清理和剩余预算后，
+未达到终止条件则立即准备下一轮；无需对已授权范围内的常规分析和候选反复询问“是否继续”。
+清理或资源归属不明、缺少无法推断的必要信息、需要改变用户硬约束或达到既定停止条件时，说明原因并暂停。
 
 ---
 
@@ -109,7 +115,7 @@ Round 0 不建立搜索空间。配置或负载检查通过后，在 Round 1 步
 ### Round N 主循环
 
 | 步骤 | 必做内容 | 产物 / 进入条件 | 详情 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | A | 读取 `context.json`、历史 `results`、`summary` 和配置文件 | 数据输入就绪 | `./data-analysis.md`「输入」 |
 | B | 判断瓶颈；证据不足时执行 diagnosis；按 `goals → method-index → relationships → methods` 路由并读取命中方法卡；建立或更新 context.search_space（`config.toml` 已冻结，新增字段规则见 `../references/parameter-rules.md`「运行中新增字段」）并在 directions 中说明变更；生成候选并校验 | `candidates.round-N.json`（含三个分析字段与顶层 routing_review） | `./data-analysis.md`「本轮分析记录」「流程」 |
 | C | 校验候选，执行 trial，监控并实时汇报；进程退出后归档本轮 context | `progress.round-N.json`、`results.round-N.json`、`context.round-N.json` | `./execution-validation.md` |
@@ -123,35 +129,35 @@ B 步骤固定顺序：`瓶颈证据 → [必要时 diagnosis] → goals → met
 
 **启动后汇报**：
 
-```
+```text
 🚀 Round N 已启动，M 个 trial 后台执行中。
    进度文件: .agent_optimizer/runs/<run_id>/progress.round-N.json
-   我会在每个 trial 完成时实时汇报；整轮结束/崩溃也会收到通知。
+   我会按当前平台可用的跟踪方式检查进度；整轮结束后核对结果与清理。
 ```
 
-**C3：trial 完成汇报模板**
+### C3：trial 完成汇报模板
 
 每 trial 完成汇报**必须包含 TPOT / TTFT / 吞吐**（从 `progress.round-N.json` 的 `trials[].performance` 读取，全自动也汇报）：
 
-```
+```text
 📊 Round N 进度: X/M 完成
    ✅ rN-a: fitness=X | 吞吐=X tok/s | TTFT=Xms | TPOT=Xms | 成功率=X% | 耗时 Xmin
    🔄 rN-b: 运行中 (已 Xmin)
    ⏳ rN-c, rN-d: 等待中
 ```
 
-**C4：trial 失败汇报模板**
+### C4：trial 失败汇报模板
 
-```
+```text
 ❌ Round N, rN-x 失败 [category/sub_category]
    offending_params: MAX_NUM_BATCHED_TOKENS=98304, GPU_MEMORY_UTILIZATION=0.94
    建议: reduce_batch
    按同轮失败规则修复重试；达到失败上限则暂停
 ```
 
-**C5：本轮成功并完成归档后的汇报模板**
+### C5：本轮成功并完成归档后的汇报模板
 
-```
+```text
 ✅ Round N 全部完成!
    最佳: rN-x (fitness=X, throughput=X tok/s, TPOT=Xms)
    [如有失败] 失败: rN-y [category/sub_category]
@@ -218,7 +224,7 @@ B 步骤固定顺序：`瓶颈证据 → [必要时 diagnosis] → goals → met
 
 达到两次失败时报告：
 
-```
+```text
 Round N 已连续执行失败 2 次（首次执行 + 1 次重试），自动恢复已暂停。建议检查:
   - 搜索空间是否有可行解
   - config.toml 配置是否正确
