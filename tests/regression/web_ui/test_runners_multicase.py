@@ -218,36 +218,31 @@ class TestExpandCases:
         assert cases[0] == {"a": 1}
 
     def test_too_many_cases_raises(self):
-        """Line 142: cartesian product exceeding max_search_combinations raises ValueError."""
+        """Cartesian product exceeding MAX_CASES (32) raises ValueError."""
         import pytest
 
-        # 11 × 11 = 121 > max_search_combinations (100)
-        with pytest.raises(ValueError, match="too many cases.*> 100"):
+        # 6 × 6 = 36 > MAX_CASES (32)
+        with pytest.raises(ValueError, match="exceeds the hard limit"):
             expand_cases(
-                {
-                    "a": list(range(11)),
-                    "b": list(range(11)),
-                    "max-search-combinations": 100,
-                },
+                {"a": list(range(6)), "b": list(range(6))},
                 {"a": as_list, "b": as_list},
             )
 
-    def test_no_limit_without_max_search_combinations(self):
-        """Without max_search_combinations, no limit is enforced."""
-        # 11 × 11 = 121 cases — should succeed without limit
-        cases = expand_cases(
-            {"a": list(range(11)), "b": list(range(11))},
-            {"a": as_list, "b": as_list},
-        )
-        assert len(cases) == 121
+    def test_limit_always_enforced(self):
+        """MAX_CASES hard cap applies regardless of user params."""
+        # 11 × 11 = 121 > MAX_CASES (32) — always raises now
+        import pytest
+
+        with pytest.raises(ValueError, match="exceeds the hard limit"):
+            expand_cases(
+                {"a": list(range(11)), "b": list(range(11))},
+                {"a": as_list, "b": as_list},
+            )
 
     def test_limit_with_empty_fields(self):
-        """When limit is set but fields is empty, the for-loop doesn't execute.
-
-        Covers the 151->155 partial branch: limit is not None, but keys is empty.
-        """
+        """When fields is empty, keys is empty → for-loop skipped → single case."""
         cases = expand_cases(
-            {"max_search_combinations": 10},
+            {"some-param": "value"},
             {},  # empty fields → keys is empty → for-loop skipped
         )
         assert len(cases) == 1  # one case with just the original params

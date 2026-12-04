@@ -28,7 +28,7 @@ import logging
 from typing import Any, Callable
 
 from models.entities import ResultRecord
-from runners._multicase import resolve_model_id_path
+from runners._multicase import expand_cases, resolve_model_id_path
 from services.case_validation import validate_case_for_module
 
 logger = logging.getLogger(__name__)
@@ -234,43 +234,6 @@ def _parse_float_list(value: Any) -> list[float]:
         raise ValueError(f"invalid float list: {value!r}") from None
 
 
-def _expand_cases(params: dict[str, Any], *, max_cases: int | None = None) -> list[dict[str, Any]]:
-    """Expand multi-case fields into cartesian product of concrete case param dicts.
-
-    Args:
-        params: Original form params with potentially multi-value fields.
-        max_cases: Override for MAX_CASES limit.
-
-    Returns:
-        List of case param dicts, one per combination.
-    """
-    import itertools
-
-    # Build sources dict: field_id → list of values (parsed via field-specific parser)
-    sources = {}
-    for field_id, parse_fn in _MULTI_CASE_FIELDS_WITH_PARSERS:
-        parsed = parse_fn(params.get(field_id))
-        sources[field_id] = parsed if parsed else [params.get(field_id)]
-
-    # Determine the case limit: explicit arg > params > no limit
-    limit = max_cases if max_cases is not None else params.get("max-search-combinations")
-    # Cap the cartesian product incrementally so a runaway form can't fan out
-    # into thousands of sequentially-run cases.
-    if limit is not None:
-        total = 1
-        for key in _MULTI_CASE_FIELDS:
-            total *= len(sources[key])
-            if total > limit:
-                raise ValueError(f"too many cases: {total} > {limit}")
-    cases: list[dict[str, Any]] = []
-    for combo in itertools.product(*(sources[k] for k in _MULTI_CASE_FIELDS)):
-        case = dict(params)
-        for key, val in zip(_MULTI_CASE_FIELDS, combo):
-            case[key] = val
-        cases.append(case)
-    return cases
-
-
 def _run_one_case(params: dict[str, Any]) -> dict[str, Any]:
     """Run a single text-gen case; return its record dict.
 
@@ -386,7 +349,7 @@ def execute(
             # Frontend sends boolean False, but CLI expects string or None
             case_params["chrome-trace-file"] = None
 
-    cases = _expand_cases(params)
+    cases = expand_cases(params, dict(_MULTI_CASE_FIELDS_WITH_PARSERS))
 
     def _ch(cp: dict[str, Any]) -> str | None:
         return compute_case_hash("text_generate", form_schema_version, cp)

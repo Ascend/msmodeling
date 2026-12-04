@@ -32,8 +32,11 @@ from services.case_validation import validate_case_for_module
 
 FieldParser = Callable[[Any], list]
 
-#: Upper bound on cases a single job may expand into.
-MAX_CASES = 100
+#: Hard upper bound on cases a single job may expand into.
+#: Prevents any single request from materialising an unbounded cartesian product
+#: (e.g. a crafted POST /api/jobs with many multi-value fields and no
+#: max-search-combinations).  Applied server-side regardless of user input.
+MAX_CASES = 32
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -83,9 +86,9 @@ def expand_module_cases_strict(module_id: str, params: dict[str, Any]) -> list[d
         ValueError: If multi-value field is unparseable or exceeds MAX_CASES.
     """
     if module_id == "text_generate":
-        from runners.text_generate import _expand_cases
+        from runners.text_generate import _MULTI_CASE_FIELDS_WITH_PARSERS
 
-        return _expand_cases(params)
+        return expand_cases(params, dict(_MULTI_CASE_FIELDS_WITH_PARSERS))
     if module_id == "video_generate":
         from runners.video_generate import _VIDEO_MULTI_FIELDS
 
@@ -188,18 +191,18 @@ def compute_case_hash(module_id: str, version: str | None, case_params: dict[str
 def expand_cases(
     params: dict[str, Any],
     fields: dict[str, FieldParser],
-    *,
-    max_cases: int | None = None,
 ) -> list[dict[str, Any]]:
     """Expand multi-value fields into cartesian product of case param dicts.
 
     Args:
         params: Original params.
         fields: Dict mapping field_id to parser function.
-        max_cases: Override for MAX_CASES limit.
 
     Returns:
         List of case param dicts.
+
+    Raises:
+        ValueError: If the cartesian product exceeds MAX_CASES.
     """
     keys = list(fields)
     sources: dict[str, list] = {}
@@ -208,16 +211,21 @@ def expand_cases(
         # An empty/missing field collapses to a single None element (so omitted
         # fields don't fan out, and empty strings don't reach the runner).
         sources[k] = parsed if parsed else [None]
-    # Determine the case limit: explicit arg > params > no limit
-    limit = max_cases if max_cases is not None else params.get("max-search-combinations")
-    # Cap the cartesian product incrementally so a runaway form (many multi-value
-    # fields) can't fan out into thousands of sequentially-run cases.
-    if limit is not None:
-        total = 1
-        for k in keys:
-            total *= len(sources[k])
-            if total > limit:
-                raise ValueError(f"too many cases: {total} > {limit}")
+    # Hard ceiling on multi-case expansion (MAX_CASES).  Prevents any single
+    # request from materialising an unbounded cartesian product regardless of
+    # user input.  Note: ``max-search-combinations`` is a runner-internal warning
+    # threshold for ParallelRunner's TP/EP/MOE-DP/MTP search — it is NOT a
+    # multi-case expansion cap and must not be used as one.
+    limit = MAX_CASES
+    total = 1
+    for k in keys:
+        total *= len(sources[k])
+        if total > limit:
+            raise ValueError(
+                f"multi-case expansion exceeds the hard limit of {limit} cases. "
+                f"This would exhaust server memory and CPU. "
+                f"Narrow the multi-value fields and resubmit."
+            )
     cases: list[dict[str, Any]] = []
     for combo in itertools.product(*(sources[k] for k in keys)):
         case = dict(params)
