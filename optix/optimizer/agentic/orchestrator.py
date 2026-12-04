@@ -76,17 +76,14 @@ class AgentOptimizer:
         context = self._load_multihost_context()
         if getattr(self.pso.scheduler, "engine", None) == "vllm_pd":
             from .pd import validate_simulator
+            from .pd_state import resolve_search_budget
 
             context = self._load_search_space_context()
             validate_simulator(context, self.pso.scheduler.simulator)
-            context["pd_budget"] = {
-                "max_trials": self.config.max_trials,
-                "time_limit_seconds": self.config.time_limit_minutes * 60
-                if self.config.time_limit_minutes > 0
-                else None,
-            }
-            self.pso.scheduler.pd_agent_context = context
             purpose = context.get("deployment", {}).get("round_manifest", {}).get("purpose", "search")
+            if purpose == "search":
+                context["pd_budget"] = resolve_search_budget(self.run_dir, self._max_rounds)
+            self.pso.scheduler.pd_agent_context = context
             self.pso.scheduler.pd_trial_purpose = "bootstrap" if purpose == "bootstrap" else "baseline"
             self.pso.scheduler.pd_archive_root = self.run_dir / "pd_deployments"
             manifest = context.get("deployment", {}).get("round_manifest", {})

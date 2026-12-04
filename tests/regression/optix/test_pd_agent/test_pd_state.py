@@ -18,7 +18,7 @@
 import json
 import time
 import pytest
-from optix.optimizer.agentic.pd_state import check_search_budget, search_summary
+from optix.optimizer.agentic.pd_state import check_search_budget, resolve_search_budget, search_summary
 
 
 def record(root, name, **values):
@@ -49,6 +49,46 @@ def test_budget_cannot_change_after_restart(tmp_path):
     check_search_budget(tmp_path, {"max_trials": 2})
     with pytest.raises(ValueError, match="changed"):
         check_search_budget(tmp_path, {"max_trials": 3})
+
+
+def test_independent_search_budget_counts_attempts_across_rounds(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPTIX_PD_TOTAL_MAX_TRIALS", "3")
+    monkeypatch.setenv("OPTIX_PD_TOTAL_TIME_SECONDS", "300")
+    limits = resolve_search_budget(tmp_path, max_rounds=2)
+    assert limits == {"max_trials": 3, "time_limit_seconds": 300}
+    budget_path = tmp_path / "pd_budget.json"
+    assert not budget_path.exists()
+    check_search_budget(tmp_path, limits)
+    record(tmp_path, "round-1-attempt-1", round=1, outcome="failed")
+    record(tmp_path, "round-1-attempt-2", round=1)
+    assert check_search_budget(tmp_path, resolve_search_budget(tmp_path, 2))["attempts"] == 2
+    record(tmp_path, "round-2-attempt-1", round=2)
+    with pytest.raises(ValueError, match="trial budget exhausted"):
+        check_search_budget(tmp_path, resolve_search_budget(tmp_path, 2))
+
+
+def test_resuming_an_old_run_preserves_its_frozen_budget(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPTIX_PD_TOTAL_MAX_TRIALS", raising=False)
+    monkeypatch.delenv("OPTIX_PD_TOTAL_TIME_SECONDS", raising=False)
+    old_limits = {"max_trials": 2, "time_limit_seconds": 60}
+    check_search_budget(tmp_path, old_limits)
+    record(tmp_path, "existing", outcome="failed")
+    assert resolve_search_budget(tmp_path, max_rounds=8) == old_limits
+    assert check_search_budget(tmp_path, resolve_search_budget(tmp_path, 8))["attempts"] == 1
+    monkeypatch.setenv("OPTIX_PD_TOTAL_MAX_TRIALS", "4")
+    with pytest.raises(ValueError, match="changed across rounds"):
+        check_search_budget(tmp_path, resolve_search_budget(tmp_path, 8))
+    assert json.loads((tmp_path / "pd_budget.json").read_text(encoding="utf-8")) == old_limits
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [("OPTIX_PD_TOTAL_MAX_TRIALS", "0"), ("OPTIX_PD_TOTAL_TIME_SECONDS", "invalid")],
+)
+def test_invalid_pd_search_budget_override(tmp_path, monkeypatch, variable, value):
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ValueError, match=variable):
+        resolve_search_budget(tmp_path, max_rounds=3)
 
 
 def test_only_measured_layouts_cover_plan(tmp_path):
@@ -134,6 +174,135 @@ def test_active_attempt_still_consumes_workflow_time(tmp_path, monkeypatch):
     path.write_text(json.dumps(data), encoding="utf-8")
     monkeypatch.setattr(pd_state.time, "time", lambda: 100)
     assert pd_state.workflow_seconds_remaining(tmp_path, "search") == 90
+
+
+@pytest.mark.parametrize(("search_seconds", "expected"), [(60, 30), (180, 70)])
+def test_workflow_and_search_use_the_earliest_deadline(tmp_path, monkeypatch, search_seconds, expected):
+    from optix.optimizer.agentic import pd_state
+    from tests.regression.optix.test_pd_agent.test_five_step_contracts import policy
+
+    policy(tmp_path)
+    pd_state.check_workflow_budget(tmp_path, "search")
+    check_search_budget(tmp_path, {"time_limit_seconds": search_seconds})
+    record(tmp_path, "previous", started_at=40, finished_at=60, outcome="failed")
+    record(tmp_path, "active", started_at=90)
+    path = tmp_path / "pd_deployments/active/deployment.json"
+    attempt = json.loads(path.read_text(encoding="utf-8"))
+    attempt.pop("finished_at")
+    path.write_text(json.dumps(attempt), encoding="utf-8")
+    monkeypatch.setattr(pd_state.time, "time", lambda: 100)
+
+    assert pd_state.workflow_seconds_remaining(tmp_path, "search", cacheable=True) == (expected, True)
+
+
+@pytest.mark.parametrize(
+    ("expires_during", "monitor_service"),
+    [("startup", True), ("benchmark", True), ("completion", True), ("completion", False)],
+)
+def test_active_pd_search_times_out_and_cleans_up_without_workflow(
+    tmp_path, monkeypatch, expires_during, monitor_service
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import numpy as np
+    from optix.config.constant import ProcessState, Stage
+    from optix.optimizer import scheduler as module
+    from optix.optimizer.agentic import pd_state
+
+    monkeypatch.setenv("OPTIX_PD_TOTAL_TIME_SECONDS", "60")
+    monkeypatch.delenv("OPTIX_PD_TOTAL_MAX_TRIALS", raising=False)
+    check_search_budget(tmp_path, resolve_search_budget(tmp_path, max_rounds=2))
+    now = [100.0]
+    monkeypatch.setattr(module.time, "time", lambda: now[0])
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    simulator = SimpleNamespace(health=Mock(return_value=ProcessState(stage=Stage.running)), stop=Mock())
+    benchmark = SimpleNamespace(run=Mock(), health=Mock(), stop=Mock(), get_performance_index=Mock())
+    storage = Mock()
+    storage.next_case_id.return_value = "case-1"
+    scheduler = module.Scheduler(simulator, benchmark, storage, engine="vllm_pd")
+    scheduler.pd_agent_context = {}
+    scheduler.pd_archive_root = tmp_path / "pd_deployments"
+    scheduler.wait_time = 1
+    scheduler.retry_number = 1
+    archive = scheduler.pd_archive_root / "candidate-1"
+    verified = Mock(side_effect=lambda plan: plan.update(cleanup_confirmed=True))
+    monkeypatch.setattr("optix.optimizer.pd_adapter.verify_saved_shutdown", verified)
+    monkeypatch.setattr(scheduler, "update_data_field", Mock())
+    monkeypatch.setattr(scheduler, "_persist_trial_log", Mock())
+
+    def launch(*args):
+        record(
+            tmp_path,
+            archive.name,
+            started_at=100,
+            outcome="started",
+            case_id="case-1",
+            candidate_id="candidate-1",
+            archive_id=archive.name,
+            nodes=[{"role": "prefill"}],
+        )
+        path = archive / "deployment.json"
+        attempt = json.loads(path.read_text(encoding="utf-8"))
+        attempt.pop("finished_at")
+        path.write_text(json.dumps(attempt), encoding="utf-8")
+        simulator._optix_pd_launch_plan = attempt
+        simulator._optix_pd_archive = archive
+        if expires_during == "startup":
+            now[0] = 160
+            scheduler.wait_simulate()
+
+    monkeypatch.setattr(scheduler, "run_simulate", launch)
+
+    healthy = Mock(is_healthy=True)
+    monkeypatch.setattr(scheduler.service_checks, "run", Mock(return_value=healthy))
+    monkeypatch.setattr(scheduler.benchmark_checks, "run", Mock(return_value=healthy))
+    if not monitor_service:
+        monitor = scheduler.monitoring_status
+        monkeypatch.setattr(scheduler, "monitoring_status", lambda: monitor(monitor_service=False))
+
+    def benchmark_status():
+        assert now[0] < 160
+        now[0] = 160
+        stage = Stage.stop if expires_during == "completion" else Stage.running
+        return ProcessState(stage=stage)
+
+    benchmark.health.side_effect = benchmark_status
+    scheduler.run(np.array([]), ())
+    assert isinstance(scheduler.last_outcome.error_context, pd_state.WorkflowBudgetExceeded)
+    assert scheduler.last_outcome.status == module.RunStatus.FAILED
+    if expires_during == "startup":
+        benchmark.run.assert_not_called()
+        benchmark.health.assert_not_called()
+    else:
+        benchmark.run.assert_called_once()
+        benchmark.health.assert_called_once_with()
+    benchmark.get_performance_index.assert_not_called()
+
+    scheduler.save_result(fitness=float("inf"), candidate_id="candidate-1", run_dir=str(tmp_path))
+    simulator.stop.assert_called_once_with(False)
+    benchmark.stop.assert_called_once_with(False)
+    verified.assert_called_once()
+    attempt = json.loads((archive / "deployment.json").read_text(encoding="utf-8"))
+    assert attempt["outcome"] == "failed"
+    assert attempt["cleanup_confirmed"]
+    assert attempt["finished_at"] == 160
+
+
+def test_search_launch_checks_deadline_without_signal_timer(tmp_path, monkeypatch):
+    import signal
+
+    from optix.optimizer.agentic import pd_state
+
+    check_search_budget(tmp_path, {"time_limit_seconds": 60})
+    clock = [100.0]
+    monkeypatch.delattr(signal, "setitimer", raising=False)
+    monkeypatch.setattr(pd_state.time, "monotonic", lambda: clock[0])
+
+    with pytest.raises(pd_state.WorkflowBudgetExceeded):
+        with pd_state.workflow_time_limit(tmp_path, "search"):
+            clock[0] = 160.0
 
 
 def test_budget_cache_only_for_one_active_matching_attempt(tmp_path, monkeypatch):

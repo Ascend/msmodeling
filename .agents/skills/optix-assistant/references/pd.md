@@ -46,6 +46,16 @@ Round 0 使用 `collect_context.py --engine vllm --deployment pd`，其余模型
 
 `pd_deployments/<归档身份>/deployment.json` 保存启动前尝试记录及实际脚本快照；身份包含轮次、配置尝试、用途、候选、case 和服务启动重试序号，`pd_search_summary.json` 汇总覆盖、失败及重复布局。预算耗尽后汇报未覆盖布局和最佳已测方案。
 
+## 搜索预算
+
+`[agent_optimizer].max_trials` 和 `time_limit_minutes` 分别限制每轮的候选数和执行时间。
+新 PD run 可在首次搜索前通过 `OPTIX_PD_TOTAL_MAX_TRIALS` 和 `OPTIX_PD_TOTAL_TIME_SECONDS`
+设置累计搜索尝试数和秒数，两者须为正整数。默认分别为 `max_rounds`（最小为 1）和 86400 秒。
+上限冻结在 `pd_budget.json` 中。恢复旧 run 时沿用冻结值，显式提供不同的上限会被拒绝。
+
+累计时间到期后，当前搜索停止并进入清理。启用五步流程时，以更早到期的时间预算为准。
+业务基线、启动探测和独立复测使用各自的流程约束。
+
 ## 独立复测与导出
 
 预先约定至少两次基线与两次胜出配置的完整复测、独立验证预算和 median fitness 汇总口径。先执行一次 `export_best_config.py` 固定搜索胜出方案。复测候选的 params 必须完整复制原始基线或胜出 trial 的有效参数；配置生成脚本从对应归档原样重放 TOML，不重新规范化。复测仍使用相同负载及冻结配置；每次复测使用不同的新轮次，或在同轮使用不同的 `--attempt`；配置和对应清单保存在 `<run-dir>/`，不会覆盖已有文件。生成时用 `--purpose verification_baseline` 或 `--purpose verification_winner` 标注，不能将搜索中选出的成绩当作独立重复。沿用上游 trial_type 契约，diagnosis trial 不参与最佳导出，也不计入有效复测次数。

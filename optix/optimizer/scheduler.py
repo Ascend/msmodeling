@@ -632,6 +632,7 @@ class Scheduler:
                 self._handle_error(benchmark_result.error_context)
             self._check_early_exit()
             if self._benchmark_finished():
+                self._check_workflow_time()
                 return
             self._warn_if_runtime_exceeds_baseline()
             time.sleep(1)
@@ -664,6 +665,7 @@ class Scheduler:
                         )
                         raise subprocess.SubprocessError(self._simulator_failure_message())
                 if self._benchmark_finished():
+                    self._check_workflow_time()
                     return
             if isinstance(self.simulator, SupportsHealth):
                 if not isinstance(self.simulator, Simulator):
@@ -675,6 +677,7 @@ class Scheduler:
                         )
                         raise subprocess.SubprocessError(self._simulator_failure_message())
                 if self._benchmark_finished():
+                    self._check_workflow_time()
                     return
             self._warn_if_runtime_exceeds_baseline()
             time.sleep(1)
@@ -691,6 +694,7 @@ class Scheduler:
             try:
                 self.run_simulate(params, params_field)
                 time.sleep(1)
+                self._check_workflow_time()
                 logger.debug("starting benchmark subprocess")
                 self._reset_early_exit_window()
                 self.benchmark.run(tuple(self.simulate_run_info))

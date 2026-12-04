@@ -19,6 +19,7 @@
 
 from contextlib import contextmanager
 import json
+import os
 import time
 from pathlib import Path
 
@@ -97,6 +98,24 @@ def search_summary(run_dir):
         "uncovered_layouts": [t for t in targets if t not in covered],
         "coverage_complete": bool(targets) and len(covered) == len(targets),
     }
+
+
+def resolve_search_budget(run_dir, max_rounds):
+    """Resolve the PD search limits independently of per-round trial settings."""
+    path = Path(run_dir) / "pd_budget.json"
+    limits = (
+        json.loads(path.read_text(encoding="utf-8"))
+        if path.exists()
+        else {"max_trials": max_rounds, "time_limit_seconds": 24 * 60 * 60}
+    )
+    for key, variable in (
+        ("max_trials", "OPTIX_PD_TOTAL_MAX_TRIALS"),
+        ("time_limit_seconds", "OPTIX_PD_TOTAL_TIME_SECONDS"),
+    ):
+        value = os.getenv(variable)
+        if value is not None:
+            limits[key] = positive_integer(value, variable)
+    return limits
 
 
 def check_search_budget(run_dir, limits):
@@ -274,14 +293,36 @@ class WorkflowBudgetExceeded(TimeoutError):
 
 def workflow_seconds_remaining(run_dir, purpose, *, cacheable=False):
     root = Path(run_dir)
-    path = root / "pd_workflow.frozen.json"
-    if not path.exists():
+    search_limit = None
+    search_path = root / "pd_budget.json"
+    if purpose == "search" and search_path.exists():
+        search_limit = json.loads(search_path.read_text(encoding="utf-8")).get("time_limit_seconds")
+    workflow_path = root / "pd_workflow.frozen.json"
+    has_workflow = workflow_path.exists()
+    if search_limit is None and not has_workflow:
         return (None, False) if cacheable else None
-    budgets = json.loads(path.read_text(encoding="utf-8"))["budgets"]
-    records = read_attempts(root)
-    records.extend(json.loads(p.read_text(encoding="utf-8")) for p in (root / "pd_tasks").glob("*/attempt.json"))
-    now = time.time()
 
+    records = read_attempts(root)
+    now = time.time()
+    remaining = []
+    if search_limit is not None:
+        search_attempts = [r for r in records if r.get("purpose") == "search"]
+        remaining.append(search_limit - _elapsed(search_attempts, now))
+    if has_workflow:
+        records.extend(json.loads(p.read_text(encoding="utf-8")) for p in (root / "pd_tasks").glob("*/attempt.json"))
+        budgets = json.loads(workflow_path.read_text(encoding="utf-8"))["budgets"]
+        remaining.append(_five_step_seconds_remaining(budgets, records, purpose, now))
+    seconds = min(remaining)
+
+    # Cache only while exactly one recorded attempt is active. The controller
+    # lock serializes work within a run; ambiguous interrupted records fall back
+    # to the original live calculation.
+    active = [r for r in records if "finished_at" not in r and not r.get("elapsed_unknown")]
+    safe = len(active) == 1 and active[0].get("purpose") == purpose
+    return (seconds, safe) if cacheable else seconds
+
+
+def _five_step_seconds_remaining(budgets, records, purpose, now):
     def elapsed(rows):
         return _elapsed(rows, now)
 
@@ -301,18 +342,12 @@ def workflow_seconds_remaining(run_dir, purpose, *, cacheable=False):
             - budgets["verification"]["time_limit_seconds"]
             - elapsed(exploratory)
         )
-    seconds = min(remaining)
-    # Cache only while exactly one recorded attempt is active. The controller
-    # lock serializes work within a run; ambiguous interrupted records fall back
-    # to the original live calculation.
-    active = [r for r in records if "finished_at" not in r and not r.get("elapsed_unknown")]
-    safe = len(active) == 1 and active[0].get("purpose") == purpose
-    return (seconds, safe) if cacheable else seconds
+    return min(remaining)
 
 
 @contextmanager
 def workflow_time_limit(run_dir, purpose):
-    """Linux main-thread deadline; always restore the signal before outer cleanup."""
+    """Enforce the deadline during launch on platforms with a real-time signal timer."""
     seconds = workflow_seconds_remaining(run_dir, purpose)
     if seconds is None:
         yield
@@ -322,22 +357,33 @@ def workflow_time_limit(run_dir, purpose):
     import signal
     import threading
 
+    try:
+        from signal import SIGALRM, ITIMER_REAL, getitimer, setitimer
+    except ImportError:
+        # On other controllers the scheduler checks the deadline while polling;
+        # also check immediately after the synchronous launch returns.
+        deadline = time.monotonic() + seconds
+        yield
+        if time.monotonic() >= deadline:
+            raise WorkflowBudgetExceeded("PD workflow time budget exhausted; cleanup required")
+        return
+
     if threading.current_thread() is not threading.main_thread():
         raise ValueError("PD workflow tasks must execute on the controller main thread")
-    if signal.getitimer(signal.ITIMER_REAL)[0]:
+    if getitimer(ITIMER_REAL)[0]:
         raise ValueError("Cannot replace an existing controller timer")
-    previous = signal.getsignal(signal.SIGALRM)
+    previous = signal.getsignal(SIGALRM)
 
     def expired(signum, frame):
         raise WorkflowBudgetExceeded("PD workflow time budget exhausted; cleanup required")
 
-    signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
+    signal.signal(SIGALRM, expired)
+    setitimer(ITIMER_REAL, seconds)
     try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        setitimer(ITIMER_REAL, 0)
+        signal.signal(SIGALRM, previous)
 
 
 def require_phase_cleanup(run_dir):

@@ -64,6 +64,8 @@ def test_pd_search_completion_includes_current_best(tmp_path, previous_best, rou
         opt._run_rounds(completed, previous_best, [], context)
         assert strategy.call_args.kwargs["round_index"] == round_no
         assert strategy.call_count == 1
+        assert strategy.call_args.kwargs["max_trials"] == opt.config.max_trials
+        assert strategy.call_args.kwargs["time_limit_seconds"] == 60
     logger.success.assert_called_once_with("Agent optimization complete: best_fitness={}", expected_best)
     logger.error.assert_not_called()
 
@@ -90,10 +92,14 @@ def test_search_cannot_bypass_round_budget(tmp_path):
 
 
 @pytest.mark.parametrize("purpose", ["bootstrap", "search", "verification_winner"])
-def test_pd_main_flow_preserves_purpose_and_freezes_baseline(tmp_path, purpose):
+def test_pd_main_flow_preserves_purpose_and_freezes_baseline(tmp_path, purpose, monkeypatch):
     from unittest.mock import Mock
 
     opt = optimizer(tmp_path)
+    opt.config.max_rounds = 3
+    opt.config.max_trials = 1
+    monkeypatch.delenv("OPTIX_PD_TOTAL_MAX_TRIALS", raising=False)
+    monkeypatch.delenv("OPTIX_PD_TOTAL_TIME_SECONDS", raising=False)
     opt.pso.scheduler.simulator = object()
     opt.pso.target_field = []
     opt.pso.use_request_rate_calibration = False
@@ -113,7 +119,10 @@ def test_pd_main_flow_preserves_purpose_and_freezes_baseline(tmp_path, purpose):
     with patch("optix.optimizer.agentic.pd.validate_simulator") as validate:
         opt._run()
     validate.assert_called_once_with(context, opt.pso.scheduler.simulator)
-    assert context["pd_budget"] == {"max_trials": 2, "time_limit_seconds": 60}
+    if purpose == "search":
+        assert context["pd_budget"] == {"max_trials": 3, "time_limit_seconds": 86400}
+    else:
+        assert "pd_budget" not in context
     assert opt.pso.scheduler.pd_archive_root == tmp_path / "pd_deployments"
     assert identities == [{"round": 7, "candidate_id": "candidate-7" if purpose == "bootstrap" else "baseline"}]
     if purpose == "bootstrap":
