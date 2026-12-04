@@ -3,6 +3,7 @@ roots:
   - optix/
   - serving_cast/
   - tensor_cast/
+  - train_cast/
   - web_ui/
   - scripts/
   - tools/

@@ -51,7 +51,7 @@ dependencies = [
 msmodeling = "cli.main:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["tensor_cast", "serving_cast", "cli", "optix", "web_ui", "template_engine"]
+packages = ["tensor_cast", "serving_cast", "cli", "optix", "web_ui", "template_engine", "train_cast"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "optix/config.toml" = "optix/config.toml"
