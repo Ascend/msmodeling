@@ -169,8 +169,387 @@ def test_missing_config_fails_without_writing_context(tmp_path):
     assert not (run / "context.json").exists()
 
 
+def test_recollection_keeps_search_space_and_constraint_expressions(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'optimizer_strategy = "agent"\n[vllm]\n'
+        '[[vllm.target_field]]\nname="tp"\ndtype="int"\nmin=1\nmax=8\nvalue=8\nconfig_position="run"\n'
+    )
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    run = tmp_path / "run"
+    args = [
+        sys.executable,
+        str(SCRIPT),
+        "--run-dir",
+        str(run),
+        "--config-toml",
+        str(config),
+        "--engine",
+        "vllm",
+        "--world-size",
+        "8",
+        "--model-path",
+        str(model),
+        "--input-len",
+        "1024",
+        "--output-len",
+        "256",
+        "--num-requests",
+        "100",
+        "--concurrency",
+        "8",
+    ]
+    first = subprocess.run(args, capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    built = json.loads((run / "context.json").read_text())
+    built["search_space"] = {
+        "parameters": [
+            {"name": "MAX_NUM_SEQS", "config_position": "run", "dtype": "int", "min": 1, "max": 128, "default": 32},
+            {"name": "CONCURRENCY", "config_position": "env", "dtype": "int", "min": 8, "max": 8, "default": 8},
+        ],
+        "constants": [],
+    }
+    built["constraints"]["expressions"] = ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+    (run / "context.json").write_text(json.dumps(built))
+
+    second = subprocess.run(args, capture_output=True, text=True)
+    assert second.returncode == 0, second.stderr
+    recollected = json.loads((run / "context.json").read_text())
+    assert recollected["search_space"] == built["search_space"]
+    assert recollected["constraints"]["expressions"] == ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+    assert recollected["constraints"]["world_size"] == 8
+
+
+def test_recollection_with_changed_facts_requires_new_run(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'optimizer_strategy = "agent"\n[vllm]\n'
+        '[[vllm.target_field]]\nname="tp"\ndtype="int"\nmin=1\nmax=8\nvalue=8\nconfig_position="run"\n'
+    )
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    run = tmp_path / "run"
+    first = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--run-dir",
+            str(run),
+            "--config-toml",
+            str(config),
+            "--engine",
+            "vllm",
+            "--world-size",
+            "8",
+            "--model-path",
+            str(model),
+            "--input-len",
+            "1024",
+            "--output-len",
+            "256",
+            "--num-requests",
+            "100",
+            "--concurrency",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert first.returncode == 0, first.stderr
+    built = json.loads((run / "context.json").read_text())
+    built["search_space"] = {"parameters": [], "constants": []}
+    built["constraints"]["expressions"] = ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+    (run / "context.json").write_text(json.dumps(built))
+
+    changed = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--run-dir",
+            str(run),
+            "--config-toml",
+            str(config),
+            "--engine",
+            "vllm",
+            "--world-size",
+            "4",
+            "--model-path",
+            str(model),
+            "--input-len",
+            "1024",
+            "--output-len",
+            "256",
+            "--num-requests",
+            "100",
+            "--concurrency",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert changed.returncode != 0
+    assert "(hardware)" in changed.stderr
+    assert "start a separate run" in changed.stderr
+    survived = json.loads((run / "context.json").read_text())
+    assert survived["search_space"] == built["search_space"]
+    assert survived["constraints"]["expressions"] == ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+
+
+def test_recollection_with_changed_workload_keeps_search_space(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'optimizer_strategy = "agent"\n[vllm]\n'
+        '[[vllm.target_field]]\nname="tp"\ndtype="int"\nmin=1\nmax=8\nvalue=8\nconfig_position="run"\n'
+    )
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    run = tmp_path / "run"
+
+    def collect(input_len, concurrency):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--run-dir",
+                str(run),
+                "--config-toml",
+                str(config),
+                "--engine",
+                "vllm",
+                "--world-size",
+                "8",
+                "--model-path",
+                str(model),
+                "--input-len",
+                str(input_len),
+                "--output-len",
+                "256",
+                "--num-requests",
+                "100",
+                "--concurrency",
+                str(concurrency),
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    first = collect(1024, 8)
+    assert first.returncode == 0, first.stderr
+    built = json.loads((run / "context.json").read_text())
+    built["search_space"] = {
+        "parameters": [
+            {"name": "MAX_NUM_SEQS", "config_position": "run", "dtype": "int", "min": 1, "max": 128, "default": 32},
+            {"name": "CONCURRENCY", "config_position": "env", "dtype": "int", "min": 8, "max": 8, "default": 8},
+        ],
+        "constants": [],
+    }
+    built["constraints"]["expressions"] = ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+    (run / "context.json").write_text(json.dumps(built))
+
+    second = collect(2048, 8)
+    assert second.returncode == 0, second.stderr
+    recollected = json.loads((run / "context.json").read_text())
+    assert recollected["search_space"] == built["search_space"]
+    assert recollected["constraints"]["expressions"] == ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+    assert recollected["benchmark_spec"]["input_len_avg"] == 2048
+    assert recollected["benchmark_spec"]["concurrency"] == 8
+    assert "WARNING: benchmark_spec changed" in second.stderr
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ['{"run_id": "run", "sear', b"\xff\xfe\x00garbage", b"[]", '["search_space"]'],
+    ids=["truncated-json", "binary-garbage", "json-array-empty", "json-array-elem"],
+)
+def test_recollection_with_corrupted_context_requires_actionable_error(tmp_path, payload):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'optimizer_strategy = "agent"\n[vllm]\n'
+        '[[vllm.target_field]]\nname="tp"\ndtype="int"\nmin=1\nmax=8\nvalue=8\nconfig_position="run"\n'
+    )
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    run = tmp_path / "run"
+    first = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--run-dir",
+            str(run),
+            "--config-toml",
+            str(config),
+            "--engine",
+            "vllm",
+            "--world-size",
+            "8",
+            "--model-path",
+            str(model),
+            "--input-len",
+            "1024",
+            "--output-len",
+            "256",
+            "--num-requests",
+            "100",
+            "--concurrency",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert first.returncode == 0, first.stderr
+    if isinstance(payload, bytes):
+        (run / "context.json").write_bytes(payload)
+    else:
+        (run / "context.json").write_text(payload)
+
+    corrupted = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--run-dir",
+            str(run),
+            "--config-toml",
+            str(config),
+            "--engine",
+            "vllm",
+            "--world-size",
+            "8",
+            "--model-path",
+            str(model),
+            "--input-len",
+            "1024",
+            "--output-len",
+            "256",
+            "--num-requests",
+            "100",
+            "--concurrency",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert corrupted.returncode != 0
+    assert str(run / "context.json") in corrupted.stderr
+    assert "back up, repair or remove it, then re-collect" in corrupted.stderr
+    assert (run / "context.json").read_bytes() == (payload if isinstance(payload, bytes) else payload.encode())
+
+
 def test_draft_path_is_not_reclassified_as_eagle(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_config": {"speculative_model": "draft"}}))
     info = load_module()._read_model_info(tmp_path)
     assert info["speculative_model_path"] == "draft"
     assert not info["eagle_head_path"]
+
+
+def _recollection_env(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'optimizer_strategy = "agent"\n[vllm]\n'
+        '[[vllm.target_field]]\nname="tp"\ndtype="int"\nmin=1\nmax=8\nvalue=8\nconfig_position="run"\n'
+    )
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    run = tmp_path / "run"
+    return config, model, run
+
+
+def _collect_args(run, config, model, concurrency):
+    return [
+        sys.executable,
+        str(SCRIPT),
+        "--run-dir",
+        str(run),
+        "--config-toml",
+        str(config),
+        "--engine",
+        "vllm",
+        "--world-size",
+        "8",
+        "--model-path",
+        str(model),
+        "--input-len",
+        "1024",
+        "--output-len",
+        "256",
+        "--num-requests",
+        "100",
+        "--concurrency",
+        str(concurrency),
+    ]
+
+
+def _seed_space(run):
+    built = json.loads((run / "context.json").read_text())
+    built["search_space"] = {
+        "parameters": [
+            {"name": "MAX_NUM_SEQS", "config_position": "run", "dtype": "int", "min": 1, "max": 128, "default": 32},
+            {"name": "CONCURRENCY", "config_position": "env", "dtype": "int", "min": 8, "max": 8, "default": 8},
+        ],
+        "constants": [],
+    }
+    built["constraints"]["expressions"] = ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+    (run / "context.json").write_text(json.dumps(built))
+    return built
+
+
+def test_recollection_ignores_non_space_config_changes(tmp_path):
+    """hepeixian #1275: budget-only config edits must not force a new run."""
+    config, model, run = _recollection_env(tmp_path)
+    first = subprocess.run(_collect_args(run, config, model, 8), capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    built = _seed_space(run)
+
+    config.write_text(
+        'optimizer_strategy = "agent"\n\n'
+        "[agent_optimizer]\nmax_rounds = 16\n\n"
+        '[vllm]\n'
+        '[[vllm.target_field]]\nname="tp"\ndtype="int"\nmin=1\nmax=8\nvalue=8\nconfig_position="run"\n'
+    )
+    second = subprocess.run(_collect_args(run, config, model, 8), capture_output=True, text=True)
+    assert second.returncode == 0, second.stderr
+    recollected = json.loads((run / "context.json").read_text())
+    assert recollected["search_space"] == built["search_space"]
+    assert recollected["constraints"]["expressions"] == ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+    assert recollected["budgets"]["max_rounds"] == 16
+    assert recollected["search_space_sha256"] == built["search_space_sha256"]
+
+
+def test_recollection_with_changed_target_fields_requires_new_run(tmp_path):
+    """hepeixian #1275: changed space-building inputs still gate the carry-over."""
+    config, model, run = _recollection_env(tmp_path)
+    first = subprocess.run(_collect_args(run, config, model, 8), capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    built = _seed_space(run)
+
+    config.write_text(
+        'optimizer_strategy = "agent"\n[vllm]\n'
+        '[[vllm.target_field]]\nname="tp"\ndtype="int"\nmin=1\nmax=16\nvalue=8\nconfig_position="run"\n'
+    )
+    second = subprocess.run(_collect_args(run, config, model, 8), capture_output=True, text=True)
+    assert second.returncode != 0
+    assert "search_space_sha256" in second.stderr
+    assert "start a separate run" in second.stderr
+    survived = json.loads((run / "context.json").read_text())
+    assert survived["search_space"] == built["search_space"]
+    assert survived["constraints"]["expressions"] == ["MAX_NUM_SEQS * CONCURRENCY <= 1024"]
+
+
+def test_recollection_with_fixed_concurrency_conflict_requires_alignment(tmp_path):
+    """hepeixian #1275: inherited space pinned to the old concurrency must fail fast."""
+    config, model, run = _recollection_env(tmp_path)
+    first = subprocess.run(_collect_args(run, config, model, 8), capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    _seed_space(run)
+
+    second = subprocess.run(_collect_args(run, config, model, 16), capture_output=True, text=True)
+    assert second.returncode != 0
+    assert "inherited search_space conflicts with benchmark_spec" in second.stderr
+    assert "benchmark_spec.concurrency=16" in second.stderr
+    survived = json.loads((run / "context.json").read_text())
+    assert survived["benchmark_spec"]["concurrency"] == 8

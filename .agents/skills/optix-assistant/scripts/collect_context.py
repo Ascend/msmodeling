@@ -18,6 +18,8 @@
 
 import argparse
 import hashlib
+import json
+import sys
 import tomllib
 from pathlib import Path
 
@@ -26,6 +28,13 @@ from optix_assistant_common import (
     write_json,
     load_cluster_topology,
 )
+
+
+def _search_space_fingerprint(fields: list[dict]) -> str:
+    """Fingerprint of the search-space building inputs (normalized target_fields)."""
+    return hashlib.sha256(
+        json.dumps(fields, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()
 
 
 def coalesce(*values, default=None):
@@ -315,8 +324,6 @@ def main():
     pd_config = None
     deployment = {}
     if args.deployment == "pd":
-        import sys
-
         sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
         from optix.optimizer.agentic.pd import (
             configuration_fingerprint,
@@ -438,6 +445,7 @@ def main():
         "benchmark_spec": benchmark_spec,
         "benchmark_spec_confirmed": benchmark_spec_confirmed,
         "target": "",
+        "search_space_sha256": _search_space_fingerprint(parsed.get("target_fields") or []),
         "constraints": collect_constraints(world_size),
     }
     # PSO preset 通道：命中 presets 目录时写入 knowledge.vendor_preset，
@@ -475,6 +483,65 @@ def main():
     if deployment:
         context["deployment"] = deployment
     # -----------------------------------------------------------------------
+    # context.json is rewritten below, so agent-owned fields that are not part
+    # of the collected workload must be carried over explicitly: the search
+    # space established after the first collect, plus the constraint
+    # expressions that reference its parameters. Before carrying them over,
+    # require the collected facts to still match; a changed setup means the
+    # old space was built for different conditions and the run must restart.
+    # ``search_space_sha256`` fingerprints the target_field definitions that build
+    # the space: unchanged definitions mean the inherited space is safe, while
+    # unrelated config edits (budgets, comments) no longer force a new run.
+    previous_path = Path(args.run_dir) / "context.json"
+    if previous_path.exists():
+        try:
+            previous = read_json(previous_path)
+        except ValueError as exc:
+            parser.error(
+                f"Existing {previous_path} is not valid JSON ({exc}); back up, repair or remove it, then re-collect"
+            )
+        if not isinstance(previous, dict):
+            parser.error(
+                f"Existing {previous_path} is not a JSON object (got {type(previous).__name__}); back up, repair or remove it, then re-collect"
+            )
+    else:
+        previous = {}
+    if pd_config is None and previous is not None and "search_space" in previous:
+        facts = (
+            "engine",
+            "model",
+            "model_info",
+            "hardware",
+            "deployment",
+            "search_space_sha256",
+        )
+        changed = [key for key in facts if previous.get(key) != context.get(key)]
+        if changed:
+            parser.error(
+                f"Collected facts differ from the existing search space ({', '.join(changed)}); start a separate run"
+            )
+        if previous.get("benchmark_spec") != context.get("benchmark_spec"):
+            print(
+                "WARNING: benchmark_spec changed; keeping the existing search space and constraint expressions",
+                file=sys.stderr,
+            )
+        context["search_space"] = previous["search_space"]
+        context["constraints"]["expressions"] = (previous.get("constraints") or {}).get("expressions", [])
+        fixed_concurrency = (context.get("benchmark_spec") or {}).get("concurrency")
+        if (
+            context.get("benchmark_spec_confirmed")
+            and isinstance(fixed_concurrency, int)
+            and not isinstance(fixed_concurrency, bool)
+        ):
+            from check_search_space import check_fixed_concurrency
+
+            space = context["search_space"] if isinstance(context["search_space"], dict) else {}
+            conflicts = check_fixed_concurrency(space.get("parameters") or [], fixed_concurrency, value_key="default")
+            if conflicts:
+                parser.error(
+                    "inherited search_space conflicts with benchmark_spec (fixed concurrency); "
+                    "update the search space or start a separate run: " + "; ".join(conflicts)
+                )
     if pd_config is not None:
         experiment_path = Path(args.run_dir) / "pd_experiment.json"
         if experiment_path.exists():
@@ -485,15 +552,12 @@ def main():
             for key in ("model", "benchmark", "benchmark_spec", "model_info"):
                 if context.get(key) != original.get(key):
                     parser.error(f"PD {key} differs from the experiment; start a separate run")
-            previous_path = Path(args.run_dir) / "context.json"
-            if previous_path.exists():
-                previous = read_json(previous_path)
-                for key in ("search_space", "target"):
-                    if key in previous:
-                        context[key] = previous[key]
-                replay_space = deployment.get("round_manifest", {}).get("replay_search_space")
-                if replay_space is not None:
-                    context["search_space"] = replay_space
+            for key in ("search_space", "target"):
+                if key in previous:
+                    context[key] = previous[key]
+            replay_space = deployment.get("round_manifest", {}).get("replay_search_space")
+            if replay_space is not None:
+                context["search_space"] = replay_space
         else:
             write_json(experiment_path, context)
     write_json(Path(args.run_dir) / "context.json", context)
