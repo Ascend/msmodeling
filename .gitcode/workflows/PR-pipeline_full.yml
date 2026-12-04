@@ -21,6 +21,14 @@ env:
   MSMODELING_TEST_WEIGHTS_PRUNE: 1
   MSMODELING_TEST_MAP_PATH: '/test_map.json'
 
+permissions:
+  project: read
+  repository: read
+  id-token: write
+  pr: write
+  note: write
+  action: read
+
 stages:
   stage_0:
     name: CodeCheck
