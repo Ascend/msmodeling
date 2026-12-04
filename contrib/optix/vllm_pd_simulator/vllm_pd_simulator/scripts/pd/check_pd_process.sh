@@ -61,9 +61,23 @@ esac
 # 自排除模式（适配昇腾仓文件名 check_pd_process.sh / stop_pd_process.sh；逻辑与 SACT 统一版一致）
 EXCLUDE_PATTERN='simulator|optimizer|stop_pd_process|check_pd_process'
 
+# Only a positively identified zombie is treated as no longer running.  An
+# unreadable or vanished status is left to the existing process checks.
+_is_zombie() {
+    local state
+    state=$(awk '/^State:/ {print $2; exit}' "/proc/$1/status" 2>/dev/null) || return 1
+    [ "$state" = Z ]
+}
+
 # 属 vllm/proxy 目标（按模式，mix 无 proxy）？（排除 simulator/optimizer/check/stop 自身）：0=是
 _is_target() {
-    local cmd; cmd=$(ps -p "$1" -o args= 2>/dev/null) || return 1
+    _is_zombie "$1" && return 1
+    local cmd
+    # 非 zombie 进程的 /proc/<pid>/cmdline 必非空：优先直读，ps 仅作回退。
+    # 精简 CI 容器可能无 procps（ps 缺失或 -o args= 不支持），ps 失败会在这里静默
+    # return 1，使 --gpus/--port 路径把存活目标漏报成 [OK]（exit 0）且无任何 WARN。
+    cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || cmd=""
+    [ -z "$cmd" ] && cmd=$(ps -p "$1" -o args= 2>/dev/null) || true
     [ -z "$cmd" ] && return 1
     echo "$cmd" | grep -qiE "$EXCLUDE_PATTERN" && return 1
     echo "$cmd" | grep -qiE "$PROCESS_PATTERN"
@@ -115,6 +129,10 @@ _port_pids() {
 if [ $# -ge 1 ] && [[ "$1" != --* ]]; then
     pid="$1"
     if [[ "$pid" =~ ^[0-9]+$ ]]; then
+        if _is_zombie "$pid"; then
+            echo "[DEAD] process $pid is a zombie"
+            exit 1
+        fi
         if kill -0 "$pid" 2>/dev/null; then
             echo "[OK] process $pid is alive"
             exit 0

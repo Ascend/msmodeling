@@ -107,6 +107,34 @@ def test_shutdown_requires_both_pid_and_endpoint_absence():
 
 
 @pytest.mark.parametrize(
+    "state_ok, state, port_output, succeeds",
+    [
+        (True, "Z\n", "", True),
+        (True, "Z\n", "LISTEN", False),
+        (True, "S\n", "", False),
+        (True, "", "", False),
+        (False, "", "", False),
+    ],
+)
+def test_shutdown_distinguishes_zombies_and_still_checks_ports(state_ok, state, port_output, succeeds):
+    plan, _, _ = snapshot()
+    plan["nodes"] = plan["nodes"][:1]
+    executor = MagicMock()
+    executor.run.side_effect = [
+        SimpleNamespace(ok=True, stdout="", stderr=""),
+        SimpleNamespace(ok=state_ok, stdout=state, stderr=""),
+        SimpleNamespace(ok=True, stdout=port_output, stderr=""),
+    ]
+    if succeeds:
+        verify_shutdown(plan, lambda node: executor)
+    else:
+        with pytest.raises(ValueError):
+            verify_shutdown(plan, lambda node: executor)
+    assert plan["cleanup_confirmed"] is succeeds
+    executor.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
     "pid_ok, port_ok, port_output", [(True, True, ""), (False, False, ""), (False, True, "LISTEN")]
 )
 def test_shutdown_failure_never_claims_cleanup(pid_ok, port_ok, port_output):
@@ -116,6 +144,114 @@ def test_shutdown_failure_never_claims_cleanup(pid_ok, port_ok, port_output):
     with pytest.raises(ValueError):
         verify_shutdown(plan, lambda node: executor)
     assert not plan.get("cleanup_confirmed")
+
+
+def test_verify_shutdown_probe_command_interpolates_port():
+    """端口探测命令必须插值真实端口：ss/netstat 分支用十进制、/proc 分支用大写 hex。
+
+    若 f-string 回退成普通字符串，命令文本会携带字面量 ``{port}``/``{hex_port}``，
+    探测恒为空输出，verify_shutdown 会把仍在监听的端口判为已关闭。
+    """
+    plan, _, _ = snapshot()
+    plan["nodes"] = plan["nodes"][:1]
+    executor = MagicMock()
+    executor.run.side_effect = [
+        SimpleNamespace(ok=True, stdout="", stderr=""),
+        SimpleNamespace(ok=True, stdout="Z\n", stderr=""),
+        SimpleNamespace(ok=True, stdout="", stderr=""),
+    ]
+    verify_shutdown(plan, lambda node: executor)
+    probe_cmd = executor.run.call_args_list[2][0][0]
+    assert ":18080" in probe_cmd  # ss / netstat branches interpolate the real port
+    assert ":46A0" in probe_cmd  # /proc branch scans the hex local port
+    assert "{port}" not in probe_cmd  # f-string placeholder must never leak
+    assert "{hex_port}" not in probe_cmd
+
+
+@pytest.mark.parametrize(
+    "netstat_exit, netstat_output, confirmed",
+    [
+        (1, "", False),
+        (0, "tcp 0 0 0.0.0.0:18080 0.0.0.0:* LISTEN", False),
+        (0, "tcp 0 0 0.0.0.0:12345 0.0.0.0:* LISTEN", True),
+    ],
+)
+def test_shutdown_netstat_probe_propagates_failures(tmp_path, netstat_exit, netstat_output, confirmed):
+    import os
+    import shutil
+    import subprocess
+
+    if os.name != "posix" or not shutil.which("awk"):
+        pytest.skip("requires a POSIX shell and awk")
+    (tmp_path / "awk").symlink_to(shutil.which("awk"))
+    netstat = tmp_path / "netstat"
+    netstat.write_text(f"#!/bin/sh\nprintf '%s\\n' '{netstat_output}'\nexit {netstat_exit}\n")
+    netstat.chmod(0o755)
+
+    plan, _, _ = snapshot()
+    plan["nodes"] = plan["nodes"][:1]
+    executor = MagicMock()
+
+    def run(command, **kwargs):
+        if command.startswith("kill -0"):
+            return SimpleNamespace(ok=False, stdout="", stderr="")
+        result = subprocess.run(
+            command, shell=True, capture_output=True, text=True, env={**os.environ, "PATH": str(tmp_path)}
+        )
+        return SimpleNamespace(ok=result.returncode == 0, stdout=result.stdout, stderr=result.stderr)
+
+    executor.run.side_effect = run
+    if confirmed:
+        verify_shutdown(plan, lambda node: executor)
+    else:
+        with pytest.raises(ValueError, match="endpoint shutdown is unconfirmed"):
+            verify_shutdown(plan, lambda node: executor)
+    assert plan["cleanup_confirmed"] is confirmed
+
+
+@pytest.mark.parametrize(
+    "tcp_exists, tcp6_content, confirmed",
+    [
+        (True, None, True),
+        (True, "0: 00000000:46A0 00000000:0000 0A\n", False),
+        (False, None, False),
+    ],
+)
+def test_shutdown_proc_probe_handles_missing_ipv6(tmp_path, tcp_exists, tcp6_content, confirmed):
+    import os
+    import shutil
+    import subprocess
+
+    if os.name != "posix" or not shutil.which("awk"):
+        pytest.skip("requires a POSIX shell and awk")
+    (tmp_path / "awk").symlink_to(shutil.which("awk"))
+    tcp = tmp_path / "tcp"
+    tcp6 = tmp_path / "tcp6"
+    if tcp_exists:
+        tcp.write_text("header\n")
+    if tcp6_content is not None:
+        tcp6.write_text("header\n" + tcp6_content)
+
+    plan, _, _ = snapshot()
+    plan["nodes"] = plan["nodes"][:1]
+    executor = MagicMock()
+
+    def run(command, **kwargs):
+        if command.startswith("kill -0"):
+            return SimpleNamespace(ok=False, stdout="", stderr="")
+        command = command.replace("/proc/net/tcp6", str(tcp6)).replace("/proc/net/tcp", str(tcp))
+        result = subprocess.run(
+            command, shell=True, capture_output=True, text=True, env={**os.environ, "PATH": str(tmp_path)}
+        )
+        return SimpleNamespace(ok=result.returncode == 0, stdout=result.stdout, stderr=result.stderr)
+
+    executor.run.side_effect = run
+    if confirmed:
+        verify_shutdown(plan, lambda node: executor)
+    else:
+        with pytest.raises(ValueError, match="endpoint shutdown is unconfirmed"):
+            verify_shutdown(plan, lambda node: executor)
+    assert plan["cleanup_confirmed"] is confirmed
 
 
 def test_cli_pd_export_excludes_diagnosis_and_repetitions_and_writes_best(tmp_path):
