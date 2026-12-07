@@ -74,7 +74,7 @@ def test_topology_still_checks_hardware(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "engine,expected",
     [
-        ("vllm", ["baseline", "pin", "context", "rounds"]),
+        ("vllm", ["context", "baseline", "pin", "rounds"]),
         ("multihost_infer", ["context", "validate", "baseline", "pin", "rounds"]),
     ],
 )

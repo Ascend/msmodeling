@@ -91,6 +91,10 @@ class AgentOptimizer:
                 "round": manifest.get("round", 0),
                 "candidate_id": manifest.get("candidate_id", "bootstrap") if purpose == "bootstrap" else "baseline",
             }
+        # Search space is a precondition: validate it before paying for a full
+        # baseline deployment instead of after it.
+        if context is None:
+            context = self._load_search_space_context()
         self._ensure_baseline()
         if getattr(self.pso.scheduler, "pd_trial_purpose", None) == "bootstrap":
             return
@@ -112,8 +116,6 @@ class AgentOptimizer:
             self.pso.scheduler.pd_trial_purpose = (
                 context.get("deployment", {}).get("round_manifest", {}).get("purpose", "search")
             )
-        if context is None:
-            context = self._load_search_space_context()
         self._run_rounds(completed_rounds, global_best_fitness, fixed_target, context)
 
     def _load_multihost_context(self) -> dict | None:

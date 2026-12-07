@@ -224,6 +224,37 @@ def test_pd_single_round_success_reports_final_status(tmp_path, monkeypatch):
     assert results['trials'][0]['fitness'] == 1.0
 
 
+def test_run_aborts_before_baseline_when_search_space_missing(tmp_path):
+    """ISSUE-031: standalone runs must fail fast before paying for a baseline deployment."""
+    pso = SimpleNamespace(
+        default_res=None,
+        default_fitness=float('inf'),
+        scheduler=SimpleNamespace(engine='vllm', simulate_run_info=[]),
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    with pytest.raises(ValueError, match='Search-space context not found'):
+        optimizer._run()
+
+    assert not (tmp_path / 'baseline.json').exists()
+
+
+def test_run_aborts_before_baseline_when_search_space_section_missing(tmp_path):
+    """ISSUE-031: a context.json without search_space must abort before baseline too."""
+    (tmp_path / 'context.json').write_text(json.dumps({'model': 'qwen'}), encoding='utf-8')
+    pso = SimpleNamespace(
+        default_res=None,
+        default_fitness=float('inf'),
+        scheduler=SimpleNamespace(engine='vllm', simulate_run_info=[]),
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="has no 'search_space' section"):
+        optimizer._run()
+
+    assert not (tmp_path / 'baseline.json').exists()
+
+
 def test_pd_single_round_failure_still_reports_no_trials(tmp_path, monkeypatch):
     """PD 单轮全失败时，必须保留 no successful trials 的正确失败语义（ISSUE-012）。"""
     evaluator, agent_config, fields, context = _pd_single_round_setup(tmp_path, monkeypatch, best_fitness=float('inf'))
