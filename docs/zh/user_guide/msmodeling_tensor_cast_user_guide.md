@@ -11,6 +11,7 @@
 | 3. 运行视频生成模型仿真 | [2.3 快速入门：视频生成](#23-快速入门视频生成) |
 | 4. 运行图像生成模型仿真 | [2.5 快速入门：图像生成](#25-快速入门图像生成) |
 | 5. 查看或自定义硬件设备画像 | [3 支持的设备与自定义设备](#3-支持的设备与自定义设备) |
+| 6. 导出 Excel 并调整 Roofline 算子利用率 | [导出和覆盖 Roofline 算子利用率](#导出和覆盖-roofline-算子利用率) |
 
 ## 1 简介
 
@@ -307,7 +308,8 @@ usage: text_generate.py [-h]
                         [--quantize-lmhead] [--mxfp4-group-size mxfp4_GROUP_SIZE]
                         [--quantize-attention-action {DISABLED,INT8,FP8,HIF8}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
-                        [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE] [--tp-size TP_SIZE]
+                        [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
+                        [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--tp-size TP_SIZE]
                         [--dp-size DP_SIZE] [--ep-size EP_SIZE] [--o-proj-tp-size O_PROJ_TP_SIZE]
                         [--o-proj-dp-size O_PROJ_DP_SIZE] [--mlp-tp-size MLP_TP_SIZE] [--mlp-dp-size MLP_DP_SIZE]
                         [--lmhead-tp-size LMHEAD_TP_SIZE] [--lmhead-dp-size LMHEAD_DP_SIZE]
@@ -362,6 +364,8 @@ Run a simulated LLM inference pass and dump the perf result.
 | --dump-op-bound-results | Debugging Options | 可选 | 在结果表中输出算子级 memory、communication、MMA、GP bound 比例。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
 | --chrome-trace-file | Debugging Options | 可选 | 指定 Chrome trace 输出路径，用于导出性能时间线。<br>1. 类型：Str。<br>2. 取值范围：文件路径。<br>3. 默认值：`None`。 |
 | --num-hidden-layers-override | Debugging Options | 可选 | 覆盖模型 hidden layers 数量，仅用于调试。<br>1. 类型：Int。<br>2. 取值范围：非负整数。<br>3. 默认值：`0`。 |
+| --op-efficiency-profile | Debugging Options | 可选 | 导入已有的 `.xlsx` 工作簿，应用其中的计算、HBM 和通信利用率覆盖值后重算。默认不导入。适用于 `analytic`，省略 `--performance-model` 时默认使用 `analytic`。 |
+| --export-op-efficiency | Debugging Options | 可选 | 将本次 `analytic` 仿真涉及的算子、利用率和耗时导出为 `.xlsx`。默认不导出。 |
 | --tp-size | Parallelism Options | 可选 | 指定全模型 tensor parallel 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
 | --dp-size | Parallelism Options | 可选 | 指定全模型 data parallel 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`None`。 |
 | --ep-size | Parallelism Options | 可选 | 指定 experts 的 expert parallel 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
@@ -403,6 +407,15 @@ A5 的 `W4A8_MXFP` 使用 MXFP4 权重、动态 MXFP8 E4M3 激活，两侧每 32
 对于 VL 模型，可同时设置 `--image-batch-size`、`--image-height` 和 `--image-width` 来描述输入图像数量与分辨率；纯文本模型可省略这些参数。
 
 运行 `python -m cli.inference.text_generate --help` 查看详情。
+
+#### 导出和覆盖 Roofline 算子利用率
+使用 `--export-op-efficiency baseline.xlsx` 导出一次 `analytic` 运行。编辑代表层或层外算子页的绿色新值，填写大于 0% 且不超过 100% 的 Excel 数字，留空沿用默认值。另存为 `tuned.xlsx`，使用相同设备和仿真参数执行：
+
+```bash
+python -m cli.inference.text_generate MODEL --device DEVICE --prefill --num-queries 8 --query-length 128 --op-efficiency-profile tuned.xlsx --export-op-efficiency tuned-result.xlsx
+```
+
+省略输出参数可只导入重算。输入和输出须为不同文件。覆盖应用于同类型、同算子序列及 shape/dtype 的各层。可移动整行，层外页须包含隐藏列 `Q:S`。零耗时算子不展示，层占位指向首个已导出的算子。首版支持通用估算、集合通信和流水传输。
 
 #### 实践案例与结果分析
 

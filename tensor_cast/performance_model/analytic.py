@@ -30,7 +30,8 @@ from .bound_analyzer import (
     UNKNOWN_BOUND,
     BoundAnalyzer,
 )
-from .op_estimator_registry import get_op_estimator
+from .op_efficiency import STAT_KEY, OpEfficiencyProfile, resolve_efficiencies
+from .op_estimator_registry import estimate_op, get_op_estimator
 from .op_invoke_info import OpInvokeInfo
 
 
@@ -82,15 +83,49 @@ class AnalyticPerformanceModel(PerformanceModel):
     TODO: add cache model to more accurately estimate the execution time.
     """
 
-    def __init__(self, device_profile: DeviceProfile):
+    def __init__(
+        self,
+        device_profile: DeviceProfile,
+        *,
+        op_efficiency_profile: OpEfficiencyProfile | None = None,
+        record_op_efficiency: bool = False,
+    ):
+        """Use device defaults or apply the supplied operator efficiency profile.
+
+        Set record_op_efficiency for a baseline export. An imported profile
+        always records which overrides were consumed for the import summary.
+        """
         super().__init__("analytic", device_profile)
         self.classifiers = [OpBoundClassifier()]
+        self.op_efficiency_profile = op_efficiency_profile
+        self.record_op_efficiency = record_op_efficiency or op_efficiency_profile is not None
 
     @override
     def process_op(self, op_invoke_info: OpInvokeInfo) -> PerformanceModel.Result:
-        op_estimator = get_op_estimator(op_invoke_info.func, self.device_profile.name)
-        result = op_estimator(op_invoke_info, self.device_profile)
-        return result
+        if not self.record_op_efficiency:
+            op_estimator = get_op_estimator(op_invoke_info.func, self.device_profile.name)
+            return op_estimator(op_invoke_info, self.device_profile)
+
+        if self.op_efficiency_profile is None:
+            context = resolve_efficiencies(self.device_profile)
+        else:
+            key = getattr(op_invoke_info, "op_efficiency_key", None)
+            context = self.op_efficiency_profile.resolve(key, self.device_profile)
+        result = estimate_op(op_invoke_info, self.device_profile, op_efficiency=context)
+        return PerformanceModel.Result(
+            result.execution_time_s, {**result.statistics, STAT_KEY: context.statistics(self.device_profile)}
+        )
+
+    @override
+    def cache_key_for(self, op_invoke_info: OpInvokeInfo):
+        cache_key = super().cache_key_for(op_invoke_info)
+        if self.op_efficiency_profile is None:
+            return cache_key
+        key = getattr(op_invoke_info, "op_efficiency_key", None)
+        overrides = self.op_efficiency_profile.overrides.get(key)
+        if overrides is None or all(value is None for value in overrides):
+            return cache_key
+        return cache_key, overrides
 
     def get_classifiers(self) -> List[PerformanceModel.OpClassifier]:
         return self.classifiers

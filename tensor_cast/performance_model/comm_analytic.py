@@ -15,7 +15,7 @@
 # -------------------------------------------------------------------------
 
 import math
-from typing import List, Tuple
+from typing import List
 
 import torch
 from overrides import override
@@ -33,9 +33,10 @@ class CommAnalyticModel(PerformanceModel):
     Analytic performance model for communication ops.
     """
 
-    def __init__(self, device_profile: DeviceProfile):
+    def __init__(self, device_profile: DeviceProfile, *, op_efficiency=None):
         super().__init__("analytic", device_profile)
         self.comm_grid = device_profile.comm_grid
+        self.op_efficiency = op_efficiency
 
     @staticmethod
     def _rank_to_coord(rank: int, grid_dims: torch.Size) -> List[int]:
@@ -97,10 +98,15 @@ class CommAnalyticModel(PerformanceModel):
 
         raise ValueError(f"No suitable interconnect topology found for communication up to dimension {diff_dim}")
 
-    def _get_bandwidth_and_latency(self, rank: int, group: List[int]) -> Tuple[float, float, int]:
+    def _get_bandwidth_and_latency(
+        self, rank: int, group: list[int], payload_bytes: int = 0
+    ) -> tuple[float, float, int]:
         topology_idx = self._get_topology_idx_for_group(group)
         topology = self.comm_grid.topologies[topology_idx]
-        effective_bandwidth = topology.bandwidth_bytes_ps * topology.comm_efficiency
+        efficiency = topology.comm_efficiency
+        if self.op_efficiency is not None:
+            efficiency = self.op_efficiency.communication_efficiency(efficiency, payload_bytes)
+        effective_bandwidth = topology.bandwidth_bytes_ps * efficiency
         if topology.type == InterconnectType.FULL_MESH:
             group_size = len(group)
             max_group_size = math.prod(self.comm_grid.grid.shape[topology_idx:])
@@ -133,9 +139,8 @@ class CommAnalyticModel(PerformanceModel):
         if num_ranks <= 1:
             return PerformanceModel.Result(execution_time_s=0.0)
 
-        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group)
-
         message_size_bytes = bytes_of_tensor(x)
+        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group, message_size_bytes)
 
         # --- Model 1: Ring Algorithm ---
         # Cost: 2*(N-1) steps. Good for bandwidth-bound (large) messages.
@@ -180,10 +185,9 @@ class CommAnalyticModel(PerformanceModel):
         if num_ranks <= 1:
             return PerformanceModel.Result(execution_time_s=0.0)
 
-        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group)
-
         # M is the size of the tensor from a single rank
         message_size_bytes = bytes_of_tensor(x)
+        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group, message_size_bytes)
 
         # --- Model 1: Ring Algorithm ---
         # Cost: (N-1) steps. Good for bandwidth-bound (large) messages.
@@ -240,8 +244,6 @@ class CommAnalyticModel(PerformanceModel):
         if rank not in group:
             raise ValueError(f"rank {rank} is not in communication group {group}")
 
-        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group)
-
         rank_in_group = group.index(rank)
         elements_per_split = x.numel() // sum(input_split_sizes)
 
@@ -252,6 +254,7 @@ class CommAnalyticModel(PerformanceModel):
         # The bottleneck depends on the larger one of the data volumes sent and received respectively.
         bottleneck_elements = max(total_elements_sent, total_elements_received)
         data_transfer_per_rank = bytes_of_elements(bottleneck_elements, x.dtype)
+        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group, data_transfer_per_rank)
 
         # --- Model 1: Pairwise Exchange Algorithm ---
         time_pairwise = (num_ranks - 1) * latency + data_transfer_per_rank / bandwidth
@@ -295,10 +298,9 @@ class CommAnalyticModel(PerformanceModel):
         if num_ranks <= 1:
             return PerformanceModel.Result(execution_time_s=0.0)
 
-        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group)
-
         # M is the total size of the input tensor before scattering.
         message_size_bytes = bytes_of_tensor(x)
+        bandwidth, latency, topology_tier = self._get_bandwidth_and_latency(rank, group, message_size_bytes)
 
         # --- Model 1: Ring Algorithm ---
         # Cost: (N-1) steps. Each step communicates a chunk of size M/N.

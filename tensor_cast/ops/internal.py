@@ -21,6 +21,12 @@ import torch
 from ..utils import register_tensor_cast_op
 
 
+@register_tensor_cast_op("_internal_op_efficiency_layer")
+def _(x: torch.Tensor, layer: str, layer_type: str, entering: bool) -> torch.Tensor:
+    """Preserve layer boundaries across lowering for operator efficiency reporting."""
+    return x.clone()
+
+
 @register_tensor_cast_op("_internal_mark_region_begin")
 def _(
     x: torch.Tensor,

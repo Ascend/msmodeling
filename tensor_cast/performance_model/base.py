@@ -29,6 +29,8 @@ class PerformanceModel(ABC):
     on a given device.
     """
 
+    record_op_efficiency = False
+
     @dataclasses.dataclass
     class Result:
         execution_time_s: float
@@ -79,6 +81,9 @@ class PerformanceModel(ABC):
     def record_cache_hit(self, op_invoke_info: OpInvokeInfo) -> None:
         """Account for an invocation whose performance result was reused."""
 
+    def cache_key_for(self, op_invoke_info: OpInvokeInfo):
+        return op_invoke_info.cache_key
+
 
 class CachingPerformanceModel(PerformanceModel):
     """
@@ -88,15 +93,20 @@ class CachingPerformanceModel(PerformanceModel):
     def __init__(self, base_model: PerformanceModel):
         super().__init__(base_model.name, base_model.device_profile)
         self._base_model = base_model
-        self._cache: Dict[str, PerformanceModel.Result] = {}
+        self.record_op_efficiency = base_model.record_op_efficiency
+        self._cache: Dict[object, PerformanceModel.Result] = {}
 
     def process_op(self, op_invoke_info: OpInvokeInfo) -> "PerformanceModel.Result":
-        if op_invoke_info.cache_key in self._cache:
+        cache_key = self.cache_key_for(op_invoke_info)
+        if cache_key in self._cache:
             self._base_model.record_cache_hit(op_invoke_info)
-            return self._cache[op_invoke_info.cache_key]
+            return self._cache[cache_key]
         result = self._base_model.process_op(op_invoke_info)
-        self._cache[op_invoke_info.cache_key] = result
+        self._cache[cache_key] = result
         return result
 
     def get_classifiers(self) -> List[PerformanceModel.OpClassifier]:
         return self._base_model.get_classifiers()
+
+    def cache_key_for(self, op_invoke_info: OpInvokeInfo):
+        return self._base_model.cache_key_for(op_invoke_info)

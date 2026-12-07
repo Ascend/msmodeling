@@ -266,7 +266,17 @@ class ModelRunner:
                     )
                 )
             elif perf_model_type == "analytic":
-                analytic_model = AnalyticPerformanceModel(device_profile)
+                profile_path = user_input.op_efficiency_profile
+                profile = None
+                if profile_path is not None:
+                    from ..performance_model.op_efficiency_workbook import load_op_efficiency_profile
+
+                    profile = load_op_efficiency_profile(profile_path, device_profile.name)
+                analytic_model = AnalyticPerformanceModel(
+                    device_profile,
+                    op_efficiency_profile=profile,
+                    record_op_efficiency=user_input.export_op_efficiency is not None,
+                )
                 perf_models.append(analytic_model)
             elif perf_model_type == "calibrated":
                 calibration_profile = getattr(user_input, "analytic_calibration_profile", None)

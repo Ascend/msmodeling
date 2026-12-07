@@ -37,6 +37,7 @@ from .performance_model.bound_analyzer import (
 from .patch_torch import patch_torch
 from .performance_model.base import CachingPerformanceModel, PerformanceModel
 from .performance_model.memory_tracker import MemoryTracker
+from .performance_model.op_efficiency import annotate_efficiency_invocations
 from .performance_model.op_invoke_info import OpInvokeInfo, Region, RegionIdentityRegistry
 
 logger = logging.getLogger(__name__)
@@ -184,9 +185,13 @@ class Runtime(TorchDispatchMode):
         perf_models: Union[PerformanceModel, List[PerformanceModel]],
         device_profile: DeviceProfile,
         memory_tracker: Optional[MemoryTracker] = None,
+        *,
+        op_efficiency_scope: str = "",
     ):
         super().__init__()
         self.perf_models = perf_models if isinstance(perf_models, (list, tuple)) else [perf_models]
+        self._record_op_efficiency = any(model.record_op_efficiency for model in self.perf_models)
+        self._op_efficiency_scope = op_efficiency_scope
         self.perf_models = [
             perf_model if isinstance(perf_model, CachingPerformanceModel) else CachingPerformanceModel(perf_model)
             for perf_model in self.perf_models
@@ -200,6 +205,7 @@ class Runtime(TorchDispatchMode):
         self.op_info_group: List[Union[OpInvokeInfo, Region]] = []
         self.event_list: List[RuntimeEvent] = []
         self._event_reference_ids: List[int] = []
+        self._efficiency_marker_aliases = {}
         self._pending_wait_stream_id: Optional[int] = None
         self._pending_wait_dependency_token_ids: List[int] = []
         self._pending_wait_memory_aliases: List[tuple[torch.Tensor, torch.Tensor]] = []
@@ -470,7 +476,9 @@ class Runtime(TorchDispatchMode):
         # MemoryTracker models tensor liveness from def-use order. Reordering by
         # simulated completion time can place a consumer before its producer and
         # incorrectly turn intermediate tensors into model inputs.
-        for event in memory_events:
+        for index, event in enumerate(memory_events):
+            for source, target, reference_id in self._efficiency_marker_aliases.get(index, ()):
+                self.memory_tracker.record_tensor_alias(source, target, reference_id)
             reference_id = event_reference_id.get(id(event), 0)
             consumed_tensor_ids = set(
                 self._extract_tensor_token_ids((event.op_invoke_info.args, event.op_invoke_info.kwargs))
@@ -502,7 +510,17 @@ class Runtime(TorchDispatchMode):
         # issue #675 was self-healing here — fresh tensors get fresh ids — but an
         # event index has no such invalidation.
         self._tag_record_events.clear()
+        self._efficiency_marker_aliases.clear()
+        marker = torch.ops.tensor_cast._internal_op_efficiency_layer.default
+        if self._record_op_efficiency:
+            invocations = annotate_efficiency_invocations(invocations, self._op_efficiency_scope)
         for op_invoke_info, reference_id in invocations:
+            if op_invoke_info.func == marker:
+                if self.memory_tracker is not None:
+                    self._efficiency_marker_aliases.setdefault(len(self.event_list), []).append(
+                        (op_invoke_info.args[0], op_invoke_info.out, reference_id)
+                    )
+                continue
             num_events_before_replay = len(self.event_list)
             self._replay_single_op(op_invoke_info)
             if len(self.event_list) > num_events_before_replay:
@@ -936,6 +954,17 @@ class Runtime(TorchDispatchMode):
 
     #: Upper bound on fixed-point rounds used to resolve forward-referenced spill waits.
     _SPILL_FIXPOINT_ROUNDS = 8
+
+    def event_timing(self, model_name: str):
+        """Return the Runtime duration and per-event (start, duration), in seconds."""
+        timeline = self._build_model_timelines()[model_name]
+        timings = [
+            (start, event.perf_results[model_name].execution_time_s if override is None else override)
+            for event, start, override in zip(
+                self.event_list, timeline["event_start_s"], timeline["event_duration_override_s"]
+            )
+        ]
+        return timeline["total_time_s"], timings
 
     def _build_model_timelines(self) -> Dict[str, Dict[str, object]]:
         timelines: Dict[str, Dict[str, object]] = {}

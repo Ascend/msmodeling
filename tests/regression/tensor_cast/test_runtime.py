@@ -22,12 +22,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 from parameterized import parameterized
+
 from tensor_cast.compilation import get_backend
 from tensor_cast.core.model_builder import build_model
+from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
 from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.device import TEST_DEVICE
 from tensor_cast.layers.parallel_linear import ColumnParallelLinear
-from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
 from tensor_cast.performance_model import _estimate_dsa_indexer_breakdown
 from tensor_cast.performance_model.analytic import AnalyticPerformanceModel, OpBoundClassifier
 from tensor_cast.performance_model.base import PerformanceModel
@@ -325,10 +326,9 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
         device_profile = TEST_DEVICE
         perf_model = AnalyticPerformanceModel(device_profile)
 
-        with self.assertRaisesRegex(RuntimeError, "stop runtime"):
-            with Runtime(perf_model, device_profile):
-                self.assertIsNot(_prims_common.dtype_to_type, original_dtype_to_type)
-                raise RuntimeError("stop runtime")
+        with self.assertRaisesRegex(RuntimeError, "stop runtime"), Runtime(perf_model, device_profile):
+            self.assertIsNot(_prims_common.dtype_to_type, original_dtype_to_type)
+            raise RuntimeError("stop runtime")
 
         self.assertIs(_prims_common.dtype_to_type, original_dtype_to_type)
 
@@ -1737,15 +1737,7 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             torch.ops.aten.sigmoid.default: 5.0,
             torch.ops.aten.tanh.default: 2.0,
         }
-        perf_model = Mock(spec=PerformanceModel)
-        perf_model.name = "fixed"
-        perf_model.device_profile = TEST_DEVICE
-        perf_model.get_classifiers.return_value = []
-
-        def _fixed_duration_process_op(op_invoke_info):
-            return PerformanceModel.Result(execution_time_s=durations_s.get(op_invoke_info.func, 0.0))
-
-        perf_model.process_op.side_effect = _fixed_duration_process_op
+        perf_model = _fixed_duration_model(durations_s)
         x = torch.randn([8, 8], device="meta")
         with Runtime(perf_model, TEST_DEVICE) as runtime, torch.no_grad():
             _ = func(x)
@@ -1763,11 +1755,7 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             torch.ops.aten.relu.default: 3.0,
             torch.ops.aten.sigmoid.default: 5.0,
         }
-        perf_model = Mock(spec=PerformanceModel)
-        perf_model.name = "fixed"
-        perf_model.device_profile = TEST_DEVICE
-        perf_model.get_classifiers.return_value = []
-        perf_model.process_op.side_effect = lambda op: PerformanceModel.Result(execution_time_s=durations_s[op.func])
+        perf_model = _fixed_duration_model(durations_s)
         x = torch.randn([8, 8], device="meta")
 
         with Runtime(perf_model, TEST_DEVICE) as runtime, torch.no_grad():
@@ -1811,15 +1799,7 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             torch.ops.aten.sigmoid.default: 5.0,
             torch.ops.aten.tanh.default: 2.0,
         }
-        perf_model = Mock(spec=PerformanceModel)
-        perf_model.name = "fixed"
-        perf_model.device_profile = TEST_DEVICE
-        perf_model.get_classifiers.return_value = []
-
-        def _fixed_duration_process_op(op_invoke_info):
-            return PerformanceModel.Result(execution_time_s=durations_s.get(op_invoke_info.func, 0.0))
-
-        perf_model.process_op.side_effect = _fixed_duration_process_op
+        perf_model = _fixed_duration_model(durations_s)
         x = torch.randn([8, 8], device="meta")
         with Runtime(perf_model, TEST_DEVICE) as runtime, torch.no_grad():
             _ = func(x)
@@ -2045,7 +2025,7 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             func(x, y)
         breakdowns = runtime.get_breakdowns()
         self.assertGreater(len(breakdowns), 0)
-        self.assertTrue(any(key.endswith("OpBound") for key in breakdowns.keys()))
+        self.assertTrue(any(key.endswith("OpBound") for key in breakdowns))
         for key, breakdown in breakdowns.items():
             if key.endswith("OpBound"):
                 self.assertGreater(breakdown["compute_bound_mma"], 0)
@@ -2068,7 +2048,7 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             func(x, y)
         breakdowns = runtime.get_breakdowns()
         self.assertGreater(len(breakdowns), 0)
-        self.assertTrue(any(key.endswith("OpBound") for key in breakdowns.keys()))
+        self.assertTrue(any(key.endswith("OpBound") for key in breakdowns))
         for key, breakdown in breakdowns.items():
             if key.endswith("OpBound"):
                 self.assertEqual(breakdown["compute_bound_mma"], 0)
@@ -2090,7 +2070,7 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             func(x)
         breakdowns = runtime.get_breakdowns()
         self.assertGreater(len(breakdowns), 0)
-        self.assertTrue(any(key.endswith("OpBound") for key in breakdowns.keys()))
+        self.assertTrue(any(key.endswith("OpBound") for key in breakdowns))
         for key, breakdown in breakdowns.items():
             if key.endswith("OpBound"):
                 self.assertEqual(breakdown["compute_bound_mma"], 0)
@@ -2209,9 +2189,10 @@ def _assert_close(value1, value2, rtol=0.01):
 
 
 def _fixed_duration_model(durations_s):
-    perf_model = Mock(spec=PerformanceModel)
+    perf_model = Mock(spec=PerformanceModel, record_op_efficiency=False)
     perf_model.name = "fixed"
     perf_model.device_profile = TEST_DEVICE
+    perf_model.cache_key_for.side_effect = lambda op: op.cache_key
     perf_model.get_classifiers.return_value = []
     perf_model.process_op.side_effect = lambda op: PerformanceModel.Result(
         execution_time_s=durations_s.get(op.func, 0.0)

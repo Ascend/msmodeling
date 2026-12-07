@@ -27,7 +27,9 @@ _op_estimator_table = {}
 logger = logging.getLogger(__name__)
 
 
-def register_op_estimator(op, device_names: Optional[Union[str, List[str]]], override: Optional[bool] = False):
+def register_op_estimator(
+    op, device_names: Optional[Union[str, List[str]]], override: Optional[bool] = False, *, supports_op_efficiency=False
+):
     if not isinstance(device_names, (list, tuple)):
         device_names = [device_names]
 
@@ -44,7 +46,7 @@ def register_op_estimator(op, device_names: Optional[Union[str, List[str]]], ove
                     )
                 else:
                     raise ValueError(f"Op {op} already registered for device {device_name}")
-            _op_estimator_table[device_name][op] = estimator
+            _op_estimator_table[device_name][op] = (estimator, supports_op_efficiency)
         return estimator
 
     return decorator
@@ -53,8 +55,20 @@ def register_op_estimator(op, device_names: Optional[Union[str, List[str]]], ove
 def get_op_estimator(
     op, device_name: Optional[str]
 ) -> Callable[[OpInvokeInfo, DeviceProfile], PerformanceModel.Result]:
+    estimator, _ = _get_estimator_entry(op, device_name)
+    return estimator
+
+
+def _get_estimator_entry(op, device_name):
     if device_name not in _op_estimator_table:
         device_name = None
     if op not in _op_estimator_table[device_name]:
         op = None
     return _op_estimator_table[device_name][op]
+
+
+def estimate_op(info, device_profile, *, op_efficiency):
+    estimator, supports_op_efficiency = _get_estimator_entry(info.func, device_profile.name)
+    if supports_op_efficiency:
+        return estimator(info, device_profile, op_efficiency=op_efficiency)
+    return estimator(info, device_profile)

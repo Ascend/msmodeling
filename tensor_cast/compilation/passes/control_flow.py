@@ -37,6 +37,7 @@ CONTROL_TARGETS = frozenset(
         torch.ops.tensor_cast._internal_record.default,
         torch.ops.tensor_cast._internal_order_barrier.default,
         torch.ops.tensor_cast._internal_mark_region_begin.default,
+        torch.ops.tensor_cast._internal_op_efficiency_layer.default,
         torch.ops.tensor_cast._internal_mark_region_end.default,
         torch.ops.tensor_cast._internal_copy_region.default,
         torch.ops.tensor_cast._internal_copy_region_v2.default,

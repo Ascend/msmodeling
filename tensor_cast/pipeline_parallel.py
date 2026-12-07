@@ -1023,6 +1023,7 @@ class StageRunner:
                 self.perf_models,
                 self.device_profile,
                 memory_tracker=memory_tracker,
+                op_efficiency_scope=f":stage:{self.stage_spec.stage_id}",
             ) as runtime,
             torch.no_grad(),
         ):
@@ -1095,6 +1096,7 @@ class PipelineCommunicator:
                 self.perf_models,
                 self.device_profile,
                 memory_tracker=memory_tracker,
+                op_efficiency_scope=f":transfer:{stage_spec.stage_id}",
             ) as runtime,
             torch.no_grad(),
         ):

@@ -179,6 +179,24 @@ EXPORT_EMPIRICAL_METRICS = Param(
     cli_help="(developer only) Export M1-M5 metrics report as JSON. Requires --performance-model profiling.",
 )
 
+OP_EFFICIENCY_PROFILE = Param(
+    name="op-efficiency-profile",
+    data_type="string",
+    default=None,
+    group="Debug",
+    cli_metavar="<FILE>",
+    cli_help="Import per-operator compute, HBM, and communication efficiencies from an .xlsx workbook. Requires analytic.",
+)
+
+EXPORT_OP_EFFICIENCY = Param(
+    name="export-op-efficiency",
+    data_type="string",
+    default=None,
+    group="Debug",
+    cli_metavar="<FILE>",
+    cli_help="Export operators and their effective Roofline efficiencies to an .xlsx workbook. Requires analytic.",
+)
+
 # Parallelism Options (14 params)
 TP_SIZE = Param(
     name="tp-size",

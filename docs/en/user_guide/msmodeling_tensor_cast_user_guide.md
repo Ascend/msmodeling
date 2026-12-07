@@ -11,6 +11,7 @@ For the complete model list and feature details, see the [Model and Feature Supp
 | 3. Run video generation model simulation | [2.3 Quick Start: Video Generation](#23-quick-start-video-generation) |
 | 4. Run image generation model simulation | [2.5 Quick Start: Image Generation](#25-quick-start-image-generation) |
 | 5. View or customize hardware device profiles | [3 Supported Devices and Custom Devices](#3-supported-devices-and-custom-devices) |
+| 6. Export Excel workbooks and tune Roofline operator efficiencies | [Export and override Roofline operator efficiencies](#export-and-override-roofline-operator-efficiencies) |
 
 ## 1 Introduction
 
@@ -311,7 +312,8 @@ usage: text_generate.py [-h]
                         [--quantize-lmhead] [--mxfp4-group-size mxfp4_GROUP_SIZE]
                         [--quantize-attention-action {DISABLED,INT8,FP8,HIF8}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
-                        [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE] [--tp-size TP_SIZE]
+                        [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
+                        [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--tp-size TP_SIZE]
                         [--dp-size DP_SIZE] [--ep-size EP_SIZE] [--o-proj-tp-size O_PROJ_TP_SIZE]
                         [--o-proj-dp-size O_PROJ_DP_SIZE] [--mlp-tp-size MLP_TP_SIZE] [--mlp-dp-size MLP_DP_SIZE]
                         [--lmhead-tp-size LMHEAD_TP_SIZE] [--lmhead-dp-size LMHEAD_DP_SIZE]
@@ -368,6 +370,8 @@ The main parameters are as follows:
 | --dump-op-bound-results              | Debugging Options | Optional | Outputs the operator-level memory, communication, MMA, and GP bound ratios in the result table.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`. |
 | --chrome-trace-file                  | Debugging Options | Optional | Specifies the Chrome trace output path for exporting the performance timeline.<br>1. Type: Str.<br>2. Value range: file path.<br>3. Default: `None`. |
 | --num-hidden-layers-override         | Debugging Options | Optional | Overrides the number of hidden layers in the model. For debugging only.<br>1. Type: Int.<br>2. Value range: non-negative integer.<br>3. Default: 0. |
+| --op-efficiency-profile              | Debugging Options | Optional | Imports an existing `.xlsx` workbook and recomputes performance using its compute, HBM, and communication efficiency overrides. Uses `analytic` by default when you omit `--performance-model`. No workbook is imported by default. |
+| --export-op-efficiency               | Debugging Options | Optional | Exports the operators, efficiencies, and durations from the current `analytic` run to an `.xlsx` workbook. No workbook is exported by default. |
 | --tp-size                            | Parallelism Options | Optional | Specifies the tensor parallel size for the entire model.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
 | --dp-size                            | Parallelism Options | Optional | Specifies the data parallel size for the entire model.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: `None`. |
 | --ep-size                            | Parallelism Options | Optional | Specifies the expert parallel size for experts.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
@@ -408,6 +412,15 @@ A5's `W4A8_MXFP` uses MXFP4 weights and dynamic MXFP8 E4M3 activations, with one
 For VL models, you can set `--image-batch-size`, `--image-height`, and `--image-width` together to describe the number and resolution of the input images. For text-only models, you can omit these parameters.
 
 Run `python -m cli.inference.text_generate --help` for details.
+
+#### Export and override Roofline operator efficiencies
+Use `--export-op-efficiency baseline.xlsx` to export an `analytic` run. Fill green override cells on representative-layer or outside-layer sheets with Excel numbers in (0%, 100%]. Leave a cell blank to use the default. Save as `tuned.xlsx` and rerun with the same device and simulation options:
+
+```bash
+python -m cli.inference.text_generate MODEL --device DEVICE --prefill --num-queries 8 --query-length 128 --op-efficiency-profile tuned.xlsx --export-op-efficiency tuned-result.xlsx
+```
+
+Omit the export option for an import-only run. Use distinct paths for input and output. Overrides apply to layers with matching type, operator sequence, shapes and dtypes. Move complete rows, including hidden columns `Q:S` on the outside-layer sheet. Zero-duration rows are omitted, and each layer placeholder points to its first exported operator. General estimation, collectives, and pipeline transfers support overrides.
 
 #### Practice Cases and Result Analysis
 

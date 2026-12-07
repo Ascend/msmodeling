@@ -209,6 +209,8 @@ class UserInputConfig:
     """Version-3 SQLite profile used to calibrate the analytic performance model."""
     analytic_calibration_stack: Optional[str] = None
     """Actual software stack for selecting a multi-stack calibration profile; a single-stack profile auto-selects."""
+    op_efficiency_profile: Optional[str] = None
+    export_op_efficiency: Optional[str] = None
 
     def __post_init__(self):
         self._normalize_model_source()
@@ -216,6 +218,10 @@ class UserInputConfig:
         self._validate_vision_parallelism()
         self._validate_language_model_only()
         self._normalize_performance_model()
+        if self.op_efficiency_profile is not None or self.export_op_efficiency is not None:
+            from ..performance_model.op_efficiency_workbook import validate_workbook_options
+
+            validate_workbook_options(self.op_efficiency_profile, self.export_op_efficiency, self.performance_model)
         self._normalize_word_embedding_tp()
         self._validate_pipeline_parallelism()
         self._normalize_draft_method()

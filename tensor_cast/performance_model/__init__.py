@@ -2883,11 +2883,17 @@ def _estimate_static_cost(
 
 
 def _estimate_default_without_static_cost(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
+    op_invoke_info: OpInvokeInfo,
+    device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     if is_view_op(op_invoke_info.func) or is_noop_self_copy_op(op_invoke_info.func, op_invoke_info.args):
         return PerformanceModel.Result(0.0)
     perf_properties = op_invoke_info.get_perf_properties()
+    compute_efficiency = (
+        device_profile.compute_efficiency if op_efficiency is None else op_efficiency.compute_efficiency
+    )
     # By default, we do not consider instruction-level parallelism when counting computation time
     mma_ops_time_s = 0
     gp_ops_time_s = 0
@@ -2895,7 +2901,7 @@ def _estimate_default_without_static_cost(
         if compute_ops.mma_ops > 0:
             device_mma_ops = _get_device_ops_for_dtype(device_profile.mma_ops, dtype)
             if device_mma_ops is not None:
-                device_mma_ops *= device_profile.compute_efficiency
+                device_mma_ops *= compute_efficiency
                 mma_ops_time_s += compute_ops.mma_ops / device_mma_ops
             else:
                 logger.warning(
@@ -2907,7 +2913,7 @@ def _estimate_default_without_static_cost(
         if compute_ops.gp_ops > 0:
             device_gp_ops = _get_device_ops_for_dtype(device_profile.gp_ops, dtype)
             if device_gp_ops is not None:
-                device_gp_ops *= device_profile.compute_efficiency
+                device_gp_ops *= compute_efficiency
                 gp_ops_time_s += compute_ops.gp_ops / device_gp_ops
             else:
                 logger.warning(
@@ -2917,11 +2923,15 @@ def _estimate_default_without_static_cost(
                     device_profile.name,
                 )
     compute_time_s = mma_ops_time_s + gp_ops_time_s
-    memory_bandwidth = device_profile.memory_bandwidth_bytes_ps * device_profile.memory_efficiency
+    memory_efficiency = device_profile.memory_efficiency if op_efficiency is None else op_efficiency.memory_efficiency
+    memory_bandwidth = device_profile.memory_bandwidth_bytes_ps * memory_efficiency
     memory_read_time_s = perf_properties.memory_read_bytes / memory_bandwidth
     memory_write_time_s = perf_properties.memory_write_bytes / memory_bandwidth
     memory_readwrite_time_s = perf_properties.memory_readwrite_bytes / memory_bandwidth
     memory_access_time_s = memory_read_time_s + memory_write_time_s + memory_readwrite_time_s
+    if op_efficiency is not None:
+        op_efficiency.compute_applied |= compute_time_s > 0
+        op_efficiency.memory_applied |= memory_access_time_s > 0
     h2d_bandwidth = device_profile.host_bandwidth_bytes_ps * device_profile.host_transfer_efficiency
     h2d_time_s = 0.0
     if perf_properties.host_to_device_bytes:
@@ -2954,8 +2964,10 @@ def _estimate_default_without_static_cost(
     return result
 
 
-def _estimate_default(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
-    result = _estimate_default_without_static_cost(op_invoke_info, device_profile)
+def _estimate_default(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
+    result = _estimate_default_without_static_cost(op_invoke_info, device_profile, op_efficiency=op_efficiency)
     if result.execution_time_s == 0:
         return result
     perf_properties = op_invoke_info.get_perf_properties()
@@ -2967,7 +2979,7 @@ def _estimate_default(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfil
     return result
 
 
-register_op_estimator(None, None)(_estimate_default)
+register_op_estimator(None, None, supports_op_efficiency=True)(_estimate_default)
 
 
 @register_op_estimator(torch.ops.tensor_cast.dynamic_quantize_symmetric.default, None)
@@ -3042,15 +3054,17 @@ def _estimate_internal_multistream_anchor(
     return PerformanceModel.Result(0.0)
 
 
-@register_op_estimator(torch.ops.tensor_cast.all_reduce.default, None)
-@register_op_estimator(torch.ops.tensor_cast.all_gather.default, None)
-@register_op_estimator(torch.ops.tensor_cast.reduce_scatter.default, None)
-@register_op_estimator(torch.ops.tensor_cast.all_to_all.default, None)
-def _estimate_collective_comm(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
+@register_op_estimator(torch.ops.tensor_cast.all_reduce.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.all_gather.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.reduce_scatter.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.all_to_all.default, None, supports_op_efficiency=True)
+def _estimate_collective_comm(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
     from .comm_analytic import CommAnalyticModel
 
-    result = _estimate_default_without_static_cost(op_invoke_info, device_profile)
-    comm_model = CommAnalyticModel(device_profile)
+    result = _estimate_default_without_static_cost(op_invoke_info, device_profile, op_efficiency=op_efficiency)
+    comm_model = CommAnalyticModel(device_profile, op_efficiency=op_efficiency)
     comm_result = comm_model.process_op(op_invoke_info)
     result.combine(comm_result)
     result.execution_time_s += device_profile.static_cost.comm_op_cost_s
@@ -3120,10 +3134,12 @@ def _get_p2p_topology_idx(device_profile: DeviceProfile, ranks: List[int]) -> in
     raise ValueError(f"No interconnect topology can cover pipeline communication dimension {diff_dim}.")
 
 
-@register_op_estimator(torch.ops.tensor_cast.pipeline_send_recv.default, None)
+@register_op_estimator(torch.ops.tensor_cast.pipeline_send_recv.default, None, supports_op_efficiency=True)
 def _estimate_pipeline_send_recv(
     op_invoke_info: OpInvokeInfo,
     device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     x = op_invoke_info.args[0]
     source_rank = int(op_invoke_info.args[1])
@@ -3133,11 +3149,14 @@ def _estimate_pipeline_send_recv(
 
     topology_idx = _get_p2p_topology_idx(device_profile, [source_rank, target_rank])
     topology = device_profile.comm_grid.topologies[topology_idx]
-    bandwidth_bytes_ps = topology.bandwidth_bytes_ps * topology.comm_efficiency
+    payload_bytes = int(bytes_of_tensor(x))
+    efficiency = topology.comm_efficiency
+    if op_efficiency is not None:
+        efficiency = op_efficiency.communication_efficiency(efficiency, payload_bytes)
+    bandwidth_bytes_ps = topology.bandwidth_bytes_ps * efficiency
     if bandwidth_bytes_ps <= 0:
         raise ValueError(f"Invalid pipeline transfer bandwidth for topology {topology_idx}: {bandwidth_bytes_ps}.")
 
-    payload_bytes = int(bytes_of_tensor(x))
     transfer_time_s = 0.0
     latency_s = 0.0
     if payload_bytes > 0:

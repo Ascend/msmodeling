@@ -20,6 +20,26 @@ from .. import config, ops  # noqa: F401
 from .utils import ModelWrapperBase
 
 
+class OpEfficiencyLayerWrapper(ModelWrapperBase):
+    def __init__(self, layer, name, layer_type):
+        super().__init__(layer)
+        self.layer_name = name
+        self.op_efficiency_layer_type = layer_type
+
+    def forward(self, *args, **kwargs):
+        mark = torch.ops.tensor_cast._internal_op_efficiency_layer
+        if args:
+            args = (mark(args[0], self.layer_name, self.op_efficiency_layer_type, True), *args[1:])
+        else:
+            kwargs["hidden_states"] = mark(
+                kwargs["hidden_states"], self.layer_name, self.op_efficiency_layer_type, True
+            )
+        result = self._inner(*args, **kwargs)
+        if isinstance(result, tuple):
+            return (mark(result[0], self.layer_name, self.op_efficiency_layer_type, False), *result[1:])
+        return mark(result, self.layer_name, self.op_efficiency_layer_type, False)
+
+
 class RegionMarkerWrapper(ModelWrapperBase):
     def __init__(
         self,

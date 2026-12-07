@@ -29,6 +29,7 @@ from .. import config
 from ..core.config_resolver import ConfigResolver
 from ..core.user_config import UserInputConfig
 from ..layers.dflash import DflashWrapper
+from ..layers.internal import CopyLayerWrapper, OpEfficiencyLayerWrapper, RegionMarkerWrapper
 from ..layers.mtp import MtpWrapper
 from ..pipeline_parallel import (
     apply_stage_boundaries,
@@ -41,12 +42,39 @@ from ..pipeline_parallel import (
 from ..transformers.custom_model_registry import (
     get_model_profile,
     get_visual,
+    get_visual_layers,
     get_vl_language_model,
 )
 from ..transformers.model import CausalLmWrapper, TransformerModel
 from ..transformers.utils import init_on_device_without_buffers
 
 logger = logging.getLogger(__name__)
+
+
+def _mark_op_efficiency_layers(model, user_input, layer_start=0):
+    if user_input.op_efficiency_profile is None and user_input.export_op_efficiency is None:
+        return
+    from ..transformers.transformations import _resolve_target_decoder_layers
+
+    groups = [("decoder", _resolve_target_decoder_layers(model), layer_start)]
+    if model.is_vl_model and not user_input.language_model_only:
+        groups.append(("vision", get_visual_layers(model), 0))
+    wrapper = model._inner
+    if isinstance(wrapper, MtpWrapper):
+        groups.append(("mtp", wrapper.mtp.layers, 0))
+    if isinstance(wrapper, DflashWrapper):
+        groups.append(("draft", wrapper.draft.layers, 0))
+    for group, layers, start in groups:
+        if layers is None:
+            continue
+        for index, layer in enumerate(layers):
+            if isinstance(layer, OpEfficiencyLayerWrapper):
+                continue
+            source = layer.representative if isinstance(layer, CopyLayerWrapper) else layer
+            if isinstance(source, RegionMarkerWrapper):
+                source = source._inner
+            layer_type = f"{group}:{type(source).__name__}"
+            layers[index] = OpEfficiencyLayerWrapper(layer, f"{group}.{start + index}", layer_type)
 
 
 def _prepare_vl_compile(model: TransformerModel) -> bool:
@@ -192,6 +220,7 @@ def _build_pipeline_model(
         ):
             stage_model = _narrow_pipeline_vl_stage_to_language_model(stage_model, stage_spec)
         apply_stage_boundaries(stage_model, stage_spec)
+        _mark_op_efficiency_layers(stage_model, user_input, stage_spec.layer_start)
         if user_input.do_compile:
             import torch
             from ..compilation import get_backend
@@ -241,6 +270,7 @@ def build_model(
         )
 
     model = TransformerModel(user_input.model_id, model_config, omitted_paths=omitted_paths)
+    _mark_op_efficiency_layers(model, user_input)
     return model if defer_compile else compile_model(model, user_input)
 
 
