@@ -574,6 +574,48 @@ def test_bailing_vl_model_patch_collects_attention_after_later_transformations()
     assert transformed_attention._extra_forward_kwargs["attention_meta"] is metadata
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_bailing_vl_pp_sp_gathers_stage_input_before_decoder(monkeypatch, tp_size):
+    from tensor_cast import config
+    from tensor_cast.parallel_group import ParallelGroup
+    from tensor_cast.transformers.builtin_model.bailing_v3_vl import _patch_bailing_v3_vl_model
+
+    model, _wrapper, decoder, _attention = _fake_vl_model_with_kda_layer()
+    model._pipeline_stage_is_first = False
+    tp_group = ParallelGroup(rank=0, rank_groups=[list(range(tp_size))], global_world_size=tp_size)
+    model.parallel_group_manager = SimpleNamespace(tp_group=tp_group)
+    monkeypatch.setattr(config.compilation.passes, "enable_sequence_parallel", True)
+    _patch_bailing_v3_vl_model(model)
+
+    inputs_embeds = torch.empty((1, 4, 16), device="meta")
+    result = decoder(inputs_embeds=inputs_embeds)
+
+    assert result["inputs_embeds"].shape == (1, 4 * tp_size, 16)
+    if tp_size == 1:
+        assert result["inputs_embeds"] is inputs_embeds
+
+
+def test_bailing_vl_pp_sp_first_stage_skips_gather(monkeypatch):
+    from tensor_cast import config
+    from tensor_cast.transformers.builtin_model.bailing_v3_vl import _patch_bailing_v3_vl_model
+
+    model, _wrapper, decoder, _attention = _fake_vl_model_with_kda_layer()
+
+    class _TPGroup:
+        def pp_sp_all_gather(self, value, dim):
+            raise AssertionError("first PP stage must not gather inputs_embeds")
+
+    model._pipeline_stage_is_first = True
+    model.parallel_group_manager = SimpleNamespace(tp_group=_TPGroup())
+    monkeypatch.setattr(config.compilation.passes, "enable_sequence_parallel", True)
+    _patch_bailing_v3_vl_model(model)
+
+    inputs_embeds = torch.empty((1, 8, 16), device="meta")
+    result = decoder(inputs_embeds=inputs_embeds)
+
+    assert result["inputs_embeds"] is inputs_embeds
+
+
 def test_bailing_vl_model_patch_strips_native_mtp_tail():
     """Internal SFT configs (e.g. ling_vl_flash_sft_rc2) declare 1 native MTP
     layer while the open Ling-3.0-flash-VL config ships 0; the VL patch must

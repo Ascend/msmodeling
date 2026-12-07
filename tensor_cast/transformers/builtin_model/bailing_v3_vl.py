@@ -41,6 +41,7 @@ import types
 import torch
 import torch.nn.functional as F
 
+from ... import config
 from ...layers import COLWISE_LINEAR, ROWWISE_LINEAR
 from ...layers.rotary_embedding import CachingMRotaryEmb
 from ..model import _EXTRA_TC_KWARGS_KEYS
@@ -546,6 +547,19 @@ def _patch_bailing_v3_vl_model(model):
             # last_hidden_state`` internally, so its backbone must keep the
             # ModelOutput contract even when CausalLmWrapper requests tuples.
             kwargs.pop("return_dict", None)
+            inputs_embeds = kwargs.get("inputs_embeds")
+            if (
+                inputs_embeds is not None
+                and config.compilation.passes.enable_sequence_parallel
+                and not getattr(model, "_pipeline_stage_is_first", True)
+            ):
+                # FlashComm keeps PP boundary tensors sequence-local.  Bailing
+                # attention expects full-token inputs, so restore the sequence
+                # before the first decoder layer on every non-first PP stage.
+                token_dim = 1 if inputs_embeds.dim() >= 3 else 0
+                kwargs["inputs_embeds"] = model.parallel_group_manager.tp_group.pp_sp_all_gather(
+                    inputs_embeds, dim=token_dim
+                )
             extra_kwargs = {key: kwargs.get(key) for key in _EXTRA_TC_KWARGS_KEYS if kwargs.get(key) is not None}
             attention_modules = getattr(self, "_bailing_v3_tc_attention_modules", None)
             if attention_modules is None:

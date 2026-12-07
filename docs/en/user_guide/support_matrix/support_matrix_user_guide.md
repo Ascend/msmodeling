@@ -29,7 +29,7 @@ This document summarizes the currently supported model types and simulation feat
 | Text models | Bailing/MiMo/MiniMax | Bailing MoE, MiMo v2 Flash, MiniMax M2.7, MiniMax M2.5, MiniMax M2, MiniMax M3 |
 | Text models | Step | Step 5 Preview |
 | Vision-language models | VL Models | DeepSeek-V4.1-Flash, Step 5 Preview, Qwen3-VL, Qwen3-VL MoE, GLM-4V, GLM-4V MoE, InternVL |
-| Vision-language models | Bailing VL | Ling-3.0-flash-VL (Bailing MoE V3 VL: structural-level simulation covering single-image and multi-image input, the M-RoPE contract, and a 27-layer ViT vision tower with an MLP-free Merger and a root-level Projector. Numerical-level M-RoPE alignment with measured data is part of a subsequent precision phase. **PP>1 is not supported yet**: the VL profile does not provide `language_module_path`. Therefore, PP candidates are skipped, which is a Phase 1 scope boundary) |
+| Vision-language models | Bailing VL | Ling-3.0-flash-VL (Bailing MoE V3 VL: structural-level simulation covering single-image and multi-image input, the M-RoPE contract, and a 27-layer ViT vision tower with an MLP-free Merger and a root-level Projector. Numerical-level M-RoPE alignment with measured data is part of a subsequent precision phase. **PP>1 supports simulation of the language path only.** Vision encoding for single-image and multi-image inputs runs with PP=1.) |
 | Image generation/editing models | Diffusers DiT image models | FLUX.1-dev, Qwen-Image-Edit |
 | Video generation models | Diffusers DiT video models | Wan, HunyuanVideo, HunyuanVideo1.5 |
 

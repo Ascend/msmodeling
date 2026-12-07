@@ -1020,6 +1020,7 @@ def test_apply_stage_boundaries_keeps_rotary_embedding():
         ),
     )
 
+    assert stage_model._pipeline_stage_is_first is False
     assert stage_model.unwrap().rotary_emb is rotary_emb
     assert isinstance(stage_model.unwrap().lm_head, PPMissingLayer)
 

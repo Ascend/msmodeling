@@ -82,7 +82,10 @@ _UNFUSED_MLA_METADATA_TARGETS = {
     torch.ops.tensor_cast.apply_rope_single.default,
     torch.ops.tensor_cast.siso_reshape_and_cache.default,
 }
-_MOE_TOPK = torch.ops.tensor_cast.moe_gating_top_k_softmax.default
+_MOE_TOPK_OPS = {
+    torch.ops.tensor_cast.moe_gating_top_k_softmax.default,
+    torch.ops.tensor_cast.moe_gating_top_k_sigmoid.default,
+}
 _INIT_ROUTING = torch.ops.tensor_cast.init_routing_v2.default
 _UNPERMUTE_TOKENS = torch.ops.tensor_cast.unpermute_tokens.default
 _AUTO_FUNCTIONALIZED_V2 = torch.ops.higher_order.auto_functionalized_v2
@@ -621,7 +624,7 @@ def _is_moe_residual_add(getitem_node):
     return (
         _first_ancestor(
             other,
-            lambda n: n.op == "call_function" and n.target in {_UNPERMUTE_TOKENS, _MOE_TOPK},
+            lambda n: n.op == "call_function" and n.target in {_UNPERMUTE_TOKENS} | _MOE_TOPK_OPS,
         )
         is not None
     )
@@ -662,7 +665,8 @@ def _dsa_attention_sinks(norm: Node) -> set[Node]:
     boundaries = (
         _SINGLE_OUTPUT_NORMS
         | _DENSE_MLA_ATTENTION_OPS
-        | {_ADD_RMS_NORM2, _ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER, _MOE_TOPK}
+        | {_ADD_RMS_NORM2, _ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER}
+        | _MOE_TOPK_OPS
     )
     while queue:
         node = queue.pop()
@@ -745,7 +749,9 @@ def _shard_mla_metadata(graph, norm, full_tokens, local_tokens, rank, rank_group
         visited.add(node)
         if node.op == "call_function" and node.target in _DSA_ATTENTION_OPS | _DENSE_MLA_ATTENTION_OPS:
             continue
-        if node.target in _SINGLE_OUTPUT_NORMS | {_ADD_RMS_NORM2, _ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER, _MOE_TOPK}:
+        if node.target in (
+            _SINGLE_OUTPUT_NORMS | {_ADD_RMS_NORM2, _ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER} | _MOE_TOPK_OPS
+        ):
             continue
         wrapped_target = node.args[0] if node.target is _AUTO_FUNCTIONALIZED_V2 and node.args else node.target
         if (
@@ -858,7 +864,7 @@ class Pattern3Rewriter:
     """
 
     def apply(self, graph):
-        if any(node.op == "call_function" and node.target is _MOE_TOPK for node in graph.nodes):
+        if any(node.op == "call_function" and node.target in _MOE_TOPK_OPS for node in graph.nodes):
             return self._apply_moe(graph)
 
         matches = self._find(graph)
@@ -1036,9 +1042,11 @@ class Pattern2Rewriter:
     """P2: all_reduce -> add_rms_norm2 with selective gather on outputs."""
 
     def apply(self, graph):
-        if any(node.op == "call_function" and node.target is _MOE_TOPK for node in graph.nodes):
+        if any(node.op == "call_function" and node.target in _MOE_TOPK_OPS for node in graph.nodes):
             return self._apply_moe(graph)
 
+        # FIXME: Handle pp_sp_all_gather in the dense matcher once a
+        # reproducible non-first, dense-only PP stage case is available.
         count = 0
         rewritten = {}
         for node in list(graph.nodes):
@@ -1074,8 +1082,38 @@ class Pattern2Rewriter:
         matches = [match for node in graph.nodes if (match := _p2_moe_match(node)) is not None]
         rewritten = {}
         for comm, comm_output, boundary, norm2, comm_input_local in matches:
+            if not comm_input_local:
+                self._rewrite_pp_sp_allgather(graph, boundary, norm2)
             self._rewrite_moe(graph, comm, comm_output, boundary, norm2, comm_input_local, rewritten)
         return len(matches)
+
+    @staticmethod
+    def _rewrite_pp_sp_allgather(graph, boundary, norm2):
+        """Move the model-annotated PP entry gather after the input norm."""
+        residual = norm2.args[1] if norm2.args[0] is boundary else norm2.args[0]
+        if not isinstance(residual, Node):
+            return
+        has_region = residual.target is _REGION_BEGIN
+        gather = residual.args[0] if has_region else residual
+        if not isinstance(gather, Node) or gather.target is not torch.ops.tensor_cast.pp_sp_all_gather.default:
+            return
+        local_input, dim, rank, rank_group = gather.args
+        norm = next(user for user in residual.users if user.target is torch.ops.tensor_cast.rms_norm.default)
+
+        # Keep the region marker on the local residual path when present.
+        if has_region:
+            residual.replace_input_with(gather, local_input)
+            residual.meta["val"] = local_input.meta["val"]
+        else:
+            norm.replace_input_with(gather, local_input)
+            norm2.replace_input_with(gather, local_input)
+            residual = local_input
+        residual.meta["tensor_cast_sp_local"] = True
+        norm.meta["val"] = local_input.meta["val"]
+        norm.meta["tensor_cast_sp_local"] = True
+        norm_gather = _insert_all_gather(graph, norm, dim, rank, rank_group)
+        norm_gather.meta = dict(gather.meta)
+        graph.erase_node(gather)
 
     @staticmethod
     def _rewrite_moe(graph, comm, comm_output, boundary, norm2, comm_input_local, rewritten):
@@ -1189,7 +1227,7 @@ class MoeLocalTokenRewriter:
 
     @staticmethod
     def _find_one(topk):
-        if topk.op != "call_function" or topk.target is not _MOE_TOPK or not topk.args:
+        if topk.op != "call_function" or topk.target not in _MOE_TOPK_OPS or not topk.args:
             return None
         logits_slice = topk.args[0]
         if not isinstance(logits_slice, Node) or logits_slice.target is not _SLICE or not logits_slice.args:
@@ -1303,17 +1341,23 @@ class MoeLocalTokenRewriter:
             MoeLocalTokenRewriter._mark_local_descendants(user, full_tokens, local_tokens)
 
         # In an expanded graph, the local MoE output is fused with the next
-        # layer's input norm.  Only the normalized output must return to the
-        # full-token attention domain; the residual output stays local for the
-        # following o_proj reduce-scatter/P2 rewrite.
+        # layer's input norm.  Repetition may instead expose a single-output
+        # norm after the replay boundary.  Restore either normalized output to
+        # the full-token attention domain; an add_rms_norm2 residual stays local
+        # for the following o_proj reduce-scatter/P2 rewrite.
         boundary_norm = _first_descendant(
-            exit_gather.args[0],
-            lambda node: node.op == "call_function" and node.target is _ADD_RMS_NORM2,
+            local_output,
+            lambda node: node.op == "call_function" and node.target in _SINGLE_OUTPUT_NORMS | {_ADD_RMS_NORM2},
             lambda node: node.op == "call_function" and node.target in {_ALL_GATHER, _REDUCE_SCATTER},
         )
         if boundary_norm is not None:
             boundary_norm.meta["tensor_cast_sp_local"] = True
             rank, rank_group = exit_gather.args[2], exit_gather.args[3]
+            if boundary_norm.target in _SINGLE_OUTPUT_NORMS:
+                gathered = _insert_all_gather(graph, boundary_norm, _shard_dim(boundary_norm), rank, rank_group)
+                gathered.meta = dict(boundary_norm.meta)
+                MoeLocalTokenRewriter._restore_full_descendants(gathered, local_tokens, full_tokens)
+                return
             for user in list(boundary_norm.users):
                 if user.op != "call_function" or user.target is not operator.getitem:
                     continue
@@ -1362,6 +1406,35 @@ class MoeLocalTokenRewriter:
                     and is_dsa_attention(user)
                 )
                 continue
+            queue.extend(node.users)
+
+    @staticmethod
+    def _restore_full_descendants(start, local_tokens=None, full_tokens=None):
+        """Restore full-token metadata and static views up to a communication boundary."""
+        queue, visited = [start], set()
+        stop_ops = {_ALL_GATHER, _ALL_REDUCE, _REDUCE_SCATTER}
+        while queue:
+            node = queue.pop()
+            if node in visited or node.op != "call_function":
+                continue
+            visited.add(node)
+            if node is not start and node.target in stop_ops:
+                continue
+            node.meta.pop("tensor_cast_sp_local", None)
+            if "val" in node.meta:
+                _set_local_token_meta(node, local_tokens, full_tokens)
+            if (
+                node.target in _VIEW_OPS
+                and len(node.args) > 1
+                and isinstance(node.args[1], (list, tuple))
+                and local_tokens is not None
+                and full_tokens is not None
+            ):
+                shape = list(node.args[1])
+                seq_dim = _shard_dim(node)
+                if seq_dim < len(shape) and shape[seq_dim] == local_tokens:
+                    shape[seq_dim] = full_tokens
+                    node.args = (node.args[0], shape, *node.args[2:])
             queue.extend(node.users)
 
 

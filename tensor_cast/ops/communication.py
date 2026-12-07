@@ -46,6 +46,7 @@ def _(x: torch.Tensor, dim: int, rank: int, rank_group: List[int]) -> torch.Tens
     return torch.empty(new_shape, dtype=x.dtype, device=x.device)
 
 
+@register_tensor_cast_op("pp_sp_all_gather")
 @register_tensor_cast_op("all_gather")
 def _(x: torch.Tensor, dim: int, rank: int, rank_group: List[int]) -> torch.Tensor:
     world_size = len(rank_group)

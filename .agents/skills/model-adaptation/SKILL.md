@@ -2,7 +2,7 @@
 name: model-adaptation
 description: Use when adapting a new HuggingFace-style model to TensorCast, including collecting the simulation command, running model_adapter doctor, producing or reviewing ModelProfile fields, adapting new operators (op declaration plus performance properties), handling patch/bug AI assistance tasks, and running run-through verification of key operator call counts. No measured profiling data is involved.
 metadata:
-  version: 2.0.0
+  version: 2.1.0
   source: local-session-analysis
 ---
 
@@ -193,6 +193,10 @@ For non-patch bugs, create a similar `BUG_FIX_INVESTIGATION` task with:
 - verification commands
 
 Human review is mandatory before adding generated code to the repo.
+
+## Optional Performance Adaptation
+
+Sequence Parallel is an optional optimization after the basic model run-through succeeds; when a request enables or debugs `enable_sequence_parallel`, SP graph rewrites, DFX shapes, PP/SP boundaries, or DSA CP interaction, read [references/sequence-parallel.md](references/sequence-parallel.md) and apply its focused validation without making SP a baseline completion requirement.
 
 ## Validation
 

@@ -442,6 +442,7 @@ def build_stage_model_config(model_config: ModelConfig, stage_spec: PipelineStag
 
 def apply_stage_boundaries(stage_model: torch.nn.Module, stage_spec: PipelineStageSpec) -> None:
     """Remove boundary modules not owned by this stage."""
+    stage_model._pipeline_stage_is_first = stage_spec.is_first
     boundary_roots = _get_stage_boundary_roots(stage_model)
     unwrapped_roots = [root for root in boundary_roots if root is not getattr(stage_model, "_inner", None)]
     if not stage_spec.is_first:

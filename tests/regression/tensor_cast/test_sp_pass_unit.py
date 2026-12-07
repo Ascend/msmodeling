@@ -31,6 +31,7 @@ from torch.fx.passes.shape_prop import ShapeProp
 from tensor_cast import config
 import tensor_cast.ops  # noqa: F401
 from tensor_cast.compilation.passes.sequence_parallel_pass import (
+    MoeLocalTokenRewriter,
     Pattern1Rewriter,
     Pattern2Rewriter,
     Pattern3Rewriter,
@@ -664,6 +665,41 @@ class Pattern2MoERewriterTestCase(unittest.TestCase):
     tensors.
     """
 
+    def test_p2_rewrites_pp_sp_allgather_after_input_norm(self):
+        graph = fx.Graph()
+        local_input = graph.placeholder("local_input")
+        weight = graph.placeholder("weight")
+        gather = graph.call_function(torch.ops.tensor_cast.pp_sp_all_gather.default, (local_input, 1, 0, RANK_GROUP))
+        residual = graph.call_function(torch.ops.tensor_cast._internal_mark_region_begin.default, (gather, 1))
+        norm = graph.call_function(torch.ops.tensor_cast.rms_norm.default, (residual, weight, EPS))
+        projection = graph.call_function(torch.ops.aten.view.default, (norm, [-1, INPUT_SHAPE[-1]]))
+        reduced = graph.call_function(torch.ops.tensor_cast.all_reduce.default, (projection, 0, RANK_GROUP))
+        restored_rank = graph.call_function(torch.ops.aten.view.default, (reduced, [1, -1, INPUT_SHAPE[-1]]))
+        norm2 = graph.call_function(torch.ops.tensor_cast.add_rms_norm2.default, (residual, restored_rank, weight, EPS))
+        out = graph.call_function(operator.getitem, (norm2, 0))
+        topk = graph.call_function(torch.ops.tensor_cast.moe_gating_top_k_softmax.default, (out, 8))
+        graph.output(topk)
+        for node in (gather, residual, norm, restored_rank, out):
+            node.meta["val"] = _meta_tensor(INPUT_SHAPE)
+        for node in (projection, reduced):
+            node.meta["val"] = _meta_tensor(INPUT_SHAPE[1:])
+        local_input.meta["val"] = _meta_tensor(LOCAL_INPUT_SHAPE)
+        norm2.meta["val"] = (_meta_tensor(INPUT_SHAPE), _meta_tensor(INPUT_SHAPE))
+
+        graph_module = _run_pass(fx.GraphModule({}, graph))
+        graph.lint()
+
+        self.assertNotIn(gather, graph.nodes)
+        self.assertFalse(graph.find_nodes(op="call_function", target=torch.ops.tensor_cast.pp_sp_all_gather.default))
+        self.assertIs(residual.args[0], local_input)
+        self.assertEqual(tuple(norm.meta["val"].shape), LOCAL_INPUT_SHAPE)
+        attention_input = projection.args[0]
+        self.assertIs(attention_input.target, torch.ops.tensor_cast.all_gather.default)
+        self.assertIs(attention_input.args[0], norm)
+        self.assertEqual(tuple(attention_input.meta["val"].shape), INPUT_SHAPE)
+        ShapeProp(graph_module).propagate(_meta_tensor(LOCAL_INPUT_SHAPE), _meta_tensor(WEIGHT_SHAPE))
+        self.assertEqual([tuple(arg.meta["tensor_meta"].shape) for arg in norm2.args[:2]], [LOCAL_INPUT_SHAPE] * 2)
+
     def _build_p2_moe_graph(self, *, with_moe_residual_add=False):
         """Build an add_rms_norm2(all_reduce in residual slot) MoE graph.
 
@@ -725,6 +761,107 @@ class Pattern2MoERewriterTestCase(unittest.TestCase):
         # The norm output (getitem[0]) is still gathered back for the gate path.
         norm_getitem0 = next(user for user in norm2.users if user.args[1] == 0)
         self.assertTrue(_has_user(norm_getitem0, torch.ops.tensor_cast.all_gather.default))
+
+
+class MoeLocalTokenRewriterTestCase(unittest.TestCase):
+    def _rewrite_post_moe_boundary(self, single_output_norm=False):
+        graph = fx.Graph()
+        local_value = graph.placeholder("local_value")
+        residual = graph.placeholder("residual")
+        weight = graph.placeholder("weight")
+        gate_weight = graph.placeholder("gate_weight")
+        routed_output = graph.placeholder("routed_output")
+        local_value.meta["val"] = _meta_tensor(LOCAL_INPUT_SHAPE)
+        residual.meta["val"] = _meta_tensor(LOCAL_INPUT_SHAPE)
+
+        entry_gather = graph.call_function(
+            torch.ops.tensor_cast.all_gather.default,
+            (local_value, 1, 0, RANK_GROUP),
+        )
+        entry_gather.meta["val"] = _meta_tensor(INPUT_SHAPE)
+        full_view = graph.call_function(torch.ops.aten.reshape.default, (entry_gather, [128, 4096]))
+        full_view.meta["val"] = _meta_tensor((128, 4096))
+        gate_logits = graph.call_function(torch.ops.aten.mm.default, (full_view, gate_weight))
+        gate_logits.meta["val"] = _meta_tensor((128, 8))
+        hidden_slice = graph.call_function(torch.ops.aten.slice.Tensor, (full_view, 0, 0, 64))
+        hidden_slice.meta["val"] = _meta_tensor((64, 4096))
+
+        exit_gather = graph.call_function(
+            torch.ops.tensor_cast.all_gather.default,
+            (routed_output, 1, 0, RANK_GROUP),
+        )
+        exit_gather.meta["val"] = _meta_tensor(INPUT_SHAPE)
+        if single_output_norm:
+            normalized = graph.call_function(torch.ops.tensor_cast.rms_norm.default, (exit_gather, weight, EPS))
+            normalized.meta["val"] = _meta_tensor(INPUT_SHAPE)
+            norm_residual = None
+        else:
+            norm = graph.call_function(
+                torch.ops.tensor_cast.add_rms_norm2.default,
+                (exit_gather, residual, weight, EPS),
+            )
+            norm.meta["val"] = (_meta_tensor(INPUT_SHAPE), _meta_tensor(INPUT_SHAPE))
+            normalized = graph.call_function(operator.getitem, (norm, 0))
+            normalized.meta["val"] = _meta_tensor(INPUT_SHAPE)
+            norm_residual = graph.call_function(operator.getitem, (norm, 1))
+            norm_residual.meta["val"] = _meta_tensor(INPUT_SHAPE)
+        attention_input = graph.call_function(torch.ops.aten.reshape.default, (normalized, [128, 4096]))
+        attention_input.meta["val"] = _meta_tensor((128, 4096))
+        attention_output = graph.call_function(torch.ops.aten.reshape.default, (attention_input, [1, 128, 4096]))
+        attention_output.meta["val"] = _meta_tensor(INPUT_SHAPE)
+        graph.output((gate_logits, hidden_slice, attention_output, norm_residual))
+
+        MoeLocalTokenRewriter._rewrite(
+            graph,
+            full_view,
+            entry_gather,
+            local_value,
+            gate_logits,
+            hidden_slice,
+            exit_gather,
+        )
+
+        graph.lint()
+        graph_module = fx.GraphModule({}, graph)
+        ShapeProp(graph_module).propagate(
+            local_value.meta["val"],
+            residual.meta["val"],
+            _meta_tensor(WEIGHT_SHAPE),
+            _meta_tensor((4096, 8)),
+            _meta_tensor(LOCAL_INPUT_SHAPE),
+        )
+        gather = attention_input.args[0]
+        self.assertIs(gather.target, torch.ops.tensor_cast.all_gather.default)
+        self.assertIs(gather.args[0], normalized)
+        self.assertEqual(gather.args[1], 1)
+        self.assertEqual(tuple(gather.meta["tensor_meta"].shape), INPUT_SHAPE)
+        self.assertEqual(attention_input.args[1], [128, 4096])
+        self.assertEqual(attention_output.args[1], [1, 128, 4096])
+        self.assertEqual(tuple(attention_input.meta["tensor_meta"].shape), INPUT_SHAPE[1:])
+        self.assertEqual(tuple(attention_output.meta["tensor_meta"].shape), INPUT_SHAPE)
+        return normalized, norm_residual, (gather, attention_input, attention_output)
+
+    def test_post_moe_add_rms_norm2_restores_full_tokens_for_attention(self):
+        normalized, norm_residual, _ = self._rewrite_post_moe_boundary()
+
+        self.assertFalse(_has_user(norm_residual, torch.ops.tensor_cast.all_gather.default))
+        self.assertEqual(
+            [tuple(value.shape) for value in normalized.args[0].meta["val"]],
+            [LOCAL_INPUT_SHAPE] * 2,
+        )
+        for value in (normalized, norm_residual):
+            self.assertEqual(tuple(value.meta["tensor_meta"].shape), LOCAL_INPUT_SHAPE)
+
+    def test_post_moe_replay_rms_norm_restores_full_tokens_for_attention(self):
+        normalized, _, (gather, attention_input, attention_output) = self._rewrite_post_moe_boundary(
+            single_output_norm=True
+        )
+
+        self.assertEqual(tuple(normalized.meta["val"].shape), LOCAL_INPUT_SHAPE)
+        self.assertEqual(tuple(normalized.meta["tensor_meta"].shape), LOCAL_INPUT_SHAPE)
+        self.assertEqual(tuple(gather.meta["val"].shape), INPUT_SHAPE)
+        self.assertEqual(tuple(attention_input.meta["val"].shape), INPUT_SHAPE[1:])
+        self.assertEqual(tuple(attention_output.meta["val"].shape), INPUT_SHAPE)
 
 
 class Pattern3RewriterTestCase(unittest.TestCase):

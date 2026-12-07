@@ -88,6 +88,12 @@ class ParallelGroup:
 
         return torch.ops.tensor_cast.all_gather(input_, dim, self.rank, self.rank_group)
 
+    def pp_sp_all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+
+        return torch.ops.tensor_cast.pp_sp_all_gather(input_, dim, self.rank, self.rank_group)
+
     def all_to_all(
         self,
         input_: List[torch.Tensor],
