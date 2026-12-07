@@ -188,6 +188,8 @@ class UserInputConfig:
     (small messages are latency dominated). 0 keeps the plain all_to_all
     modeling (default). Requires expert_parallel_size > 1.
     """
+    moe_critical_rank_load: int = 0
+    """Override the busiest EP rank's routed (token, expert) pair count. 0 uses automatic estimation."""
     vision_tp_size: int = 1
     language_model_only: bool = False
     block_size: int = 128
@@ -593,4 +595,9 @@ class UserInputConfig:
                 threshold,
                 self.ep_size,
             )
+        if self.moe_critical_rank_load < 0:
+            raise ValueError("moe_critical_rank_load must be non-negative")
+        if self.moe_critical_rank_load and self.ep_size <= 1:
+            raise ValueError("moe_critical_rank_load requires expert parallel size greater than 1")
         tensor_cast_config.moe_comm.allgather_token_threshold = threshold
+        tensor_cast_config.moe_comm.critical_rank_load = self.moe_critical_rank_load

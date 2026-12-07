@@ -254,6 +254,7 @@ def _run_one_case(params: dict[str, Any]) -> dict[str, Any]:
     apply_compilation_config(compilation_config)
 
     user_input = _build_user_input(params)
+    user_input.apply_moe_comm_config()
 
     runner = ModelRunner(user_input)
     # Capture the raw Runtime via the observer (per examples/

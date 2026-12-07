@@ -111,3 +111,4 @@ class moe_comm:
     # the largest single low-concurrency decode optimization. 0 disables the
     # switch and keeps the plain all_to_all modeling (default).
     allgather_token_threshold = 0
+    critical_rank_load = 0

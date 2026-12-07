@@ -625,6 +625,21 @@ UI: dict[str, UIFieldProps] = {
         group={"zh": "专家并行", "en": "Expert"},
         control="switch",
     ),
+    "moe-critical-rank-load": UIFieldProps(
+        label=I18nText("MoE 最忙 rank 负载", "MoE Busiest Rank Load"),
+        tooltip=I18nText(
+            "覆盖最忙 EP rank 上的 token 与专家路由对数。单 token 时等于激活专家数。"
+            "多 token 时，将每个 token 在该 rank 上选中的专家数相加。例如，两个 token 选中同一个专家，计为两对。"
+            "0 使用自动估计。",
+            "Override the busiest EP rank's routed token-expert pair count. For one token this equals "
+            "the active expert count. For multiple tokens, sum the number of experts selected on that rank by each token. "
+            "For example, two tokens selecting the same expert on that rank count as two pairs. "
+            "0 uses automatic estimation.",
+        ),
+        default=0,
+        group={"zh": "专家并行", "en": "Expert"},
+        control="number",
+    ),
     "moe-allgather-token-threshold": UIFieldProps(
         label=I18nText("MoE AllGather 阈值", "MoE AllGather Threshold"),
         tooltip=I18nText(

@@ -289,6 +289,35 @@ class TestBuildUserInput:
 class TestRunOneCaseReal:
     """Real analytic inference via _run_one_case (mirrors serving_cast tests)."""
 
+    def test_run_one_case_applies_and_resets_moe_comm_config(self, monkeypatch):
+        from tensor_cast import config
+
+        monkeypatch.setattr(config.moe_comm, "critical_rank_load", 0)
+        monkeypatch.setattr(config.moe_comm, "allgather_token_threshold", 0)
+        loads = []
+
+        def build_runner(user_input):
+            loads.append((config.moe_comm.critical_rank_load, config.moe_comm.allgather_token_threshold))
+            runner = MagicMock()
+            runner.run_inference.return_value = MagicMock(
+                execution_time_s={"default": 1.0}, breakdowns={}, perf_model_name="default"
+            )
+            return runner
+
+        with patch("tensor_cast.core.model_runner.ModelRunner", side_effect=build_runner):
+            _run_one_case(
+                {
+                    **_TINY_TEXT_PARAMS,
+                    "num-devices": 2,
+                    "ep-size": 2,
+                    "moe-critical-rank-load": 4,
+                    "moe-allgather-token-threshold": 2,
+                }
+            )
+            _run_one_case(dict(_TINY_TEXT_PARAMS))
+
+        assert loads == [(4, 2), (0, 0)]
+
     def test_run_one_case_produces_full_record(self):
         rec = _run_one_case(dict(_TINY_TEXT_PARAMS))
         assert rec["config"]["model_id"] == "Qwen/Qwen3-32B"

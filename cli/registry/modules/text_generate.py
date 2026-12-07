@@ -349,6 +349,22 @@ HOST_EXTERNAL_SHARED_EXPERTS = Param(
     cli_help="Whether to have the current device host the external shared experts [default: off]",
 )
 
+MOE_CRITICAL_RANK_LOAD = Param(
+    name="moe-critical-rank-load",
+    data_type="integer",
+    default=0,
+    min=0,
+    group="Expert",
+    cli_metavar="<N>",
+    cli_help=(
+        "Override the busiest EP rank's routed (token, expert) pair count. "
+        "For a single token this equals the number of active experts. "
+        "For multiple tokens, sum the number of experts selected on that rank by each token. "
+        "For example, two tokens selecting the same expert on that rank count as two pairs. "
+        "0 uses automatic estimation."
+    ),
+)
+
 # MultiModal Options
 LANGUAGE_MODEL_ONLY = Param(
     name="language-model-only",
@@ -469,6 +485,7 @@ SPEC = ModuleSpec(
         ENABLE_EXTERNAL_SHARED_EXPERTS,
         HOST_EXTERNAL_SHARED_EXPERTS,
         S.MOE_ALLGATHER_TOKEN_THRESHOLD,
+        MOE_CRITICAL_RANK_LOAD,
         VISION_TP_SIZE,
         # MultiModal Options
         LANGUAGE_MODEL_ONLY,

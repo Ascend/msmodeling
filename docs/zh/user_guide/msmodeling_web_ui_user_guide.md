@@ -178,6 +178,7 @@ python -m cli.inference.text_generate <model_id> [options]
 | `tp-size` | Tensor Parallel 数量 |
 | `dp-size` | Data Parallel 数量，可在 Web UI 中填 `auto` |
 | `ep-size` | Expert Parallel 数量，MoE 模型常用 |
+| `moe-critical-rank-load` | 覆盖最忙 EP rank 的 token–专家路由对数。单 token decode 时等于该 rank 的激活专家数。默认 `0` 使用自动估计，正值要求 EP 大于 1 并且满足当前批次的负载范围 |
 | `num-mtp-tokens` | MTP token 数，DeepSeek 等支持 MTP 的模型可用 |
 | `prefix-cache-hit-rate` | Prefix Cache 命中率，取值 `[0,1)`，用于估计 prefill token 复用收益 |
 | `quantize-linear-action` | Linear 层量化方式，如 `W8A8_DYNAMIC`、`FP8`、`MXFP4`、`MXFP8`、`HIF8` |

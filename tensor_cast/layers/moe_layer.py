@@ -145,8 +145,10 @@ def _soft_critical_load(
     num_global_experts: int,
     num_local_experts: int,
     z: Optional[float] = None,
+    *,
+    top_k: int = 1,
 ) -> int:
-    """Return a conservative representative load without a tuning parameter.
+    """Return the explicit critical-rank load or estimate it automatically.
 
     The expected maximum is a useful lower bound for random routing, while the
     per-expert capacity is a conservative upper envelope for sparse workloads.
@@ -168,6 +170,16 @@ def _soft_critical_load(
         return 0
 
     balanced_load = (total + parts - 1) // parts
+    override = config.moe_comm.critical_rank_load
+    if override:
+        tokens_per_expert = total // top_k
+        maximum_load = min(total, tokens_per_expert * num_local_experts)
+        if not balanced_load <= override <= maximum_load:
+            raise ValueError(
+                f"moe_critical_rank_load={override} is outside the valid range "
+                f"[{balanced_load}, {maximum_load}] for {total} routed pairs and {parts} active EP ranks"
+            )
+        return override
     if num_global_experts < _SOFT_SPLIT_MIN_EXPERTS_PER_RANK * parts:
         return balanced_load
 
@@ -818,6 +830,7 @@ class FusedMoETensorCast(FusedMoEBase):
                 self.num_global_experts,
                 expert_assignments[critical_rank][1],
                 expected_max_z,
+                top_k=top_k,
             )
             routed_tokens_by_rank[critical_rank] = critical_load
 
@@ -826,6 +839,16 @@ class FusedMoETensorCast(FusedMoEBase):
             routed_tokens = _balanced_split(remaining_tokens, len(remaining_ranks)) if remaining_ranks else []
             for rank, rank_tokens in zip(remaining_ranks, routed_tokens):
                 routed_tokens_by_rank[rank] = rank_tokens
+
+            if config.moe_comm.critical_rank_load:
+                num_original_tokens = num_tokens // top_k
+                rank_capacities = [num_original_tokens * num_experts for _, num_experts in expert_assignments]
+                if any(load > capacity for load, capacity in zip(routed_tokens_by_rank, rank_capacities)):
+                    logger.warning(
+                        "Approximate MoE rank loads exceed capacity; loads=%s, capacities=%s.",
+                        routed_tokens_by_rank,
+                        rank_capacities,
+                    )
 
         input_split_sizes_by_expert = [0] * self.num_global_experts
         input_split_sizes_by_device = []
