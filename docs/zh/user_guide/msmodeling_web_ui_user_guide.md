@@ -181,7 +181,7 @@ python -m cli.inference.text_generate <model_id> [options]
 | `moe-critical-rank-load` | 覆盖最忙 EP rank 的 token–专家路由对数。单 token decode 时等于该 rank 的激活专家数。默认 `0` 使用自动估计，正值要求 EP 大于 1 并且满足当前批次的负载范围 |
 | `num-mtp-tokens` | MTP token 数，DeepSeek 等支持 MTP 的模型可用 |
 | `prefix-cache-hit-rate` | Prefix Cache 命中率，取值 `[0,1)`，用于估计 prefill token 复用收益 |
-| `quantize-linear-action` | Linear 层量化方式，如 `W8A8_DYNAMIC`、`FP8`、`MXFP4`、`MXFP8`、`HIF8` |
+| `quantize-linear-action` | Linear 层量化方式，如 `W8A8_DYNAMIC`、`FP8`、`W4A4_MXFP`、`W8A8_MXFP`、`HIF8` |
 | `quantize-non-expert-linear-action` | 非专家 Linear 层量化覆盖项，主要用于 DeepSeek V4；作用于 attention projections、dense MLP 和 shared experts；routed MoE experts 仍使用 `quantize-linear-action` |
 | `quantize-attention-action` | KV Cache / Attention 量化方式，如 `disabled`、`int8`、`fp8`、`hif8` |
 | `image-height/image-width` | VL 图像尺寸 |
@@ -246,7 +246,7 @@ for nq in 16 32 64; do
     --context-length 4500 \
     --decode \
     --tp-size 1 \
-    --quantize-linear-action mxfp4 \
+    --quantize-linear-action W4A4_MXFP \
     --quantize-attention-action disabled
 done
 ```

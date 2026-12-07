@@ -80,7 +80,9 @@ Custom linear choices:
 - `W8A8_DYNAMIC`
 - `W4A8_DYNAMIC`
 - `FP8`
-- `MXFP4`
+- `W4A4_MXFP`
+- `W4A8_MXFP`
+- `W8A8_MXFP`
 
 Custom attention choices:
 
@@ -88,7 +90,7 @@ Custom attention choices:
 - `INT8`
 - `FP8`
 
-If linear is `MXFP4`, optionally add `--mxfp4-group-size <n>`.
+If linear is `W4A4_MXFP`, optionally add `--mxfp4-group-size <n>`.
 
 ## Search Dimensions
 

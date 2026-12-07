@@ -484,7 +484,7 @@ class ParallelLinearTestCase(unittest.TestCase):
         self._validate_comm_result(result, runtime, parallel_config)
 
         self.assertIn("tensor_cast.dynamic_quantize_mxfp4.default", result)
-        self.assertIn("tensor_cast.mxfp4_linear.default", result)
+        self.assertIn("tensor_cast.w4a4_mxfp_linear.default", result)
 
     @parameterized.expand(
         [

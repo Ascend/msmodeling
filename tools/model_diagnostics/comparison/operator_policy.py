@@ -33,7 +33,7 @@ DEFAULT_OPERATOR_ALIASES: Mapping[str, str] = MappingProxyType(
         "tensor_cast.static_quant_linear.default": "mm",
         "tensor_cast.static_quant_linear_int4.default": "mm",
         "tensor_cast.fp8_linear.default": "mm",
-        "tensor_cast.mxfp4_linear.default": "mm",
+        "tensor_cast.w4a4_mxfp_linear.default": "mm",
         "o_projection": "mm",
         "down_projection": "mm",
         "gate_up_projection": "mm",
@@ -74,6 +74,7 @@ DEFAULT_OPERATOR_ALIASES: Mapping[str, str] = MappingProxyType(
         "mtp_proposal_sampler": "argmax",
     }
 )
+
 
 def resolve_operator_aliases(
     operator_aliases: Mapping[str, str] | None = None,

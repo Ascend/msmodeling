@@ -135,7 +135,7 @@ class MergeLinearPassTestCase(unittest.TestCase):
         elif quant_type == LinearQuantType.FP8:
             expected_op = torch.ops.tensor_cast.fp8_linear.default
         elif quant_type == LinearQuantType.MXFP4:
-            expected_op = torch.ops.tensor_cast.mxfp4_linear.default
+            expected_op = torch.ops.tensor_cast.w4a4_mxfp_linear.default
         # MXFP4 microscale is shaped as (N, K_group), so Q/K projections have
         # incompatible per-output-channel scale shapes and remain separate.
         expected_linear_count = 5 if quant_type == LinearQuantType.MXFP4 else 4
@@ -143,7 +143,7 @@ class MergeLinearPassTestCase(unittest.TestCase):
         self.assertEqual(count_events(runtime, torch.ops.aten.split_with_sizes.default), 2)
 
 
-@pytest.mark.parametrize("quant_format,dtype", [("mxfp4", torch.int4), ("mxfp8", torch.float8_e4m3fn)])
+@pytest.mark.parametrize("quant_format,dtype", [("w4a4_mxfp", torch.int4), ("w8a8_mxfp", torch.float8_e4m3fn)])
 def test_merge_mx_linear_concatenates_each_projection_weight_scale(quant_format, dtype):
     from torch.fx.experimental.proxy_tensor import make_fx
     from tensor_cast.compilation.passes.merge_linear_pass import MergeLinearPass

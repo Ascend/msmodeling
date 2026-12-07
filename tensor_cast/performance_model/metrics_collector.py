@@ -73,8 +73,8 @@ DEFAULT_FUSED_GROUPS = {
         "tensor_cast.matmul_all_reduce",
         "tensor_cast.static_quant_linear_all_reduce",
         "tensor_cast.fp8_linear_all_reduce",
-        "tensor_cast.mxfp4_linear_all_reduce",
-        "tensor_cast.mxfp8_linear_all_reduce",
+        "tensor_cast.w4a4_mxfp_linear_all_reduce",
+        "tensor_cast.w8a8_mxfp_linear_all_reduce",
     ],
 }
 

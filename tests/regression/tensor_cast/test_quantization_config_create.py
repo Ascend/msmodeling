@@ -28,10 +28,23 @@ from tensor_cast.core.quantization.config import (
 )
 from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
 from tensor_cast.core.user_config import UserInputConfig
-from tensor_cast.device import A5, ATLAS_800
+from tensor_cast.device import A5, ATLAS_800, TEST_DEVICE
 from tensor_cast.layers.quant_linear import TensorCastQuantLinear
 from tensor_cast.model_config import QuantConfig
 from tensor_cast.quantize_utils import LinearQuantType, QuantGranularity, get_quant_config, quantize_linear_modules
+
+
+@pytest.mark.parametrize("action", ["MXFP4", "MXFP8"])
+def test_removed_mx_action_is_rejected(action):
+    with pytest.raises(ValueError, match=f"Unsupported quantization action {action}"):
+        create_quant_config(action)
+
+
+def test_w4a8_mxfp_requires_32_element_groups():
+    from tensor_cast.core.quantization.config import create_linear_quant_config
+
+    with pytest.raises(ValueError, match="W4A8_MXFP requires weight_group_size=32"):
+        create_linear_quant_config("W4A8_MXFP", weight_group_size=64)
 
 
 class TestQuantizationConfigHelpers:
@@ -52,7 +65,7 @@ class TestQuantizationConfigHelpers:
             "weight_quant_granularity": QuantGranularity.PER_GROUP,
         }
 
-        assert _filter_action_kwargs(QuantizeLinearAction.MXFP4, kwargs) == kwargs
+        assert _filter_action_kwargs(QuantizeLinearAction.W4A4_MXFP, kwargs) == kwargs
 
     def test_set_linear_patterns_registers_config_per_pattern(self):
         quant_config = QuantConfig()
@@ -64,7 +77,7 @@ class TestQuantizationConfigHelpers:
 
     def test_create_quant_config_mxfp4_experts_fp8_non_expert_override(self):
         quant_config = create_quant_config(
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
             quantize_non_expert_linear_action=QuantizeLinearAction.FP8,
             weight_group_size=32,
             weight_quant_granularity=QuantGranularity.PER_GROUP,
@@ -90,7 +103,7 @@ class TestQuantizationConfigHelpers:
 
     def test_deepseek_v4_mxfp4_without_explicit_override_keeps_only_broad_patterns(self):
         quant_config = create_quant_config(
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
             model_type="deepseek_v4",
             weight_group_size=32,
             weight_quant_granularity=QuantGranularity.PER_GROUP,
@@ -208,7 +221,7 @@ class TestQuantizationConfigHelpers:
         assert model.decoder.lm_head.weight.dtype == torch.float16
 
     @pytest.mark.parametrize("enable_lmhead", [False, True])
-    @pytest.mark.parametrize("action", [None, "DISABLED", "W8A8_STATIC", "MXFP4"])
+    @pytest.mark.parametrize("action", [None, "DISABLED", "W8A8_STATIC", "W4A4_MXFP"])
     def test_cli_lmhead_follows_broad_action_with_non_expert_override(self, enable_lmhead, action):
         argv = [
             "Qwen/Qwen3-32B",
@@ -233,9 +246,9 @@ class TestQuantizationConfigHelpers:
             head_config = get_quant_config(name, quant_config, "")
             if enable_lmhead and action != "DISABLED":
                 assert "lm_head" not in quant_config.modules_to_not_convert
-                expected_type = LinearQuantType.MXFP4 if action == "MXFP4" else LinearQuantType.W8A8
+                expected_type = LinearQuantType.MXFP4 if action == "W4A4_MXFP" else LinearQuantType.W8A8
                 assert head_config.quant_type == expected_type
-                if action == "MXFP4":
+                if action == "W4A4_MXFP":
                     assert head_config.weight_group_size == user_config.mxfp4_group_size
                     assert head_config.weight_quant_granularity == QuantGranularity.PER_GROUP
             else:
@@ -251,8 +264,15 @@ class TestQuantizationConfigHelpers:
 
 
 @pytest.mark.parametrize("mxfp8_is_non_expert", [False, True])
-def test_cli_mxfp8_uses_32_element_blocks_alongside_mxfp4(mxfp8_is_non_expert):
-    expert, non_expert = ("MXFP4", "MXFP8") if mxfp8_is_non_expert else ("MXFP8", "MXFP4")
+@pytest.mark.parametrize("a8_action", ["W8A8_MXFP", "W4A8_MXFP"])
+def test_cli_mx_activation_groups(mxfp8_is_non_expert, a8_action):
+    w4a4 = "W4A4_MXFP"
+    expert, non_expert = (w4a4, a8_action) if mxfp8_is_non_expert else (a8_action, w4a4)
+
+    # A user-supplied group size now reaches every MX action's validation:
+    # 64 is illegal for the fixed-32 W8A8/W4A8 actions in either slot, so the
+    # mixed configuration must fail at config stage instead of silently
+    # falling back to 32.
     args = arg_parse(
         [
             "Qwen/Qwen3-32B",
@@ -265,6 +285,11 @@ def test_cli_mxfp8_uses_32_element_blocks_alongside_mxfp4(mxfp8_is_non_expert):
         ]
     )
     user_input = UserInputConfig.from_args(args)
+    with pytest.raises(ValueError, match="requires weight_group_size=32"):
+        user_input.get_quant_config()
+
+    # With the legal 32-element group both actions coexist and stay PER_GROUP.
+    user_input.mxfp4_group_size = 32
     assert ModelRunner.create_performance_models(user_input, A5.A850_486T_128G)
     config = user_input.get_quant_config()
     for module, action in (
@@ -272,13 +297,18 @@ def test_cli_mxfp8_uses_32_element_blocks_alongside_mxfp4(mxfp8_is_non_expert):
         ("model.layers.0.self_attn.q_proj", non_expert),
     ):
         linear = get_quant_config(module, config, None)
-        assert linear.quant_type == LinearQuantType[action]
-        assert linear.weight_group_size == (32 if action == "MXFP8" else 64)
+        expected_types = {
+            "W4A4_MXFP": LinearQuantType.MXFP4,
+            "W8A8_MXFP": LinearQuantType.MXFP8,
+            "W4A8_MXFP": LinearQuantType.W4A8_MXFP,
+        }
+        assert linear.quant_type == expected_types[action]
+        assert linear.weight_group_size == 32
         assert linear.dynamic_quant_granularity == QuantGranularity.PER_GROUP
         assert linear.activation_scale is None
 
 
-@pytest.mark.parametrize("action", ["MXFP8", "MXFP4", "FP8"])
+@pytest.mark.parametrize("action", ["W8A8_MXFP", "W4A4_MXFP", "FP8"])
 @pytest.mark.parametrize("flag", ["--quantize-linear-action", "--quantize-non-expert-linear-action"])
 def test_a3_rejects_linear_quantization_without_mma_peak(action, flag):
     device = ATLAS_800.A3_752T_128G_DIE
@@ -290,10 +320,58 @@ def test_a3_rejects_linear_quantization_without_mma_peak(action, flag):
         ModelRunner.create_performance_models(user_input, device)
 
 
-@pytest.mark.parametrize("action", ["MXFP8", "MXFP4", "FP8"])
+@pytest.mark.parametrize("action", ["W8A8_MXFP", "W4A4_MXFP", "FP8"])
 @pytest.mark.parametrize("flag", ["--quantize-linear-action", "--quantize-non-expert-linear-action"])
 def test_synthetic_device_accepts_linear_quantization_with_mma_peak(action, flag):
     from tensor_cast.device import TEST_DEVICE
 
     args = arg_parse(["Qwen/Qwen3-32B", "--device=TEST_DEVICE", "--num-queries=1", "--query-length=8", flag, action])
     assert ModelRunner.create_performance_models(UserInputConfig.from_args(args), TEST_DEVICE)
+
+
+def test_w4a4_mxfp_requires_explicit_group_size():
+    from tensor_cast.core.quantization.config import create_linear_quant_config
+
+    with pytest.raises(ValueError, match="weight_group_size must be provided for W4A4_MXFP"):
+        create_linear_quant_config("W4A4_MXFP")
+
+
+def test_user_config_forwards_group_size_for_w4a8_mxfp_linear_action():
+    """get_quant_config forwards mxfp4_group_size + PER_GROUP for MX actions."""
+    ui = UserInputConfig(
+        model_id="offline/model",
+        device=TEST_DEVICE.name,
+        quantize_linear_action=QuantizeLinearAction.W4A8_MXFP,
+    )
+    quant_config = ui.get_quant_config()
+    layer_cfg = get_quant_config("model.layers.0.mlp.gate_proj", quant_config, "default_dit")
+
+    assert layer_cfg.quant_type == LinearQuantType.W4A8_MXFP
+    assert layer_cfg.weight_group_size == 32
+    assert layer_cfg.weight_quant_granularity == QuantGranularity.PER_GROUP
+
+
+def test_w4a8_mxfp_rejects_asymmetric_weight_scheme():
+    from tensor_cast.core.quantization.config import create_linear_quant_config
+    from tensor_cast.quantize_utils import QuantScheme
+
+    with pytest.raises(ValueError, match="requires symmetric PER_GROUP weight quantization"):
+        create_linear_quant_config("W4A8_MXFP", weight_quant_scheme=QuantScheme.ASYMMETRIC)
+
+
+def test_w4a8_mxfp_rejects_weight_offset():
+    from tensor_cast.core.quantization.config import create_linear_quant_config
+
+    with pytest.raises(ValueError, match="does not support weight_offset"):
+        create_linear_quant_config(
+            "W4A8_MXFP",
+            weight_scale=torch.tensor(1.0, dtype=torch.float8_e8m0fnu),
+            weight_offset=torch.tensor(0.0),
+        )
+
+
+def test_w4a8_mxfp_rejects_non_e8m0_weight_scale():
+    from tensor_cast.core.quantization.config import create_linear_quant_config
+
+    with pytest.raises(ValueError, match="weight_scale must have E8M0 dtype"):
+        create_linear_quant_config("W4A8_MXFP", weight_scale=torch.tensor(1.0, dtype=torch.float32))

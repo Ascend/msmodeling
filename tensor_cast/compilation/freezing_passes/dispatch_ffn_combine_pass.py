@@ -66,7 +66,7 @@ class DispatchFFNCombinePass(TensorCastGraphModulePass):
         torch.ops.tensor_cast.static_quant_linear.default,
         torch.ops.tensor_cast.static_quant_linear_int4.default,
         torch.ops.tensor_cast.fp8_linear.default,
-        torch.ops.tensor_cast.mxfp4_linear.default,
+        torch.ops.tensor_cast.w4a4_mxfp_linear.default,
     }
 
     _DFC_QUANT_WEIGHT_ONLY_OPS = {
@@ -113,7 +113,7 @@ class DispatchFFNCombinePass(TensorCastGraphModulePass):
             torch.ops.tensor_cast.dispatch_ffn_combine_quant_int4.default
         ),
         torch.ops.tensor_cast.fp8_linear.default: (torch.ops.tensor_cast.dispatch_ffn_combine_fp8.default),
-        torch.ops.tensor_cast.mxfp4_linear.default: (torch.ops.tensor_cast.dispatch_ffn_combine_mxfp4.default),
+        torch.ops.tensor_cast.w4a4_mxfp_linear.default: (torch.ops.tensor_cast.dispatch_ffn_combine_mxfp4.default),
     }
 
     # Upper bound on BFS depth when traversing from init_routing_v2 to
@@ -385,7 +385,7 @@ class DispatchFFNCombinePass(TensorCastGraphModulePass):
     def _infer_mxfp4_group_size(linear_node: fx.Node) -> int | None:
         """Infer an exact MXFP4 input block size for an unfused DFC region.
 
-        Unfused ``mxfp4_linear`` nodes do not carry group size explicitly.
+        Unfused ``w4a4_mxfp_linear`` nodes do not carry group size explicitly.
         The common model shapes have a K dimension exactly divisible by the
         number of input-scale blocks; for partial tail blocks we conservatively
         skip DFC fusion instead of inventing a scale layout.

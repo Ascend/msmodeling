@@ -331,16 +331,23 @@ class SinkSplitPass(TensorCastGraphModulePass):
             hif8_arg_builder,
         )
         add_config(
-            torch.ops.tensor_cast.mxfp4_linear.default,
+            torch.ops.tensor_cast.w4a4_mxfp_linear.default,
             {0, 2},
             {0},
             torch.ops.tensor_cast.grouped_matmul_mxfp4.default,
         )
         add_config(
-            torch.ops.tensor_cast.mxfp8_linear.default,
+            torch.ops.tensor_cast.w8a8_mxfp_linear.default,
             {0, 2},
             {0},
             torch.ops.tensor_cast.grouped_matmul_mxfp8.default,
+        )
+        add_config(
+            torch.ops.tensor_cast.w4a8_mxfp_linear.default,
+            {0, 2},
+            {0},
+            torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp.default,
+            hif8_arg_builder,
         )
 
     @staticmethod

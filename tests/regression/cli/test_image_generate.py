@@ -318,13 +318,13 @@ def test_mxfp4_quantization_wires_group_size_and_tensorcast_classes(
     harness.module.run_inference(
         "org/fake",
         **_run_inference_kwargs(
-            quantize_linear_action="MXFP4",
+            quantize_linear_action="W4A4_MXFP",
             mxfp4_group_size=64,
         ),
     )
 
     harness.create_quant_config.assert_called_once_with(
-        "MXFP4",
+        "W4A4_MXFP",
         quantize_attention_action="DISABLED",
         weight_group_size=64,
         weight_quant_granularity=QuantGranularity.PER_GROUP,

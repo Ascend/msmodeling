@@ -89,10 +89,10 @@ fp8_linear_allreduce_pattern = CallFunction(
 )
 
 
-mxfp4_linear_allreduce_pattern = CallFunction(
+w4a4_mxfp_linear_allreduce_pattern = CallFunction(
     torch.ops.tensor_cast.all_reduce.default,
     CallFunction(
-        torch.ops.tensor_cast.mxfp4_linear.default,
+        torch.ops.tensor_cast.w4a4_mxfp_linear.default,
         _arg("x"),
         _arg("w"),
         _arg("x_scale"),
@@ -105,10 +105,10 @@ mxfp4_linear_allreduce_pattern = CallFunction(
 )
 
 
-mxfp8_linear_allreduce_pattern = CallFunction(
+w8a8_mxfp_linear_allreduce_pattern = CallFunction(
     torch.ops.tensor_cast.all_reduce.default,
     CallFunction(
-        torch.ops.tensor_cast.mxfp8_linear.default,
+        torch.ops.tensor_cast.w8a8_mxfp_linear.default,
         _arg("x"),
         _arg("w"),
         _arg("x_scale"),
@@ -153,12 +153,12 @@ def _is_fp8_linear_allreduce(match: Match) -> bool:
     return _is_allreduce_after_target(match, torch.ops.tensor_cast.fp8_linear.default)
 
 
-def _is_mxfp4_linear_allreduce(match: Match) -> bool:
-    return _is_allreduce_after_target(match, torch.ops.tensor_cast.mxfp4_linear.default)
+def _is_w4a4_mxfp_linear_allreduce(match: Match) -> bool:
+    return _is_allreduce_after_target(match, torch.ops.tensor_cast.w4a4_mxfp_linear.default)
 
 
-def _is_mxfp8_linear_allreduce(match: Match) -> bool:
-    return _is_allreduce_after_target(match, torch.ops.tensor_cast.mxfp8_linear.default)
+def _is_w8a8_mxfp_linear_allreduce(match: Match) -> bool:
+    return _is_allreduce_after_target(match, torch.ops.tensor_cast.w8a8_mxfp_linear.default)
 
 
 def _replace_with_fused_op(match: Match, fused_target, fused_args) -> None:
@@ -250,9 +250,9 @@ def _fuse_mx_linear_allreduce(
 ):
     linear_target = match.output_node().args[0].target
     fused_target = (
-        torch.ops.tensor_cast.mxfp8_linear_all_reduce
-        if linear_target == torch.ops.tensor_cast.mxfp8_linear.default
-        else torch.ops.tensor_cast.mxfp4_linear_all_reduce
+        torch.ops.tensor_cast.w8a8_mxfp_linear_all_reduce
+        if linear_target == torch.ops.tensor_cast.w8a8_mxfp_linear.default
+        else torch.ops.tensor_cast.w4a4_mxfp_linear_all_reduce
     )
     _replace_with_fused_op(
         match,
@@ -292,15 +292,15 @@ def register_all_patterns():
         extra_check=_is_fp8_linear_allreduce,
     )
     register_pattern(
-        name="mxfp4_linear_allreduce_pattern",
-        pattern=mxfp4_linear_allreduce_pattern,
+        name="w4a4_mxfp_linear_allreduce_pattern",
+        pattern=w4a4_mxfp_linear_allreduce_pattern,
         handler=_fuse_mx_linear_allreduce,
-        extra_check=_is_mxfp4_linear_allreduce,
+        extra_check=_is_w4a4_mxfp_linear_allreduce,
     )
 
     register_pattern(
-        name="mxfp8_linear_allreduce_pattern",
-        pattern=mxfp8_linear_allreduce_pattern,
+        name="w8a8_mxfp_linear_allreduce_pattern",
+        pattern=w8a8_mxfp_linear_allreduce_pattern,
         handler=_fuse_mx_linear_allreduce,
-        extra_check=_is_mxfp8_linear_allreduce,
+        extra_check=_is_w8a8_mxfp_linear_allreduce,
     )

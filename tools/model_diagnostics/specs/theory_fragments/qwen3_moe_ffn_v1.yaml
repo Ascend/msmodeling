@@ -122,7 +122,7 @@ stages:
           INPUT[0]: {shape: "[Tmoe, Fshared]", dtype: LINEAR_IN}
           OUTPUT[0]: {shape: "[Tmoe, H]", dtype: OUT}
     runtime:
-      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, mxfp4_linear]
+      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, w4a4_mxfp_linear]
       ignored_operator_groups: [norm_math_with_add, sigmoid_scaffold, quantization, dtype_cast, slice_select, cat_split, collective_communication, rms_norm_kernels, layout_permute, shape_views, tensor_storage, broadcast_shapes]
       ignored_operators:
         - index

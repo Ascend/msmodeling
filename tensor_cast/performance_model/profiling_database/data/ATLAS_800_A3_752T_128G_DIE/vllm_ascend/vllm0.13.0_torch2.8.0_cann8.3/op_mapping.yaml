@@ -335,7 +335,7 @@ operator_mappings:
       FP8 may pass npu_weight_quant_batchmatmul passed in FP8 dtype,
       Or rely on a newer version of CANN. Mapping to QuantBatchMatmulV3 is a design-time assumption, to be verified by FP8 profiling.
 
-  "tensor_cast.mxfp4_linear.default":
+  "tensor_cast.w4a4_mxfp_linear.default":
     kernel_type: QuantBatchMatmulV3
     tc_input_count: 2
     compute_subcategory: quantized_matmul
@@ -845,12 +845,12 @@ operator_mappings:
       fusion pass: matmul_allreduce.py fuses fp8_linear + all_reduce.
       FP8 linear + all_reduce; MC2 FP8 support needs to be verified.
 
-  "tensor_cast.mxfp4_linear_all_reduce.default":
+  "tensor_cast.w4a4_mxfp_linear_all_reduce.default":
     composite: true
     sub_kernels: [QuantBatchMatmulV3, hcom_allReduce_]
     notes: >
       [LOW] op-plugin: npu_mm_all_reduce_base (MC2 with MXFP4).
-      fusion pass: matmul_allreduce.py fuses mxfp4_linear + all_reduce.
+      fusion pass: matmul_allreduce.py fuses w4a4_mxfp_linear + all_reduce.
       MXFP4 linear + all_reduce; MC2 MXFP4 support needs to be verified.
 
 

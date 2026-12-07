@@ -35,12 +35,13 @@ class LinearQuantType(Enum):
     W8A8 = auto()  # Weight in int8, activation in int8
     W4A8 = auto()  # Weight in int4, activation in int8
     FP8 = auto()  # Weight in float8, activation in float8
+    W4A8_MXFP = auto()  # MXFP4 weights and MXFP8 E4M3 activations
     MXFP4 = auto()  # both weight and activation in MXFP4
     HIF8 = auto()  # HiFloat8 W8A8; uint8 is only its payload carrier
     MXFP8 = auto()  # Float8 payload with E8M0 block scales
 
 
-MX_QUANT_TYPES = (LinearQuantType.MXFP4, LinearQuantType.MXFP8)
+MX_QUANT_TYPES = (LinearQuantType.MXFP4, LinearQuantType.MXFP8, LinearQuantType.W4A8_MXFP)
 MXFP8_GROUP_SIZE = 32
 
 
@@ -53,9 +54,21 @@ class QuantizeLinearAction(StrEnum):
     W8A8_DYNAMIC = "W8A8_DYNAMIC"
     W4A8_DYNAMIC = "W4A8_DYNAMIC"
     FP8 = "FP8"
-    MXFP4 = "MXFP4"
-    MXFP8 = "MXFP8"
+    W4A4_MXFP = "W4A4_MXFP"
+    W4A8_MXFP = "W4A8_MXFP"
+    W8A8_MXFP = "W8A8_MXFP"
     HIF8 = "HIF8"
+
+
+# Pre-rename CLI spellings, still accepted for backward compatibility (see
+# cli.spec_cli.make_enum_type): saved configs and scripts that pass these
+# values are transparently upgraded to the current members. Attached after
+# the class body because StrEnum treats in-body dict literals as member
+# aliases.
+QuantizeLinearAction.CLI_ALIASES = {
+    "MXFP4": "W4A4_MXFP",
+    "MXFP8": "W8A8_MXFP",
+}
 
 
 class QuantizeAttentionAction(StrEnum):

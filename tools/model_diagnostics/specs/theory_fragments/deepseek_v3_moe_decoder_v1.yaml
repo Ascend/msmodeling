@@ -188,6 +188,6 @@ stages:
       # The in-model shared expert has no dedicated Runtime wrapper. Its first
       # observable operation is the gate/up linear, so a linear boundary is the
       # narrowest boundary that preserves the complete shared FFN contract.
-      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, mxfp4_linear]
+      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, w4a4_mxfp_linear]
       ignored_operator_groups: [quantization, dtype_cast, slice_select, collective_communication, rms_norm_kernels, shape_views, tensor_storage, tensor_split]
       ignored_operators: [add, siso_reshape_and_cache, layer_norm, permute, t, transpose, bmm, cat, index_put, index_copy, index_copy_]

@@ -97,7 +97,7 @@ Always ask:
 If customize:
 - ask for linear quantization action
 - ask for attention quantization action
-- if linear is `MXFP4`, ask whether to keep group size 32
+- if linear is `W4A4_MXFP`, ask whether to keep group size 32
 
 ## Step 6: Prefix Cache And MTP
 

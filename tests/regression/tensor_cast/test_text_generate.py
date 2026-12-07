@@ -417,7 +417,7 @@ class TestTextGenerate(TextGenerateTestMixin, unittest.TestCase):
             context_length=0,
             do_compile=False,
             allow_graph_break=False,
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
         )
         model_runner = ModelRunner(user_input)
         result = model_runner.run_inference(generate_inputs_func=generate_inputs)
@@ -433,7 +433,7 @@ class TestTextGenerate(TextGenerateTestMixin, unittest.TestCase):
             context_length=100,
             do_compile=False,
             allow_graph_break=False,
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
         )
         model_runner = ModelRunner(user_input)
         result = model_runner.run_inference(generate_inputs_func=generate_inputs)
@@ -452,7 +452,7 @@ class TestTextGenerate(TextGenerateTestMixin, unittest.TestCase):
             context_length=50,
             do_compile=False,
             allow_graph_break=False,
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
         )
         model_runner = ModelRunner(user_input)
         result = model_runner.run_inference(generate_inputs_func=generate_inputs)
@@ -2041,7 +2041,7 @@ class TestUserInputConfigPrintInfo(unittest.TestCase):
             image_batch_size=1,
             image_height=720,
             image_width=1080,
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
             quantize_attention_action=QuantizeAttentionAction.INT8,
         )
 
@@ -2057,7 +2057,7 @@ class TestUserInputConfigPrintInfo(unittest.TestCase):
         self.assertIn("Input Length (per query): 128", output)
         self.assertIn("Context Length (per query): 256", output)
         self.assertIn("Is Decode: True", output)
-        self.assertIn("Quantization Linear: MXFP4", output)
+        self.assertIn("Quantization Linear: W4A4_MXFP", output)
         self.assertIn("MXFP4 group size: 32", output)
         self.assertIn("Quantization Attention: INT8", output)
         self.assertIn("Group table averages by input shapes: True", output)

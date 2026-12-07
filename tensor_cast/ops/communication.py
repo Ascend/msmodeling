@@ -201,7 +201,7 @@ def _(
     return torch.empty_like(linear_out)
 
 
-@register_tensor_cast_op("mxfp4_linear_all_reduce")
+@register_tensor_cast_op("w4a4_mxfp_linear_all_reduce")
 def _(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -212,7 +212,7 @@ def _(
     rank: int,
     rank_group: List[int],
 ) -> torch.Tensor:
-    linear_out = torch.ops.tensor_cast.mxfp4_linear.default(
+    linear_out = torch.ops.tensor_cast.w4a4_mxfp_linear.default(
         x,
         w,
         x_scale,
@@ -223,7 +223,7 @@ def _(
     return torch.empty_like(linear_out)
 
 
-@register_tensor_cast_op("mxfp8_linear_all_reduce")
+@register_tensor_cast_op("w8a8_mxfp_linear_all_reduce")
 def _(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -234,7 +234,7 @@ def _(
     rank: int,
     rank_group: List[int],
 ) -> torch.Tensor:
-    linear_out = torch.ops.tensor_cast.mxfp8_linear.default(
+    linear_out = torch.ops.tensor_cast.w8a8_mxfp_linear.default(
         x,
         w,
         x_scale,

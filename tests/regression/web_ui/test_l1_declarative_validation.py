@@ -65,7 +65,7 @@ def _build_valid_params(spec):
         ("video_generate", "quantize-linear-action"),
     ],
 )
-@pytest.mark.parametrize("action", ["FP8", "MXFP4", "MXFP8"])
+@pytest.mark.parametrize("action", ["FP8", "W4A4_MXFP", "W8A8_MXFP", "W4A8_MXFP"])
 def test_linear_quant_mma_validates_web_cases_before_execution(module_id, quant_field, action):
     from tensor_cast.device import ATLAS_800
 

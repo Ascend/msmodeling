@@ -48,7 +48,8 @@ class MatmulAllReducePassTestCase(unittest.TestCase):
             do_compile=True,
             quantize_linear_action=quant_action,
             device="ATLAS_850_486T_128G"
-            if quant_action in (QuantizeLinearAction.FP8, QuantizeLinearAction.MXFP4, QuantizeLinearAction.MXFP8)
+            if quant_action
+            in (QuantizeLinearAction.FP8, QuantizeLinearAction.W4A4_MXFP, QuantizeLinearAction.W8A8_MXFP)
             else "TEST_DEVICE",
             num_mtp_tokens=0,
             num_hidden_layers_override=1,
@@ -80,12 +81,12 @@ class MatmulAllReducePassTestCase(unittest.TestCase):
                 "tensor_cast.fp8_linear_all_reduce.default",
             ),
             (
-                QuantizeLinearAction.MXFP4,
-                "tensor_cast.mxfp4_linear_all_reduce.default",
+                QuantizeLinearAction.W4A4_MXFP,
+                "tensor_cast.w4a4_mxfp_linear_all_reduce.default",
             ),
             (
-                QuantizeLinearAction.MXFP8,
-                "tensor_cast.mxfp8_linear_all_reduce.default",
+                QuantizeLinearAction.W8A8_MXFP,
+                "tensor_cast.w8a8_mxfp_linear_all_reduce.default",
             ),
         ]
     )

@@ -140,14 +140,25 @@ class DeviceProfile:
         self.all_device_profiles[self.name] = self
 
 
+# MMA dtype required by each Linear quantization action. W4A4_MXFP runs the
+# MXFP4 payload natively (FP4 MMA); W4A8_MXFP follows the A5 MXA8W4 reference
+# path where the on-chip FP4->FP8 conversion feeds FP8 MMA; W8A8_MXFP and FP8
+# are FP8 end to end. One row per action keeps dtype and error format in sync.
+_LINEAR_QUANT_MMA_FORMATS = {
+    "W4A4_MXFP": (DTYPE_FP4, "FP4"),
+    "W8A8_MXFP": (DTYPE_FP8, "FP8"),
+    "W4A8_MXFP": (DTYPE_FP8, "FP8"),
+    "FP8": (DTYPE_FP8, "FP8"),
+}
+
+
 def require_linear_quant_mma(device_profile: DeviceProfile, *actions: str) -> None:
     """Validate the selected Linear formats against the device's MMA capabilities."""
-    requested = sorted({action for action in actions if action in ("MXFP8", "MXFP4", "FP8")})
+    requested = sorted({action for action in actions if action in _LINEAR_QUANT_MMA_FORMATS})
     for action in requested:
-        dtype = DTYPE_FP4 if action == "MXFP4" else DTYPE_FP8
+        dtype, format_name = _LINEAR_QUANT_MMA_FORMATS[action]
         peak = device_profile.mma_ops.get(dtype, 0)
         if not math.isfinite(peak) or peak <= 0:
-            format_name = "FP4" if action == "MXFP4" else "FP8"
             raise ValueError(
                 f"{action} Linear quantization simulation requires a positive {format_name} MMA rate "
                 f"on {device_profile.name}."

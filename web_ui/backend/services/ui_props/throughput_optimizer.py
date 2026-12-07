@@ -88,8 +88,8 @@ VALIDATOR_UI = {
     "linearQuantMma": {
         "fields": ["device", "quantize-linear-action", "quantize-non-expert-linear-action"],
         "message": I18nText(
-            "FP8、MXFP4 和 MXFP8 线性层量化需要设备具备对应的 MMA 峰值",
-            "FP8, MXFP4 and MXFP8 linear quantization require corresponding device MMA peak rates",
+            "FP8 与 MXFP（W4A4/W4A8/W8A8）线性层量化需要设备具备对应的 MMA 峰值",
+            "FP8 and MXFP (W4A4/W4A8/W8A8) linear quantization require corresponding device MMA peak rates",
         ),
     },
     "targetQpsNumDevicesSemantics": {
@@ -321,8 +321,9 @@ UI: dict[str, UIFieldProps] = {
                 {'value': 'W4A8_DYNAMIC', 'label': 'W4A8_DYNAMIC'},
                 {'value': 'FP8', 'label': 'FP8'},
                 {'value': 'HIF8', 'label': 'HIF8'},
-                {'value': 'MXFP4', 'label': 'MXFP4'},
-                {'value': 'MXFP8', 'label': 'MXFP8'},
+                {'value': 'W4A4_MXFP', 'label': 'W4A4_MXFP'},
+                {'value': 'W4A8_MXFP', 'label': 'W4A8_MXFP'},
+                {'value': 'W8A8_MXFP', 'label': 'W8A8_MXFP'},
             ],
         },
         multi_values=True,
@@ -418,8 +419,8 @@ UI: dict[str, UIFieldProps] = {
     "mxfp4-group-size": UIFieldProps(
         label=I18nText("MXFP4 分组大小", "MXFP4 Group Size"),
         tooltip=I18nText(
-            "MXFP4 量化的分组大小（>0，≤1e6）。此字段仅在 quantize_linear_action 或 quantize_non_expert_linear_action 包含 MXFP4 时有效",
-            "MXFP4 quantization group size (>0, ≤1e6). This field is only effective when quantize_linear_action or quantize_non_expert_linear_action contains MXFP4",
+            "MXFP4 量化的分组大小（>0，≤1e6）。此字段仅在 quantize_linear_action 或 quantize_non_expert_linear_action 选择 W4A4_MXFP 或 W4A8_MXFP 时有效",
+            "MXFP4 quantization group size (>0, ≤1e6). This field is only effective when quantize_linear_action or quantize_non_expert_linear_action selects W4A4_MXFP or W4A8_MXFP",
         ),
         default=32,
         group={"zh": "量化", "en": "Quantization"},

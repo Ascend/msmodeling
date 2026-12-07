@@ -217,7 +217,7 @@ def test_cpu_tensors_produce_quantization_metadata():
 
 def test_nonexpert_override_and_mxfp4_kwargs_do_not_leak():
     cfg = create_quant_config(
-        "MXFP4", "HIF8", weight_group_size=32, weight_quant_granularity=QuantGranularity.PER_GROUP
+        "W4A4_MXFP", "HIF8", weight_group_size=32, weight_quant_granularity=QuantGranularity.PER_GROUP
     )
     nonexpert = get_quant_config("model.layers.0.self_attn.q_proj", cfg, "default")
     expert = get_quant_config("model.layers.0.mlp.experts.0.gate_proj", cfg, "default")

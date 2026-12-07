@@ -126,7 +126,7 @@ def run_inference(
             "Provide an authorized local Diffusers config directory."
         ) from exc
     quant_kwargs = {}
-    if quantize_linear_action == QuantizeLinearAction.MXFP4:
+    if quantize_linear_action == QuantizeLinearAction.W4A4_MXFP:
         quant_kwargs.update(
             weight_group_size=mxfp4_group_size,
             weight_quant_granularity=QuantGranularity.PER_GROUP,

@@ -66,6 +66,7 @@ def _(
 
 @register_tensor_cast_op("grouped_matmul_fp8")
 @register_tensor_cast_op("grouped_matmul_mxfp4")
+@register_tensor_cast_op("grouped_matmul_w4a8_mxfp")
 @register_tensor_cast_op("grouped_matmul_mxfp8")
 def _(
     x: List[torch.Tensor],
@@ -102,7 +103,11 @@ def grouped_matmul_hif8(
         validate_hif8_matmul(xi, wi, xsi, wsi, bi, out_dtype)
         if wi.shape[1] != w[0].shape[1]:
             raise ValueError("HIF8 GMM experts must share the output width")
-    return torch.empty((sum(xi.shape[0] for xi in x), w[0].shape[1]), dtype=out_dtype, device=x[0].device)
+    return torch.empty(
+        (sum(xi.shape[0] for xi in x), w[0].shape[1]),
+        dtype=out_dtype,
+        device=x[0].device,
+    )
 
 
 def _grouped_matmul_swiglu_out(
@@ -272,6 +277,54 @@ def _(
         torch.empty((M, swiglu_width), dtype=torch.int4, device="meta"),
         torch.empty((M, scale_width), dtype=torch.float8_e8m0fnu, device="meta"),
     )
+
+
+@register_tensor_cast_op("grouped_matmul_w4a8_mxfp_swiglu")
+def _(
+    x: List[torch.Tensor],
+    w: List[torch.Tensor],
+    w_scale: List[torch.Tensor],
+    x_scale: List[torch.Tensor],
+    bias: List[Optional[torch.Tensor]],
+    out_dtype: Optional[torch.dtype],
+    *,
+    is_mtp_unfused: bool = False,
+) -> torch.Tensor:
+    """Fused W4A8 MXFP grouped matmul (FP4 weights, MXFP8 activations) + SwiGLU.
+
+    Weight tensors follow the ``grouped_matmul_w4a8_mxfp`` convention:
+    ``w[i]`` is ``(K, N_gate_up)`` with the FP4 payload carrier dtype, and the
+    output halves the gate+up width just like the other GMM+SwiGLU meta ops.
+    """
+    if out_dtype is None:
+        out_dtype = x[0].dtype if x else torch.float32
+    return _grouped_matmul_swiglu_out(x, w, out_dtype, packed_4bit_weight=False)
+
+
+@register_tensor_cast_op("grouped_matmul_w4a8_mxfp_swiglu_quant")
+def _(
+    x: List[torch.Tensor],
+    w: List[torch.Tensor],
+    w_scale: List[torch.Tensor],
+    x_scale: List[torch.Tensor],
+    bias: List[Optional[torch.Tensor]],
+    out_dtype: Optional[torch.dtype],
+    group_size: int,
+    *,
+    is_mtp_unfused: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused W4A8 MXFP GMM1 + SwiGLU + post-activation MXFP8 block quant.
+
+    GMM2 consumes the same MXFP8 E4M3 payload/E8M0 scale pair that
+    ``dynamic_quantize_mxfp8`` would emit, so the requantization is folded
+    into the native kernel without materializing a high-precision
+    intermediate.  ``out_dtype`` describes the floating epilogue computation
+    before quantization; it is retained for performance modeling.
+    """
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+    out = _grouped_matmul_swiglu_out(x, w, out_dtype or torch.bfloat16, packed_4bit_weight=False)
+    return torch.ops.tensor_cast.dynamic_quantize_mxfp8(out, group_size=group_size)
 
 
 @register_tensor_cast_op("grouped_matmul_mxfp8_swiglu_quant")

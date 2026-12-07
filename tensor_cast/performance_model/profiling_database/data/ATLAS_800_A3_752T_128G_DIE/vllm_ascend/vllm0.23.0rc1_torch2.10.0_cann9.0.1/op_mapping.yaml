@@ -420,7 +420,7 @@ operator_mappings:
     notes: >
       [LOW] FP8 matmul; mapping to QuantBatchMatmulV3 is a design assumption, to be verified by FP8 profiling.
 
-  "tensor_cast.mxfp4_linear.default":
+  "tensor_cast.w4a4_mxfp_linear.default":
     kernel_type: QuantBatchMatmulV3
     tc_input_count: 2
     compute_subcategory: quantized_matmul
@@ -1097,7 +1097,7 @@ operator_mappings:
     notes: >
       [LOW] FP8 linear + all_reduce via MC2.
 
-  "tensor_cast.mxfp4_linear_all_reduce.default":
+  "tensor_cast.w4a4_mxfp_linear_all_reduce.default":
     composite: true
     sub_kernels: [QuantBatchMatmulV3, hcom_allReduce_]
     tc_input_count: 2

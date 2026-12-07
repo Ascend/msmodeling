@@ -35,6 +35,9 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
             torch.ops.tensor_cast.grouped_matmul_quant_int4_swiglu.default
         ),
         torch.ops.tensor_cast.grouped_matmul_mxfp4.default: (torch.ops.tensor_cast.grouped_matmul_mxfp4_swiglu.default),
+        torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp.default: (
+            torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_swiglu.default
+        ),
         torch.ops.tensor_cast.grouped_matmul_fp8.default: (torch.ops.tensor_cast.grouped_matmul_fp8_swiglu.default),
     }
 
@@ -46,6 +49,10 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
         torch.ops.tensor_cast.grouped_matmul_mxfp8.default: (
             torch.ops.tensor_cast.dynamic_quantize_mxfp8.default,
             torch.ops.tensor_cast.grouped_matmul_mxfp8_swiglu_quant.default,
+        ),
+        torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp.default: (
+            torch.ops.tensor_cast.dynamic_quantize_mxfp8.default,
+            torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_swiglu_quant.default,
         ),
     }
 

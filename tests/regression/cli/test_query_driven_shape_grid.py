@@ -358,7 +358,7 @@ def test_int4_packed_weight_op_registry_matches_core_names() -> None:
     assert not _is_int4_packed_weight_op("aten.mm.default")
     assert not _is_int4_packed_weight_op("")
     # Names merely containing "int4" (e.g. mxfp4) must not be absorbed.
-    assert not _is_int4_packed_weight_op("tensor_cast.mxfp4_linear_int4.default")
+    assert not _is_int4_packed_weight_op("tensor_cast.w4a4_mxfp_linear_int4.default")
 
 
 def test_int4_packed_restore_rejects_malformed_rank_fail_closed() -> None:

@@ -174,7 +174,7 @@ QUANTIZE_LINEAR_ACTION = Param(
     default=QuantizeLinearAction.W8A8_DYNAMIC,
     choices=list(QuantizeLinearAction),
     group="Quantization Options",
-    cli_help="Quantize all linear layers (symmetric quant).",
+    cli_help="Quantize all linear layers (symmetric quant). Use W4A4_MXFP or W4A8_MXFP for MXFP4 weights.",
 )
 
 QUANTIZE_NON_EXPERT_LINEAR_ACTION = Param(

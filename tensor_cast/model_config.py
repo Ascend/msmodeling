@@ -136,18 +136,18 @@ class LinearQuantConfig:
                 raise ValueError(f"{name} quantization only supports symmetric scheme")
             if self.activation_scale is not None or self.activation_offset is not None:
                 raise ValueError(f"{name} quantization does not support static activation quantization")
-        if self.quant_type == LinearQuantType.MXFP8:
+        if self.quant_type in (LinearQuantType.MXFP8, LinearQuantType.W4A8_MXFP):
             if self.weight_group_size != MXFP8_GROUP_SIZE:
-                raise ValueError(f"MXFP8 requires weight_group_size={MXFP8_GROUP_SIZE}")
+                raise ValueError(f"{self.quant_type.name} requires weight_group_size={MXFP8_GROUP_SIZE}")
             if (
                 self.weight_quant_granularity != QuantGranularity.PER_GROUP
                 or self.weight_quant_scheme != QuantScheme.SYMMETRIC
             ):
-                raise ValueError("MXFP8 requires symmetric PER_GROUP weight quantization")
+                raise ValueError(f"{self.quant_type.name} requires symmetric PER_GROUP weight quantization")
             if self.weight_offset is not None:
-                raise ValueError("MXFP8 does not support weight_offset")
+                raise ValueError(f"{self.quant_type.name} does not support weight_offset")
             if self.weight_scale is not None and self.weight_scale.dtype != torch.float8_e8m0fnu:
-                raise ValueError("MXFP8 weight_scale must have E8M0 dtype")
+                raise ValueError(f"{self.quant_type.name} weight_scale must have E8M0 dtype")
 
     def _validate_hif8(self):
         if self.weight_quant_granularity is None:

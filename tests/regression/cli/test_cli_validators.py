@@ -31,6 +31,8 @@ import pytest
 from cli.registry import validators as V
 from cli.registry.argparse_adapter import build_argparser, parse_module_args
 from cli.registry.modules import get_spec
+from cli.spec_cli import make_enum_type
+from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
 from tests.helpers.cli_runner import run_cli_main
 
 
@@ -613,7 +615,7 @@ def test_per_layer_pipeline_requires_divisible_device_count():
 
 
 @pytest.mark.parametrize("module_id", ["text_generate", "throughput_optimizer", "image_generate", "video_generate"])
-@pytest.mark.parametrize("action", ["FP8", "MXFP4", "MXFP8"])
+@pytest.mark.parametrize("action", ["FP8", "W4A4_MXFP", "W8A8_MXFP", "W4A8_MXFP"])
 def test_linear_quant_mma_rejects_unsupported_device_before_execution(module_id, action, capsys):
     from tensor_cast.device import ATLAS_800
 
@@ -642,7 +644,7 @@ def test_linear_quant_mma_rejects_unsupported_device_before_execution(module_id,
     assert f"{action} Linear quantization simulation requires a positive" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("action", ["FP8", "MXFP4", "MXFP8", "mxfp8"])
+@pytest.mark.parametrize("action", ["FP8", "W4A4_MXFP", "W8A8_MXFP", "W4A8_MXFP", "w8a8_mxfp"])
 def test_linear_quant_mma_uses_mma_capabilities(action):
     from tensor_cast.device import A5, ATLAS_800
 
@@ -659,8 +661,51 @@ def test_linear_quant_mma_uses_mma_capabilities(action):
 def test_linear_quant_mma_checks_every_selected_device(flag):
     from tensor_cast.device import ATLAS_800
 
-    params = {"device": ["TEST_DEVICE", ATLAS_800.A3_752T_128G_DIE.name], flag: "MXFP8"}
+    params = {"device": ["TEST_DEVICE", ATLAS_800.A3_752T_128G_DIE.name], flag: "W8A8_MXFP"}
     error = V.linear_quant_mma(params)
     assert "requires a positive FP8 MMA rate" in error
     assert ATLAS_800.A3_752T_128G_DIE.name in error
-    assert V.linear_quant_mma({"device": ["TEST_DEVICE"], flag: "MXFP8"}) is None
+    assert V.linear_quant_mma({"device": ["TEST_DEVICE"], flag: "W8A8_MXFP"}) is None
+
+
+@pytest.mark.parametrize(
+    "legacy,expected",
+    [("MXFP4", QuantizeLinearAction.W4A4_MXFP), ("MXFP8", QuantizeLinearAction.W8A8_MXFP)],
+)
+@pytest.mark.parametrize("flag", ["--quantize-linear-action", "--quantize-non-expert-linear-action"])
+def test_retired_mx_action_spellings_upgrade_to_current_members(legacy, expected, flag):
+    """Saved configs/scripts passing the pre-rename MXFP4/MXFP8 values keep
+    running after the W4A4_MXFP/W8A8_MXFP rename (issue #692 review).
+    """
+    spec = get_spec("text_generate")
+    parser = build_argparser(spec)
+    argv = [
+        "prog",
+        "--model-id",
+        "offline/model",
+        "--device",
+        "TEST_DEVICE",
+        "--num-queries",
+        "1",
+        "--query-length",
+        "128",
+        flag,
+        legacy,
+    ]
+    with patch.object(sys, "argv", argv):
+        args = parse_module_args(spec, parser)
+    attr = flag.removeprefix("--").replace("-", "_")
+    assert getattr(args, attr) is expected
+
+
+def test_retired_mx_action_spellings_accept_arbitrary_case():
+    """Alias matching shares the kebab-case normalization, so `--quantize
+    -linear-action mxfp4` parses too.
+    """
+    parse_fn, _meta = make_enum_type(QuantizeLinearAction, "--quantize-linear-action")
+
+    assert parse_fn("MXFP4") is QuantizeLinearAction.W4A4_MXFP
+    assert parse_fn("mxfp8") is QuantizeLinearAction.W8A8_MXFP
+    assert parse_fn("w4a4-mxfp") is QuantizeLinearAction.W4A4_MXFP
+    with pytest.raises(Exception, match="invalid choice 'MXFP16'"):
+        parse_fn("MXFP16")

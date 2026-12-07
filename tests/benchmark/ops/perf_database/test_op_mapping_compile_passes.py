@@ -59,7 +59,7 @@ class CompilePassOpMappingTest(unittest.TestCase):
             "tensor_cast.static_quant_linear_all_reduce.default",
             "tensor_cast.static_quant_linear_int4_all_reduce.default",
             "tensor_cast.fp8_linear_all_reduce.default",
-            "tensor_cast.mxfp4_linear_all_reduce.default",
+            "tensor_cast.w4a4_mxfp_linear_all_reduce.default",
         ]
         for op in quant_mc2_ops:
             with self.subTest(op=op):

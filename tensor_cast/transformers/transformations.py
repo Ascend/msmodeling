@@ -1593,7 +1593,7 @@ def _quantize_deepseek_v41_native_dspark(model: "ModelWrapperBase") -> None:
     draft_quant = QuantConfig()
     fp8 = create_linear_quant_config(QuantizeLinearAction.FP8)
     mxfp4 = create_linear_quant_config(
-        QuantizeLinearAction.MXFP4,
+        QuantizeLinearAction.W4A4_MXFP,
         weight_group_size=32,
         weight_quant_granularity=QuantGranularity.PER_GROUP,
     )

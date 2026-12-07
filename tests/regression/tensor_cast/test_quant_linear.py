@@ -26,12 +26,22 @@ from tensor_cast.device import A5, TEST_DEVICE
 from tensor_cast.layers.mla import MultiheadLatentAttentionTensorCast
 from tensor_cast.layers.quant_linear import QuantLinearBase, TensorCastQuantLinear
 from tensor_cast.layers.sampler import SamplingMetadata
-from tensor_cast.model_config import LinearQuantConfig, MlaConfig, ModelConfig, MtpConfig, ParallelConfig, QuantConfig
+from tensor_cast.model_config import (
+    LinearQuantConfig,
+    MlaConfig,
+    ModelConfig,
+    MtpConfig,
+    ParallelConfig,
+    QuantConfig,
+)
 from tensor_cast.patch_torch import patch_torch
 from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
 from tensor_cast.quantize_utils import LinearQuantType, QuantGranularity, QuantScheme
 from tensor_cast.runtime import Runtime
-from tensor_cast.transformers.custom_model_registry import get_moe_config, get_mtp_block_module_name
+from tensor_cast.transformers.custom_model_registry import (
+    get_moe_config,
+    get_mtp_block_module_name,
+)
 from tensor_cast.transformers.model import TransformerModel
 from tensor_cast.transformers.utils import AutoModelConfigLoader
 from tensor_cast.utils import DTYPE_FP8
@@ -693,7 +703,7 @@ class TestQuantLinear(QuantLinearTestMixin, unittest.TestCase):
         result = runtime.table_averages()
         # Check that MXFP4 operations are being used
         self.assertIn("tensor_cast.dynamic_quantize_mxfp4.default", result)
-        self.assertIn("tensor_cast.mxfp4_linear.default", result)
+        self.assertIn("tensor_cast.w4a4_mxfp_linear.default", result)
 
     def test_fp8_weight_quantization(self):
         """Test that FP8 weights are properly quantized during initialization."""
@@ -751,11 +761,26 @@ def test_fused_quantized_activation_preserves_float_output_dtype(output_dtype):
     assert actual.dtype == (torch.bfloat16 if output_dtype is None else output_dtype)
 
 
-def test_mxfp8_linear_records_block_scales_and_fp8_mma():
+@pytest.mark.parametrize(
+    "action,op,weight_dtype",
+    [
+        (
+            QuantizeLinearAction.W8A8_MXFP,
+            torch.ops.tensor_cast.w8a8_mxfp_linear.default,
+            torch.float8_e4m3fn,
+        ),
+        (
+            QuantizeLinearAction.W4A8_MXFP,
+            torch.ops.tensor_cast.w4a8_mxfp_linear.default,
+            torch.int4,
+        ),
+    ],
+)
+def test_mx_linear_records_block_scales_and_fp8_mma(action, op, weight_dtype):
     device = A5.A850_486T_128G
     layer = TensorCastQuantLinear(
         torch.nn.Linear(65, 4, device="meta", dtype=torch.bfloat16),
-        create_linear_quant_config(QuantizeLinearAction.MXFP8),
+        create_linear_quant_config(action),
     )
     x = torch.empty(2, 3, 65, device="meta", dtype=torch.bfloat16)
 
@@ -766,20 +791,108 @@ def test_mxfp8_linear_records_block_scales_and_fp8_mma():
     assert out.dtype == torch.bfloat16
     assert layer.weight_scale.shape == (4, 3)
     assert layer.weight_scale.dtype == torch.float8_e8m0fnu
-    info = next(info for info in runtime.op_invoke_infos if info.func == torch.ops.tensor_cast.mxfp8_linear.default)
+    info = next(info for info in runtime.op_invoke_infos if info.func == op)
     x_quant, w_quant, x_scale, w_scale, *_ = info.args
-    assert x_quant.dtype == w_quant.dtype == torch.float8_e4m3fn
+    assert x_quant.dtype == torch.float8_e4m3fn
+    assert w_quant.dtype == weight_dtype
+    weight_bytes = 130 if weight_dtype == torch.int4 else 260
+    assert info.get_perf_properties().memory_read_bytes == 6 * 65 + weight_bytes + 6 * 3 + 4 * 3 + 4 * 2
     assert x_scale.shape == (6, 3)
     assert x_scale.dtype == torch.float8_e8m0fnu
     assert w_scale.shape == (4, 3)
     assert info.get_perf_properties().compute_ops[torch.float8_e4m3fn].mma_ops == 2 * 6 * 65 * 4
 
 
+def test_mx_activation_quant_table_covers_every_mx_type():
+    """A new MX type must register an activation op; no inverted-default fallback."""
+    from tensor_cast.core.quantization.datatypes import MX_QUANT_TYPES
+    from tensor_cast.layers.quant_linear import _MX_ACTIVATION_QUANT_OPS
+
+    assert set(_MX_ACTIVATION_QUANT_OPS) == set(MX_QUANT_TYPES)
+    assert _MX_ACTIVATION_QUANT_OPS[LinearQuantType.MXFP4] is torch.ops.tensor_cast.dynamic_quantize_mxfp4
+    assert _MX_ACTIVATION_QUANT_OPS[LinearQuantType.MXFP8] is torch.ops.tensor_cast.dynamic_quantize_mxfp8
+    assert _MX_ACTIVATION_QUANT_OPS[LinearQuantType.W4A8_MXFP] is torch.ops.tensor_cast.dynamic_quantize_mxfp8
+
+
+def test_w4a8_mxfp_grouped_experts_keep_packed_weights_and_use_fp8_compute():
+    device = A5.A950_486T_128G
+    rows = (1, 3)
+    x = [torch.empty(m, 64, dtype=torch.float8_e4m3fn, device="meta") for m in rows]
+    w = [torch.empty(64, 16, dtype=torch.int4, device="meta") for _ in rows]
+    xs = [torch.empty(m, 2, dtype=torch.float8_e8m0fnu, device="meta") for m in rows]
+    ws = [torch.empty(16, 2, dtype=torch.float8_e8m0fnu, device="meta") for _ in rows]
+    with Runtime(AnalyticPerformanceModel(device), device) as runtime:
+        out = torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp(x, w, ws, xs, [None, None], torch.bfloat16)
+    assert out.shape == (4, 16)
+    props = runtime.op_invoke_infos[-1].get_perf_properties()
+    assert props.memory_read_bytes == 4 * 64 + 2 * 64 * 16 // 2 + 2 * 16 * 2 + 4 * 2
+    assert props.compute_ops[torch.float8_e4m3fn].mma_ops == 2 * 4 * 64 * 16
+
+
+def test_w4a8_mxfp_grouped_swiglu_quant_charges_fp8_mma_and_emits_mxfp8_activation():
+    """GMM1+SwiGLU+requant fusion: FP8 MMA on the full gate+up width, MXFP8 output."""
+    device = A5.A950_486T_128G
+    rows = (1, 3)
+    x = [torch.empty(m, 64, dtype=torch.float8_e4m3fn, device="meta") for m in rows]
+    w = [torch.empty(64, 32, dtype=torch.int4, device="meta") for _ in rows]
+    xs = [torch.empty(m, 2, dtype=torch.float8_e8m0fnu, device="meta") for m in rows]
+    ws = [torch.empty(32, 2, dtype=torch.float8_e8m0fnu, device="meta") for _ in rows]
+    with Runtime(AnalyticPerformanceModel(device), device) as runtime:
+        payload, scale = torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_swiglu_quant(
+            x, w, ws, xs, [None, None], torch.bfloat16, 32
+        )
+    assert payload.shape == (4, 16)
+    assert payload.dtype == torch.float8_e4m3fn
+    assert scale.shape == (4, 1)
+    assert scale.dtype == torch.float8_e8m0fnu
+    props = runtime.op_invoke_infos[-1].get_perf_properties()
+    # GMM1 spans the full gate+up width (N=32); MMA is counted on FP8 activations.
+    assert props.compute_ops[torch.float8_e4m3fn].mma_ops == 2 * 4 * 64 * 32
+
+
 @pytest.mark.parametrize("group_size", [None, 0, -1])
-def test_mxfp8_layer_rejects_mutated_invalid_group_size_before_allocating_scales(group_size):
+def test_mxfp8_layer_rejects_mutated_invalid_group_size_before_allocating_scales(
+    group_size,
+):
     from tensor_cast.core.quantization.config import create_linear_quant_config
 
-    config = create_linear_quant_config("MXFP8")
+    config = create_linear_quant_config("W8A8_MXFP")
     config.weight_group_size = group_size
     with pytest.raises(ValueError, match="MXFP8 requires a positive weight_group_size"):
         TensorCastQuantLinear(torch.nn.Linear(64, 32, device="meta"), config)
+
+
+def test_w4a8_mxfp_layer_fails_fast_when_mx_activation_op_unregistered(monkeypatch):
+    """An MX type without a registered activation quant op must fail fast.
+
+    Deleting the _MX_ACTIVATION_QUANT_OPS entry simulates adding a new MX
+    LinearQuantType without registering its activation quant op: the forward
+    raises instead of silently falling back to another quant path.
+    """
+    import tensor_cast.layers.quant_linear as quant_linear_mod
+    from tensor_cast.core.quantization.config import create_linear_quant_config
+
+    config = create_linear_quant_config("W4A8_MXFP")
+    layer = TensorCastQuantLinear(torch.nn.Linear(64, 32, device="meta"), config)
+    monkeypatch.delitem(quant_linear_mod._MX_ACTIVATION_QUANT_OPS, LinearQuantType.W4A8_MXFP)
+    x = torch.empty(2, 64, dtype=torch.bfloat16, device="meta")
+    with pytest.raises(ValueError, match="no MX activation quant op registered"):
+        layer(x)
+
+
+def test_grouped_matmul_w4a8_mxfp_swiglu_defaults_out_dtype_for_empty_x():
+    """out_dtype=None with no experts falls back to float32 without crashing."""
+    out = torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_swiglu([], [], [], [], [], None)
+
+    assert out.shape == (0, 0)
+    assert out.dtype == torch.float32
+
+
+def test_grouped_matmul_w4a8_mxfp_swiglu_quant_rejects_non_positive_group_size():
+    x = [torch.empty(2, 64, dtype=torch.float8_e4m3fn, device="meta")]
+    w = [torch.empty(64, 32, dtype=torch.int4, device="meta")]
+    xs = [torch.empty(2, 2, dtype=torch.float8_e8m0fnu, device="meta")]
+    ws = [torch.empty(32, 2, dtype=torch.float8_e8m0fnu, device="meta")]
+
+    with pytest.raises(ValueError, match="group_size must be positive"):
+        torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_swiglu_quant(x, w, ws, xs, [None], torch.bfloat16, 0)

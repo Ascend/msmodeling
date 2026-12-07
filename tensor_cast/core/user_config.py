@@ -409,7 +409,7 @@ class UserInputConfig:
             )
         if self.quantize_linear_action != QuantizeLinearAction.DISABLED:
             print(f"Quantization Linear: {self.quantize_linear_action}, quantize LM Head: {self.quantize_lmhead}")
-            if self.quantize_linear_action == QuantizeLinearAction.MXFP4:
+            if self.quantize_linear_action == QuantizeLinearAction.W4A4_MXFP:
                 print(f"  MXFP4 group size: {self.mxfp4_group_size}")
         else:
             print("Quantization Linear: Disabled")
@@ -476,7 +476,14 @@ class UserInputConfig:
             self.quantize_linear_action,
             self.quantize_non_expert_linear_action,
         ]
-        if QuantizeLinearAction.MXFP4 in linear_actions:
+        # Forward the group size for every MX action so an illegal value
+        # fails validation in create_linear_quant_config instead of being
+        # silently replaced by the 32-element default.
+        if (
+            QuantizeLinearAction.W4A4_MXFP in linear_actions
+            or QuantizeLinearAction.W4A8_MXFP in linear_actions
+            or QuantizeLinearAction.W8A8_MXFP in linear_actions
+        ):
             from ..quantize_utils import QuantGranularity
 
             extra_kwargs.update(

@@ -31,6 +31,16 @@ from ..quantize_utils import (
 )
 from ..utils import DTYPE_FP4, DTYPE_FP8
 
+# Explicit activation-quant op per MX type. W4A8_MXFP and MXFP8 both emit
+# MXFP8 E4M3 activations; MXFP4 quantizes activations to its own payload.
+# A new MX type must register here (fail-fast) instead of silently falling
+# into the mxfp8 activation path via an inverted default.
+_MX_ACTIVATION_QUANT_OPS = {
+    LinearQuantType.MXFP4: torch.ops.tensor_cast.dynamic_quantize_mxfp4,
+    LinearQuantType.MXFP8: torch.ops.tensor_cast.dynamic_quantize_mxfp8,
+    LinearQuantType.W4A8_MXFP: torch.ops.tensor_cast.dynamic_quantize_mxfp8,
+}
+
 
 class QuantLinearBase(torch.nn.Module):
     """
@@ -76,7 +86,7 @@ class QuantLinearBase(torch.nn.Module):
                 )
             else:
                 weight_scale = weight_scale.to(device=linear_layer.weight.device)
-        elif quant_config.quant_type == LinearQuantType.MXFP8:
+        elif quant_config.quant_type in (LinearQuantType.MXFP8, LinearQuantType.W4A8_MXFP):
             if weight_scale is None:
                 groups = (self.in_features + quant_config.weight_group_size - 1) // quant_config.weight_group_size
                 weight_scale = torch.empty(
@@ -169,7 +179,7 @@ class QuantLinearBase(torch.nn.Module):
         """Generic quantization function."""
         if self.quant_config.quant_type == LinearQuantType.HIF8:
             return torch.empty_like(tensor, dtype=HIF8_STORAGE_DTYPE)
-        if self.quant_config.quant_type == LinearQuantType.MXFP8:
+        if self.quant_config.quant_type in (LinearQuantType.MXFP8, LinearQuantType.W4A8_MXFP):
             return torch.empty_like(tensor, dtype=dtype)
         if offset is not None:
             # Asymmetric quantization
@@ -466,11 +476,12 @@ class TensorCastQuantLinear(QuantLinearBase):
                 dims = []
 
             if self.quant_config.quant_type in MX_QUANT_TYPES:
-                quantize_mx = (
-                    torch.ops.tensor_cast.dynamic_quantize_mxfp8
-                    if self.quant_config.quant_type == LinearQuantType.MXFP8
-                    else torch.ops.tensor_cast.dynamic_quantize_mxfp4
-                )
+                try:
+                    quantize_mx = _MX_ACTIVATION_QUANT_OPS[self.quant_config.quant_type]
+                except KeyError as error:
+                    raise ValueError(
+                        f"no MX activation quant op registered for {self.quant_config.quant_type}"
+                    ) from error
                 x, activation_scale = quantize_mx(x, group_size=self.group_size)
                 activation_offset = None
             elif self.quant_config.dynamic_quant_scheme == QuantScheme.SYMMETRIC:
@@ -514,11 +525,11 @@ class TensorCastQuantLinear(QuantLinearBase):
                 out_dtype=out_dtype,
             )
         elif self.quant_config.quant_type in MX_QUANT_TYPES:
-            mx_linear = (
-                torch.ops.tensor_cast.mxfp8_linear
-                if self.quant_config.quant_type == LinearQuantType.MXFP8
-                else torch.ops.tensor_cast.mxfp4_linear
-            )
+            mx_linear = {
+                LinearQuantType.MXFP8: torch.ops.tensor_cast.w8a8_mxfp_linear,
+                LinearQuantType.MXFP4: torch.ops.tensor_cast.w4a4_mxfp_linear,
+                LinearQuantType.W4A8_MXFP: torch.ops.tensor_cast.w4a8_mxfp_linear,
+            }[self.quant_config.quant_type]
             out = mx_linear(
                 x,
                 qweight,

@@ -120,8 +120,8 @@ class MergeLinearPass(TensorCastGraphModulePass):
         if node.target in (
             torch.ops.tensor_cast.fp8_linear.default,
             torch.ops.tensor_cast.hif8_linear.default,
-            torch.ops.tensor_cast.mxfp4_linear.default,
-            torch.ops.tensor_cast.mxfp8_linear.default,
+            torch.ops.tensor_cast.w4a4_mxfp_linear.default,
+            torch.ops.tensor_cast.w8a8_mxfp_linear.default,
         ):
             # Group by: x, x_scale, w_scale, out_dtype
             grouping_key_args = (0, 2, 5)
@@ -137,7 +137,7 @@ class MergeLinearPass(TensorCastGraphModulePass):
                     w_scale_key = n.args[w_scale] if shape == () else ndim_key(n, w_scale)
                 elif n.target == torch.ops.tensor_cast.fp8_linear.default:
                     w_scale_key = ndim_key(n, w_scale)
-                elif n.target == torch.ops.tensor_cast.mxfp8_linear.default:
+                elif n.target == torch.ops.tensor_cast.w8a8_mxfp_linear.default:
                     w_scale_key = shape_key(n, w_scale)[1:]
                 else:
                     w_scale_key = shape_key(n, w_scale)
@@ -281,8 +281,8 @@ class MergeLinearPass(TensorCastGraphModulePass):
                             w_offset_cat_node = insert_concat_node(insertion_point, w_offset_nodes, len(shape) - 1)
 
             if ref_node.target in (
-                torch.ops.tensor_cast.mxfp4_linear.default,
-                torch.ops.tensor_cast.mxfp8_linear.default,
+                torch.ops.tensor_cast.w4a4_mxfp_linear.default,
+                torch.ops.tensor_cast.w8a8_mxfp_linear.default,
             ):
                 # Weight scales are [N, K_groups], so merge along output channels.
                 w_scale_cat_node = insert_concat_node(insertion_point, w_scale_nodes, 0)

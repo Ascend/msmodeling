@@ -46,7 +46,7 @@ runtime_options:
     - static_quant_linear
     - static_quant_linear_int4
     - fp8_linear
-    - mxfp4_linear
+    - w4a4_mxfp_linear
     ignored_operators:
     - constant_pad_nd
   moe_combine:

@@ -34,7 +34,7 @@ stages:
         - static_quant_linear
         - static_quant_linear_int4
         - fp8_linear
-        - mxfp4_linear
+        - w4a4_mxfp_linear
       ignored_operator_groups: [slice_select, collective_communication, shape_views, tensor_storage]
       ignored_operators:
         - argmax

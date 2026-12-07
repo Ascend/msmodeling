@@ -234,7 +234,7 @@ def plan(args):
             if experts:
                 add(representative, decode, dfc=True, mtp=mtp)
         if experts:
-            for action in ('W8A8_DYNAMIC', 'MXFP4'):
+            for action in ('W8A8_DYNAMIC', 'W4A4_MXFP', 'W4A8_MXFP'):
                 if action in {str(a) for a in QuantizeLinearAction}:
                     add(representative, decode, dfc=True, linear=action)
     result = []

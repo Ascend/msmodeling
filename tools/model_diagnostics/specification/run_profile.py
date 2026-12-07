@@ -91,7 +91,9 @@ _QUANTIZE_LINEAR_ACTIONS = frozenset(
         "W8A8_DYNAMIC",
         "W4A8_DYNAMIC",
         "FP8",
-        "MXFP4",
+        "W4A4_MXFP",
+        "W4A8_MXFP",
+        "W8A8_MXFP",
     }
 )
 

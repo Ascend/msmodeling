@@ -219,7 +219,7 @@ def run_inference(
         ulysses_size=ulysses_size,
     )
     extra_kwargs = {}
-    if quantize_linear_action == QuantizeLinearAction.MXFP4:
+    if quantize_linear_action == QuantizeLinearAction.W4A4_MXFP:
         extra_kwargs.update(
             weight_group_size=mxfp4_group_size,
             weight_quant_granularity=QuantGranularity.PER_GROUP,

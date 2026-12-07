@@ -281,7 +281,7 @@ def test_w8a8_qmm_reads_per_sample_scale_payload():
     assert memory_read_bytes(per_sample_scale) - memory_read_bytes(scalar_scale) == (m - 1) * 4
 
 
-def test_mxfp4_linear_uses_native_mma_without_int4_dequant():
+def test_w4a4_mxfp_linear_uses_native_mma_without_int4_dequant():
     m, k, n, group_size = 4, 64, 8, 32
     k_groups = k // group_size
     x_mxfp4 = torch.empty((m, k), device="meta", dtype=torch.int4)
@@ -289,8 +289,8 @@ def test_mxfp4_linear_uses_native_mma_without_int4_dequant():
     x_scale = torch.empty((m, k_groups), device="meta", dtype=torch.float8_e8m0fnu)
     w_scale = torch.empty((n, k_groups), device="meta", dtype=torch.float8_e8m0fnu)
     mx_args = (x_mxfp4, w_mxfp4, x_scale, w_scale, None, None)
-    mx_out = torch.ops.tensor_cast.mxfp4_linear.default(*mx_args)
-    mx_info = OpInvokeInfo(torch.ops.tensor_cast.mxfp4_linear.default, mx_args, {}, mx_out)
+    mx_out = torch.ops.tensor_cast.w4a4_mxfp_linear.default(*mx_args)
+    mx_info = OpInvokeInfo(torch.ops.tensor_cast.w4a4_mxfp_linear.default, mx_args, {}, mx_out)
     mx_properties = mx_info.get_perf_properties()
 
     # MXFP4 microscale tensors are read by the fused kernel.  They do not
@@ -954,7 +954,7 @@ def test_communication_meta_ops_compute_collective_shapes(monkeypatch):
         lambda *args: linear_out,
     )
     monkeypatch.setattr(torch.ops.tensor_cast.fp8_linear, "default", lambda *args: linear_out)
-    monkeypatch.setattr(torch.ops.tensor_cast.mxfp4_linear, "default", lambda *args: linear_out)
+    monkeypatch.setattr(torch.ops.tensor_cast.w4a4_mxfp_linear, "default", lambda *args: linear_out)
 
     quant_args = (
         x,
@@ -981,7 +981,7 @@ def test_communication_meta_ops_compute_collective_shapes(monkeypatch):
         [0],
     )
     assert torch.ops.tensor_cast.fp8_linear_all_reduce.default(*fp_args).shape == (4, 5)
-    assert torch.ops.tensor_cast.mxfp4_linear_all_reduce.default(*fp_args).shape == (
+    assert torch.ops.tensor_cast.w4a4_mxfp_linear_all_reduce.default(*fp_args).shape == (
         4,
         5,
     )

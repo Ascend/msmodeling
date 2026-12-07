@@ -42,7 +42,7 @@ def quant_type_to_dynamic_quant_dtype(
         return HIF8_STORAGE_DTYPE
     elif quant_type == LinearQuantType.MXFP4:
         return DTYPE_FP4
-    elif quant_type == LinearQuantType.MXFP8:
+    elif quant_type in (LinearQuantType.MXFP8, LinearQuantType.W4A8_MXFP):
         return torch.float8_e4m3fn
     elif quant_type == LinearQuantType.W8A16:
         return None
@@ -61,7 +61,7 @@ def quant_type_to_weight_dtype(quant_type: LinearQuantType) -> torch.dtype:
         return torch.int8
     elif quant_type == LinearQuantType.FP8:
         return DTYPE_FP8
-    elif quant_type == LinearQuantType.MXFP4:
+    elif quant_type in (LinearQuantType.MXFP4, LinearQuantType.W4A8_MXFP):
         return DTYPE_FP4
     elif quant_type == LinearQuantType.MXFP8:
         return torch.float8_e4m3fn

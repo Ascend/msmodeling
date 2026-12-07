@@ -29,7 +29,7 @@ class TestUserInputConfigPrintInfo:
     def test_print_info_reports_mxfp4_and_non_expert_override(self, capsys):
         user_config = UserInputConfig(
             model_id="deepseek-ai/DeepSeek-V4",
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
             quantize_non_expert_linear_action=QuantizeLinearAction.FP8,
             mxfp4_group_size=32,
             quantize_attention_action=QuantizeAttentionAction.FP8,
@@ -38,7 +38,7 @@ class TestUserInputConfigPrintInfo:
         user_config._print_info()
         output = capsys.readouterr().out
 
-        assert "Quantization Linear: MXFP4" in output
+        assert "Quantization Linear: W4A4_MXFP" in output
         assert "MXFP4 group size: 32" in output
         assert "Quantization Non-Expert Linear (override): FP8" in output
         assert "Quantization Attention: FP8" in output
@@ -60,7 +60,7 @@ class TestUserInputConfigPrintInfo:
 
     def test_get_quant_config_mxfp4_experts_fp8_non_expert(self):
         user_config = UserInputConfig(
-            quantize_linear_action=QuantizeLinearAction.MXFP4,
+            quantize_linear_action=QuantizeLinearAction.W4A4_MXFP,
             quantize_non_expert_linear_action=QuantizeLinearAction.FP8,
             mxfp4_group_size=32,
         )
@@ -76,6 +76,41 @@ class TestUserInputConfigPrintInfo:
         assert expert_cfg.quant_type == LinearQuantType.MXFP4
         assert expert_cfg.weight_group_size == 32
         assert expert_cfg.weight_quant_granularity == QuantGranularity.PER_GROUP
+
+    def test_get_quant_config_w4a8_mxfp_experts_fp8_non_expert_keeps_group_kwarg_isolated(self):
+        user_config = UserInputConfig(
+            quantize_linear_action=QuantizeLinearAction.W4A8_MXFP,
+            quantize_non_expert_linear_action=QuantizeLinearAction.FP8,
+            mxfp4_group_size=32,
+        )
+
+        quant_config = user_config.get_quant_config()
+
+        from tensor_cast.quantize_utils import LinearQuantType, QuantGranularity, get_quant_config
+
+        non_expert_cfg = get_quant_config("model.layers.0.self_attn.q_proj", quant_config, "default_dit")
+        expert_cfg = get_quant_config("model.layers.0.mlp.experts.1.up_proj", quant_config, "default_dit")
+
+        assert non_expert_cfg.quant_type == LinearQuantType.FP8
+        assert expert_cfg.quant_type == LinearQuantType.W4A8_MXFP
+        assert expert_cfg.weight_group_size == 32
+        # FP8 non-expert layers must not inherit the PER_GROUP weight kwargs.
+        assert expert_cfg.weight_quant_granularity == QuantGranularity.PER_GROUP
+        assert non_expert_cfg.dynamic_quant_granularity == QuantGranularity.PER_TENSOR
+
+    @pytest.mark.parametrize(
+        "action",
+        [QuantizeLinearAction.W4A8_MXFP, QuantizeLinearAction.W8A8_MXFP],
+    )
+    def test_get_quant_config_rejects_non_32_group_for_mx_actions(self, action):
+        """A user-supplied group size must fail validation, not be silently defaulted."""
+        user_config = UserInputConfig(
+            quantize_linear_action=action,
+            mxfp4_group_size=64,
+        )
+
+        with pytest.raises(ValueError, match="requires weight_group_size=32"):
+            user_config.get_quant_config()
 
 
 class TestUserInputConfigWordEmbeddingTp:

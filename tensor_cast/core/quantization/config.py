@@ -46,12 +46,12 @@ def create_linear_quant_config(quantize_linear_action: QuantizeLinearAction, **k
         quant_type = LinearQuantType.FP8
     elif quantize_linear_action == "HIF8":
         quant_type = LinearQuantType.HIF8
-    elif quantize_linear_action == "MXFP4":
+    elif quantize_linear_action == "W4A4_MXFP":
         quant_type = LinearQuantType.MXFP4
         if "weight_group_size" not in kwargs:
-            raise ValueError("weight_group_size must be provided for MXFP4 quantization")
-    elif quantize_linear_action == "MXFP8":
-        quant_type = LinearQuantType.MXFP8
+            raise ValueError("weight_group_size must be provided for W4A4_MXFP quantization")
+    elif quantize_linear_action in ("W8A8_MXFP", "W4A8_MXFP"):
+        quant_type = LinearQuantType.MXFP8 if quantize_linear_action == "W8A8_MXFP" else LinearQuantType.W4A8_MXFP
         kwargs.setdefault("weight_group_size", MXFP8_GROUP_SIZE)
         kwargs.setdefault("weight_quant_granularity", QuantGranularity.PER_GROUP)
     elif quantize_linear_action in ("W4A8_STATIC", "W4A8_DYNAMIC"):
@@ -135,8 +135,17 @@ _PER_SAMPLE_NON_EXPERT_MODELS = {"deepseek_v4"}
 
 
 def _filter_action_kwargs(action: QuantizeLinearAction, kwargs: dict) -> dict:
-    """Strip MXFP4-only kwargs when the target action is not MXFP4."""
-    if action == QuantizeLinearAction.MXFP4:
+    """Strip MX weight-group kwargs when the target action is not an MX action.
+
+    W4A4_MXFP / W4A8_MXFP / W8A8_MXFP all consume the block-scaled weight
+    kwargs, so an explicitly passed group size reaches their validation
+    instead of being dropped here.
+    """
+    if action in (
+        QuantizeLinearAction.W4A4_MXFP,
+        QuantizeLinearAction.W4A8_MXFP,
+        QuantizeLinearAction.W8A8_MXFP,
+    ):
         return kwargs
     return {key: value for key, value in kwargs.items() if key not in _MXFP4_ONLY_KWARGS}
 
@@ -172,7 +181,7 @@ def create_quant_config(
     # Register the non-expert override BEFORE the broad patterns. get_quant_config()
     # returns the first matching wildcard in insertion order, so non-expert-specific
     # patterns must come first to override the broad action for those modules
-    # (e.g. ``--quantize-linear-action MXFP4`` for experts + non-expert FP8).
+    # (e.g. ``--quantize-linear-action W4A4_MXFP`` for experts + non-expert FP8).
     if quantize_non_expert_linear_action != QuantizeLinearAction.DISABLED:
         effective_non_expert_action = quantize_non_expert_linear_action
     elif model_type in _PER_SAMPLE_NON_EXPERT_MODELS and quantize_linear_action == QuantizeLinearAction.W8A8_DYNAMIC:

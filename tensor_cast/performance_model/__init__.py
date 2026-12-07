@@ -270,7 +270,7 @@ def _mx_linear_properties_helper(
     w_scale: torch.Tensor,
     bias: Optional[torch.Tensor],
 ) -> OpInvokeInfo.PerformanceProperties:
-    """Model a native fused MXFP4 or MXFP8 matmul.
+    """Model a native fused MXFP4, MXFP8, or W4A8_MXFP matmul.
 
     ``torch.int4`` is an MXFP4 payload carrier, not a request for the W4A8
     unpack/dequant path.  The native kernel consumes the microscale tensors
@@ -278,6 +278,16 @@ def _mx_linear_properties_helper(
     tensors therefore contribute their normal HBM reads through
     ``get_memory_access_properties()``, but do not imply a separate FP32 GP
     kernel or a materialized high-precision intermediate.
+
+    W4A8_MXFP modelling boundary (A5 MXA8W4 reference path): weights are
+    FP4 payloads with E8M0 block scales, activations are MXFP8 E4M3; the
+    on-chip FP4->FP8 conversion inside the kernel is assumed to overlap
+    with compute and is NOT charged as a separate GP pass or extra HBM
+    traffic.  MMA is therefore counted on the activation dtype (FP8) while
+    memory is charged on the real payload widths (FP4 weights / E4M3
+    activations / one E8M0 byte per 32-element block).  This is an
+    analytical estimate: hardware calibration needs measured data with
+    matching group shapes before the conversion overhead can be judged.
     """
     m = x.size(0)
     k = x.size(1)
@@ -380,8 +390,9 @@ def _(
     )
 
 
-@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.mxfp8_linear.default)
-@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.mxfp4_linear.default)
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.w4a8_mxfp_linear.default)
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.w8a8_mxfp_linear.default)
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.w4a4_mxfp_linear.default)
 def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     assert len(op_invoke_info.args) >= 5
     return _mx_linear_properties_helper(
@@ -2341,6 +2352,7 @@ def _(
     return properties
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_mxfp8.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_mxfp4.default)
 def _(
@@ -2680,6 +2692,7 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_mxfp4_swiglu.default)
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_swiglu.default)
 def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     # Args: bias=4, out_dtype=5, no offset
     return _swiglu_fusion_properties_helper(
@@ -2698,6 +2711,7 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_mxfp8_swiglu_quant.default)
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_swiglu_quant.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_mxfp4_swiglu_quant.default)
 def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     # Args: (x, w, w_scale, x_scale, bias, out_dtype, group_size)
@@ -3423,8 +3437,8 @@ def _estimate_fp8_linear_all_reduce(
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.mxfp8_linear_all_reduce.default, None)
-@register_op_estimator(torch.ops.tensor_cast.mxfp4_linear_all_reduce.default, None)
+@register_op_estimator(torch.ops.tensor_cast.w8a8_mxfp_linear_all_reduce.default, None)
+@register_op_estimator(torch.ops.tensor_cast.w4a4_mxfp_linear_all_reduce.default, None)
 def _estimate_mx_linear_all_reduce(
     op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
 ) -> PerformanceModel.Result:
@@ -3440,9 +3454,9 @@ def _estimate_mx_linear_all_reduce(
     ) = op_invoke_info.args
 
     linear_target = (
-        torch.ops.tensor_cast.mxfp8_linear.default
-        if op_invoke_info.func == torch.ops.tensor_cast.mxfp8_linear_all_reduce.default
-        else torch.ops.tensor_cast.mxfp4_linear.default
+        torch.ops.tensor_cast.w8a8_mxfp_linear.default
+        if op_invoke_info.func == torch.ops.tensor_cast.w8a8_mxfp_linear_all_reduce.default
+        else torch.ops.tensor_cast.w4a4_mxfp_linear.default
     )
     linear_name = linear_target._schema.name.split("::")[1]
     linear_info = OpInvokeInfo(

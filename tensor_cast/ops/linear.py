@@ -118,8 +118,9 @@ def _(
     return torch.empty((x.shape[0], w.shape[1]), dtype=out_dtype, device="meta")
 
 
-@register_tensor_cast_op("mxfp8_linear")
-@register_tensor_cast_op("mxfp4_linear")
+@register_tensor_cast_op("w4a8_mxfp_linear")
+@register_tensor_cast_op("w8a8_mxfp_linear")
+@register_tensor_cast_op("w4a4_mxfp_linear")
 def _(
     x: torch.Tensor,
     w: torch.Tensor,

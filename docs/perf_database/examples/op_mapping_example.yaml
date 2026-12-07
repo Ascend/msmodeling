@@ -278,7 +278,7 @@ operator_mappings:
       FP8 可能通过 npu_weight_quant_batchmatmul 传入 FP8 dtype,
       或依赖更新版 CANN. 映射到 QuantBatchMatmulV3 为设计时假设, 待 FP8 profiling 验证.
 
-  "tensor_cast.mxfp4_linear.default":
+  "tensor_cast.w4a4_mxfp_linear.default":
     kernel_type: QuantBatchMatmulV3
     notes: >
       [LOW] op-plugin 中无 MXFP4 专用 API. TC 中 MXFP4 仅支持 meta tensor.
@@ -737,12 +737,12 @@ operator_mappings:
       fusion pass: matmul_allreduce.py 将 fp8_linear + all_reduce 融合.
       FP8 linear + all_reduce; MC2 FP8 支持待验证.
 
-  "tensor_cast.mxfp4_linear_all_reduce.default":
+  "tensor_cast.w4a4_mxfp_linear_all_reduce.default":
     composite: true
     sub_kernels: [QuantBatchMatmulV3, hcom_allReduce_]
     notes: >
       [LOW] op-plugin: npu_mm_all_reduce_base (MC2 with MXFP4).
-      fusion pass: matmul_allreduce.py 将 mxfp4_linear + all_reduce 融合.
+      fusion pass: matmul_allreduce.py 将 w4a4_mxfp_linear + all_reduce 融合.
       MXFP4 linear + all_reduce; MC2 MXFP4 支持待验证.
 
 

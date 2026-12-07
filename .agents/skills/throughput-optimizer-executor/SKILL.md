@@ -69,7 +69,7 @@ Apply these rules:
   - `--quantize-linear-action W8A8_DYNAMIC`
   - `--quantize-attention-action DISABLED`
 - If the user chooses custom quantization, ask for `quantize-linear-action` and `quantize-attention-action` explicitly.
-- If `quantize-linear-action` is `MXFP4`, ask whether to keep `--mxfp4-group-size 32` or provide a custom group size.
+- If `quantize-linear-action` is `W4A4_MXFP`, ask whether to keep `--mxfp4-group-size 32` or provide a custom group size.
 - `--compile` should be recommended as on, but can still be changed if the user asks.
 - Keep prefix cache disabled unless the user enables it. If enabled, require an explicit hit rate.
 - Keep MTP disabled unless the user enables it. If enabled, require token count and acceptance rate assumptions.

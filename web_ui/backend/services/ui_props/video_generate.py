@@ -75,8 +75,8 @@ VALIDATOR_UI = {
     "linearQuantMma": {
         "fields": ["device", "quantize-linear-action"],
         "message": I18nText(
-            "FP8、MXFP4 和 MXFP8 线性层量化需要设备具备对应的 MMA 峰值",
-            "FP8, MXFP4 and MXFP8 linear quantization require corresponding device MMA peak rates",
+            "FP8 与 MXFP（W4A4/W4A8/W8A8）线性层量化需要设备具备对应的 MMA 峰值",
+            "FP8 and MXFP (W4A4/W4A8/W8A8) linear quantization require corresponding device MMA peak rates",
         ),
     },
     "cfgParallelRequiresUseCfg": {
@@ -234,8 +234,9 @@ UI: dict[str, UIFieldProps] = {
                 {'value': 'W4A8_DYNAMIC', 'label': 'W4A8_DYNAMIC'},
                 {'value': 'FP8', 'label': 'FP8'},
                 {'value': 'HIF8', 'label': 'HIF8'},
-                {'value': 'MXFP4', 'label': 'MXFP4'},
-                {'value': 'MXFP8', 'label': 'MXFP8'},
+                {'value': 'W4A4_MXFP', 'label': 'W4A4_MXFP'},
+                {'value': 'W4A8_MXFP', 'label': 'W4A8_MXFP'},
+                {'value': 'W8A8_MXFP', 'label': 'W8A8_MXFP'},
             ],
         },
         multi_values=True,

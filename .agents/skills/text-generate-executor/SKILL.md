@@ -72,7 +72,7 @@ Apply these rules:
   - `--quantize-linear-action W8A8_DYNAMIC`
   - `--quantize-attention-action DISABLED`
 - If the user chooses custom quantization, ask for `quantize-linear-action` and `quantize-attention-action` explicitly.
-- If `quantize-linear-action` is `MXFP4`, ask whether to keep `--mxfp4-group-size 32` or provide a custom group size.
+- If `quantize-linear-action` is `W4A4_MXFP`, ask whether to keep `--mxfp4-group-size 32` or provide a custom group size.
 - Keep advanced layer-specific parallel overrides unset unless the user provides them or they come from an optimizer best row.
 - Keep `--remote-source huggingface` unless the user asks for `modelscope`.
 

@@ -27,7 +27,7 @@ This reference summarizes high-value parameters for `python -m cli.inference.tex
 - `--quantize-lmhead`: off by default because LM head quantization can affect accuracy. Takes effect only when
   `--quantize-linear-action` is not `DISABLED`; uses the same action and removes the default LM head exclusion,
   while preserving other model exclusions.
-- `--mxfp4-group-size`: default is `32`; relevant when linear quantization is `MXFP4`.
+- `--mxfp4-group-size`: default is `32`; relevant when linear quantization is `W4A4_MXFP`.
 
 ## Parallelism
 

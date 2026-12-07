@@ -311,9 +311,20 @@ def native_choice_metavar(values: Iterable[str]) -> str:
 
 
 def make_enum_type(enum_cls: type[Enum], option_name: str):
-    """Parse native enum values; also accept kebab-case spellings."""
+    """Parse native enum values; also accept kebab-case spellings.
+
+    Enums may declare a ``CLI_ALIASES`` mapping of retired spellings to
+    current member values; those aliases are accepted transparently (for
+    backward-compatible saved configs/scripts) but stay out of the help
+    metavar so new users only see the current names.
+    """
     members = list(enum_cls)
     kebab_map = {to_kebab(member.value): member for member in members}
+    alias_map = {
+        to_kebab(alias): kebab_map[to_kebab(target)]
+        for alias, target in getattr(enum_cls, "CLI_ALIASES", {}).items()
+        if to_kebab(target) in kebab_map
+    }
 
     def parser(value: str):
         if value is argparse.SUPPRESS:  # nargs="?" default passthrough
@@ -321,7 +332,7 @@ def make_enum_type(enum_cls: type[Enum], option_name: str):
         if isinstance(value, enum_cls):
             return value
         kebab = to_kebab(value)
-        member = kebab_map.get(kebab)
+        member = kebab_map.get(kebab) or alias_map.get(kebab)
         if member is None:
             allowed = ", ".join(str(item.value) for item in members)
             raise argparse.ArgumentTypeError(f"invalid choice {value!r} for {option_name} (choose from {allowed})")
