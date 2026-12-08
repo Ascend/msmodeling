@@ -1459,6 +1459,287 @@ class TestRunAllOpHelpers:
         assert status["invalid_rows"] == [{"row_index": 2}]
 
 
+class TestRunAllOpMainEdgeBranches:
+    """Cover main() error/skip branches and helper edge paths not exercised elsewhere."""
+
+    @staticmethod
+    def _make_args(tmp_path, *, continue_on_error=False, ops=None, execution_mode="inprocess", status_path=None):
+        return SimpleNamespace(
+            execution_mode=execution_mode,
+            ops=ops,
+            device="ATLAS_800_A3_752T_128G_DIE",
+            vllm_version=None,
+            database_path=tmp_path,
+            torch_version=None,
+            cann_version=None,
+            repeat_count=None,
+            update_mode="all",
+            dispatch_ffn_combine_ep_size=None,
+            dispatch_ffn_combine_nproc_per_node=None,
+            dispatch_ffn_combine_nnodes=1,
+            dispatch_ffn_combine_node_rank=0,
+            dispatch_ffn_combine_master_addr="127.0.0.1",
+            dispatch_ffn_combine_master_port=None,
+            continue_on_error=continue_on_error,
+            status_path=status_path,
+        )
+
+    def _patch_common(self, module, monkeypatch, tmp_path, args):
+        monkeypatch.setattr(module, "build_argparser", lambda: SimpleNamespace(parse_args=lambda: args))
+        monkeypatch.setattr(module, "print_logo", lambda: None)
+        monkeypatch.setattr(module, "reset_invalid_replay_rows", lambda: None)
+        monkeypatch.setattr(module, "reset_runtime_replay_cases", lambda: None)
+        monkeypatch.setattr(module, "get_target_data_dir", lambda **_kwargs: tmp_path)
+        monkeypatch.setattr(module, "has_operator_csv", lambda *_args: True)
+        monkeypatch.setattr(module, "get_runtime_replay_cases", lambda: [])
+        monkeypatch.setattr(module, "get_invalid_replay_rows", lambda: [])
+        monkeypatch.setattr(module, "print_invalid_replay_summary", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(module, "SCRIPT_DIR", tmp_path)
+
+    def test_main_with_ops_filter_no_match_raises(self, monkeypatch, tmp_path):
+        module = import_op_replay_script("run_all_op.py")
+        args = self._make_args(tmp_path, ops=["NoSuchOp"])
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [tmp_path / "Add_run.py"])
+
+        with pytest.raises(FileNotFoundError, match="NoSuchOp"):
+            module.main()
+
+    def test_main_without_scripts_raises(self, monkeypatch, tmp_path):
+        module = import_op_replay_script("run_all_op.py")
+        args = self._make_args(tmp_path)
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [])
+
+        with pytest.raises(FileNotFoundError, match="No operator run scripts found"):
+            module.main()
+
+    def test_main_skips_script_without_csv(self, monkeypatch, tmp_path, capsys):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        script_path.touch()
+        args = self._make_args(tmp_path, execution_mode="subprocess")
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(module, "has_operator_csv", lambda *_args: False)
+        run_calls = []
+        monkeypatch.setattr(module, "run_script", lambda **_kwargs: run_calls.append(1))
+
+        module.main()
+
+        assert run_calls == []
+        output = capsys.readouterr().out
+        assert "Add.csv operator file found in this database. Skipping." in output
+        assert "Executed 0 operator run script(s), skipped 1" in output
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["skipped"] == [script_path.name]
+
+    def test_main_continue_on_error_records_subprocess_failure(self, monkeypatch, tmp_path, capsys):
+        module = import_op_replay_script("run_all_op.py")
+        first = tmp_path / "Add_run.py"
+        second = tmp_path / "PadV3_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess", continue_on_error=True)
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [first, second])
+
+        def fake_run_script(**kwargs):
+            if kwargs["script_path"] == first:
+                raise subprocess.CalledProcessError(returncode=2, cmd="cmd")
+            return None
+
+        monkeypatch.setattr(module, "run_script", lambda **kwargs: fake_run_script(**kwargs))
+
+        module.main()
+
+        output = capsys.readouterr().out
+        assert "Executed 1 operator run script(s)" in output
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["failed"] == [{"op": first.name, "reason": "subprocess exit code 2"}]
+        assert status["success"] == [second.name]
+
+    def test_main_without_continue_on_error_reraises_subprocess_failure(self, monkeypatch, tmp_path):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess", continue_on_error=False)
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(
+            module,
+            "run_script",
+            lambda **_kwargs: (_ for _ in ()).throw(subprocess.CalledProcessError(returncode=3, cmd="cmd")),
+        )
+
+        with pytest.raises(subprocess.CalledProcessError):
+            module.main()
+
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["failed"] == [{"op": script_path.name, "reason": "subprocess exit code 3"}]
+
+    def test_main_continue_on_error_records_system_exit_failure(self, monkeypatch, tmp_path, capsys):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess", continue_on_error=True)
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(
+            module,
+            "run_script",
+            lambda **_kwargs: (_ for _ in ()).throw(SystemExit(1)),
+        )
+
+        module.main()
+
+        assert "exited with code 1" in capsys.readouterr().out
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["failed"] == [{"op": script_path.name, "reason": "SystemExit code 1"}]
+
+    def test_main_treats_system_exit_zero_as_success(self, monkeypatch, tmp_path):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess")
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(module, "run_script", lambda **_kwargs: (_ for _ in ()).throw(SystemExit(0)))
+
+        module.main()
+
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["success"] == [script_path.name]
+        assert status["failed"] == []
+
+    def test_main_memory_error_reraises_even_with_continue_on_error(self, monkeypatch, tmp_path):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess", continue_on_error=True)
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(
+            module,
+            "run_script",
+            lambda **_kwargs: (_ for _ in ()).throw(MemoryError("oom")),
+        )
+
+        with pytest.raises(MemoryError, match="oom"):
+            module.main()
+
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["failed"] == [{"op": script_path.name, "reason": "oom"}]
+
+    def test_main_generic_exception_continues_when_continue_on_error(self, monkeypatch, tmp_path, capsys):
+        module = import_op_replay_script("run_all_op.py")
+        first = tmp_path / "Add_run.py"
+        second = tmp_path / "PadV3_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess", continue_on_error=True)
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [first, second])
+
+        def fake_run_script(**kwargs):
+            if kwargs["script_path"] == first:
+                raise ValueError("bad row")
+            return None
+
+        monkeypatch.setattr(module, "run_script", lambda **kwargs: fake_run_script(**kwargs))
+
+        module.main()
+
+        assert "raised exception: bad row" in capsys.readouterr().out
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["failed"] == [{"op": first.name, "reason": "bad row"}]
+        assert status["success"] == [second.name]
+
+    def test_main_run_script_file_not_found_is_skipped(self, monkeypatch, tmp_path, capsys):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess")
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(
+            module,
+            "run_script",
+            lambda **_kwargs: (_ for _ in ()).throw(FileNotFoundError),
+        )
+
+        module.main()
+
+        assert "Add.csv operator file found in this database. Skipping." in capsys.readouterr().out
+        status = json.loads((tmp_path / "run_all_op_status.json").read_text(encoding="utf-8"))
+        assert status["skipped"] == [script_path.name]
+
+    def test_main_uses_env_status_path_when_arg_missing(self, monkeypatch, tmp_path):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        args = self._make_args(tmp_path, execution_mode="subprocess")
+        args.status_path = None
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(module, "run_script", lambda **_kwargs: None)
+        env_status_path = tmp_path / "env-status" / "status.json"
+        monkeypatch.setenv("MSMODELING_REPLAY_STATUS_PATH", str(env_status_path))
+
+        module.main()
+
+        assert env_status_path.is_file()
+
+    def test_main_status_write_failure_is_non_fatal(self, monkeypatch, tmp_path, capsys):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a dir", encoding="utf-8")
+        args = self._make_args(tmp_path, execution_mode="subprocess", status_path=blocker / "status.json")
+        self._patch_common(module, monkeypatch, tmp_path, args)
+        monkeypatch.setattr(module, "discover_run_scripts", lambda: [script_path])
+        monkeypatch.setattr(module, "run_script", lambda **_kwargs: None)
+
+        module.main()
+
+        assert "Failed to write run_all_op_status.json" in capsys.readouterr().out
+
+    def test_run_script_inprocess_restores_argv_on_failure(self, monkeypatch, tmp_path):
+        module = import_op_replay_script("run_all_op.py")
+        script_path = tmp_path / "Add_run.py"
+        monkeypatch.setattr(module, "SCRIPT_DIR", tmp_path)
+        monkeypatch.setattr(
+            module,
+            "build_database_cli_args",
+            lambda **_kwargs: ["--database-path", "db"],
+        )
+        monkeypatch.setattr(
+            module.runpy,
+            "run_path",
+            lambda path, **kwargs: (_ for _ in ()).throw(SystemExit(5)),
+        )
+        original_argv = sys.argv[:]
+        monkeypatch.setattr(sys, "argv", ["run_all_op.py"])
+
+        with pytest.raises(SystemExit):
+            module.run_script_inprocess(
+                script_path,
+                database_path=Path("db"),
+                device="ATLAS_800_A3_752T_128G_DIE",
+                vllm_ascend_version=None,
+                torch_version=None,
+                cann_version=None,
+                repeat_count=None,
+                update_mode="all",
+                dispatch_ffn_combine_ep_size=None,
+                dispatch_ffn_combine_nproc_per_node=None,
+                dispatch_ffn_combine_nnodes=1,
+                dispatch_ffn_combine_node_rank=0,
+                dispatch_ffn_combine_master_addr="127.0.0.1",
+                dispatch_ffn_combine_master_port=None,
+            )
+
+        assert sys.argv == ["run_all_op.py"]
+        monkeypatch.setattr(sys, "argv", original_argv)
+
+    def test_filter_run_scripts_accepts_name_variants(self):
+        scripts = [Path("MatMulV2_run.py"), Path("PadV3_run.py")]
+        # main() normalizes user-supplied --ops names before filtering.
+        selected = {common.normalize_op_name(item) for item in ["MatMulV2_run", "MatMulV2_run.py", "PadV3.csv"]}
+        assert [p.name for p in run_all_op.filter_run_scripts(scripts, selected)] == ["MatMulV2_run.py", "PadV3_run.py"]
+        assert [p.name for p in run_all_op.filter_run_scripts(scripts, {"MatMulV2"})] == ["MatMulV2_run.py"]
+
+
 class TestCommonModule:
     def test_module_imports_without_npu(self):
         """common.py imports without NPU; torch is lazy-loaded (stays None until init_runtime)."""
