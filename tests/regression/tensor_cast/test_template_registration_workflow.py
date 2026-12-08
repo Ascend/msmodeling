@@ -1489,7 +1489,12 @@ def test_text_generate_main_uses_registered_template_or_explicit_native(
 
 @pytest.mark.parametrize(
     'field,value',
-    [('quantize_lmhead', True), ('mlp_tp_size', 2), ('block_size', 256), ('multistream_overlap_shared_expert', True)],
+    [
+        ('quantize_lmhead', True),
+        ('mlp_tp_size', 2),
+        ('block_size', 256),
+        ('multistream_overlap_shared_expert', True),
+    ],
 )
 def test_unencoded_text_generate_modifiers_use_native_runner(field, value, caplog):
     from template_engine.runner_bridge import wrap_registered_runner

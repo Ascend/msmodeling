@@ -156,6 +156,19 @@ class ModelRunner:
         ).eval()
         logger.debug("Model built:_%s", self.model)
 
+        # K3 fused MoE mode (issue #700): pin the runner's mode on the
+        # latent-MoE instances right after the build.  The mode derives from
+        # the shared ``enable_dispatch_ffn_combine`` compilation flag — on K3
+        # that flag enables the fused MegaMoe path (see
+        # kimi_k3_fused_kernels.pin_k3_fused_moe_mode for why the mode is a
+        # per-instance constant).
+        from ..transformers.builtin_model.kimi_k3_fused_kernels import pin_k3_fused_moe_mode
+
+        pin_k3_fused_moe_mode(
+            self.model,
+            "fused" if getattr(user_input, "enable_dispatch_ffn_combine", False) else "aten",
+        )
+
         # ---------- 4. static_memory ----------
         self.total_device_memory_gb = self.device_profile.memory_size_bytes / 1024**3
         # ``language_model_only`` omits multimodal modules during model
@@ -235,6 +248,11 @@ class ModelRunner:
             getattr(user_input, "quantize_linear_action", ""),
             getattr(user_input, "quantize_non_expert_linear_action", ""),
         )
+        # NOTE (issue #700 review): the K3 fused-kernel mode is deliberately
+        # NOT written here. The factory only builds estimators. Each runner
+        # pins its own mode on the model's latent-MoE instances at build
+        # time (see ``ModelRunner.__init__``), so concurrent runners cannot
+        # overwrite each other's mode.
         if any(
             str(getattr(user_input, name, "")) == "HIF8"
             for name in ("quantize_linear_action", "quantize_non_expert_linear_action")

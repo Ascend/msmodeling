@@ -216,6 +216,91 @@ class TestKimiK3(unittest.TestCase):
         self._assert_k3_operators_present(result_dict, "test_kimi_k3_text_prefill")
         self._assert_k3_mla_boundary(result_dict, "test_kimi_k3_text_prefill")
 
+    def _fused_prefill_user_input(self, device, expert_action, non_expert_action):
+        """Shared config for the fused MegaMoe e2e runs (issue #700): the
+        shared ``enable_dispatch_ffn_combine`` compilation flag pins the K3
+        fused mode (no model-specific CLI switch per review).
+        """
+        return UserInputConfig(
+            device=device,
+            model_id=self.model_id,
+            num_queries=8,
+            query_len=3500,
+            context_length=0,
+            do_compile=True,
+            allow_graph_break=False,
+            quantize_linear_action=expert_action,
+            quantize_non_expert_linear_action=non_expert_action,
+            enable_multistream=True,
+            enable_shared_expert_tp=True,
+            world_size=64,
+            dp_size=4,
+            tp_size=16,
+            ep_size=64,
+            moe_tp_size=1,
+            moe_dp_size=1,
+            enable_dispatch_ffn_combine=True,
+        )
+
+    def test_kimi_k3_fused_kernel_mode_prefill(self):
+        """A5 prefill (production topology): MegaMoe must appear in the trace.
+
+        The A5 profile carries the FP8 MMA rate the fused estimator requires;
+        experts are quantized with W4A4_MXFP (the MegaMoe modelling premise).
+        Layer 0 coverage: reaching the assert means the fused path survives
+        the first AttnRes block boundary.
+        """
+        user_input = self._fused_prefill_user_input(
+            "ATLAS_950_486T_128G",
+            QuantizeLinearAction.W4A4_MXFP,
+            QuantizeLinearAction.W4A8_DYNAMIC,
+        )
+
+        model_runner = ModelRunner(user_input)
+        result = model_runner.run_inference(generate_inputs_func=generate_inputs)
+
+        self._validate_inference_result(result, "test_kimi_k3_fused_kernel_mode_prefill")
+        result_dict = asdict(result) if isinstance(result, ModelRunnerMetrics) else result
+        table = result_dict["table_result"]
+        self.assertIn(
+            "tensor_cast.attn_res_fused",
+            table,
+            "fused mode must record the AttnRes fused op (issue #700)",
+        )
+        self.assertIn(
+            "tensor_cast.mega_moe",
+            table,
+            "fused mode must record the MegaMoe fused op (issue #700)",
+        )
+
+    def test_kimi_k3_fused_kernel_mode_a3_w4a8_prefill(self):
+        """A3 has no FP8 hardware, so its K3 deployments quantize experts with
+        W4A8 (packed int4 weights, INT8 MMA on the logical dims); this run
+        proves the fused path works there (no FP8 peak required).
+        """
+        user_input = self._fused_prefill_user_input(
+            "ATLAS_800_A3_560T_128G_DIE",
+            QuantizeLinearAction.W4A8_DYNAMIC,
+            QuantizeLinearAction.W4A8_DYNAMIC,
+        )
+
+        model_runner = ModelRunner(user_input)
+        result = model_runner.run_inference(generate_inputs_func=generate_inputs)
+
+        self._validate_inference_result(result, "test_kimi_k3_fused_kernel_mode_a3_w4a8_prefill")
+        result_dict = asdict(result) if isinstance(result, ModelRunnerMetrics) else result
+        table = result_dict["table_result"]
+        self.assertIn(
+            "tensor_cast.mega_moe",
+            table,
+            "fused mode with W4A8 experts must record the MegaMoe op on A3 (INT8 MMA pricing)",
+        )
+        self.assertIn(
+            "tensor_cast.attn_res_fused",
+            table,
+            "fused mode must record the AttnRes fused op on A3",
+        )
+
     def test_kimi_k3_text_decode(self):
         """
         Test Case 2: Text-only Decode Simulation

@@ -461,7 +461,23 @@ def _install_latent_moe_patch() -> None:
         expert_hidden = down_proj(hidden_states) if down_proj is not None else hidden_states
 
         # ② Expert dispatch/combine without shared experts (they run on full dim)
-        expert_out = _orig_fused_moe_forward(self, expert_hidden, topk_indices, topk_weights, skip_shared_experts=True)
+        from .kimi_k3_fused_kernels import fused_moe_forward_fused
+
+        # The mode is pinned on the FusedMoE instance by ModelRunner at build
+        # time (derived from the shared ``enable_dispatch_ffn_combine``
+        # compilation flag): a per-instance Python string is safe to read
+        # inside a compiled graph (Dynamo specializes on it with a guard) and
+        # cannot leak across concurrent runners the way a process-global
+        # snapshot would (issue #700 review).
+        if getattr(self, "k3_fused_kernel_mode", "aten") == "fused" and getattr(self.experts, "_is_module_list", False):
+            # MegaMoe fused kernel (issue #700): dispatch + expert FFN + SiTU
+            # + combine as a single op — one kernel launch instead of ~1.4k
+            # aten ops per layer, eliminating the per-op static_cost blow-up.
+            expert_out = fused_moe_forward_fused(self, expert_hidden, topk_indices, topk_weights)
+        else:
+            expert_out = _orig_fused_moe_forward(
+                self, expert_hidden, topk_indices, topk_weights, skip_shared_experts=True
+            )
 
         # ③ Project back up to full hidden dim (norm → up_proj, matching K3 order)
         if norm is not None:
@@ -1736,6 +1752,21 @@ def _patch_hf_config_for_kimi_k3(config) -> bool:
     #      Must run before model loading / tracing so the op is available
     #      when the patch's patched forward calls it.
     _install_attn_res_op()
+    patched = True
+
+    # ----------------------------------------------------------------
+    # Fused-kernel ops for issue #700 (MegaMoe)
+    # ----------------------------------------------------------------
+    # Registers tensor_cast.mega_moe and its estimator. The op is inert
+    # until the K3 fused-kernel mode is pinned to ``fused``: ModelRunner
+    # derives it from the shared ``enable_dispatch_ffn_combine``
+    # compilation flag (see kimi_k3_fused_kernels.pin_k3_fused_moe_mode);
+    # the default ``aten`` mode keeps the per-op expert decomposition.
+    # (The AttnRes residual points are fused unconditionally via the
+    # master attn_res_fused op.)
+    from .kimi_k3_fused_kernels import install_k3_fused_kernel_ops as _install_fused_kernel_op
+
+    _install_fused_kernel_op()
     patched = True
 
     # ----------------------------------------------------------------
@@ -4274,8 +4305,17 @@ def _patch_model_for_kimi_k3(model) -> None:
     # structural transformation wraps them.
     _ensure_k3_class_patches(model)
 
-    # The context-aware wrapper is activated only by K3 run_inference; other
-    # execution contexts keep the default constant-folding policy.
+    # ----------------------------------------------------------------
+    # Fused MegaMoe patch (issue #700)
+    # ----------------------------------------------------------------
+    # The AttnRes residual points (residual add + AttnRes projection +
+    # RMSNorm) are fused unconditionally via the master
+    # ``tensor_cast.attn_res_fused`` op / ``_kimi_fused_residual`` helper
+    # (Kimi-K3.1-Pro adaptation). This PR's fused mode therefore controls
+    # only the MoE side: in ``fused`` mode the latent-MoE expert core routes
+    # through the single ``tensor_cast.mega_moe`` op (see the latent-MoE
+    # patch in ``_install_latent_moe_patch``); in ``aten`` mode the
+    # per-op decomposition is kept.
 
     # ----------------------------------------------------------------
     # Restore vision tower layers from region wrappers

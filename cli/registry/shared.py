@@ -231,7 +231,11 @@ COMPILATION_CONFIG = Param(
     nargs="*",
     choices=COMPILATION_CONFIG_OPTIONS,
     group="Optimization Options",
-    cli_help="Enable specific compilation features. If omitted, all compilation features stay disabled.",
+    cli_help=(
+        "Enable specific compilation features. If omitted, all compilation features stay disabled. "
+        "'enable_dispatch_ffn_combine' selects the fused MoE FFN path per model family: "
+        "dispatch_ffn_combine for DeepSeek-style graphs and the K3 MegaMoe single kernel."
+    ),
 )
 
 # ── Debug/Request parameters ────────────────────────────────────────

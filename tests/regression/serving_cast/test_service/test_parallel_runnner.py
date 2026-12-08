@@ -34,6 +34,31 @@ from tests.helpers.model_assets import vendored_model_config_path
 from .test_common import SimpleArgs
 
 
+@pytest.fixture(autouse=True)
+def _clear_global_logging_mask():
+    """Immune the caplog assertions in this module to global logging masks.
+
+    ``logging.disable(<level>)`` is a process-wide manager mask that
+    silently drops records below the level — e.g. the WARNING branch of
+    ``_get_model_runnner`` — while ERROR-level records still pass.  The
+    mask can be set transiently by unrelated code paths (model downloads
+    suppress snapshot noise via ``logging.disable(logging.WARNING)``), so
+    a worker that happens to overlap with such a window fails the
+    ``"example/model" in caplog.text`` assertion with an empty caplog.
+    This bit twice in the PR CI (jobs 566b3a70 / c3a91d0d, both only this
+    test).  Clear the mask for the duration of each test and restore it
+    afterwards, mirroring the defensive pattern in
+    tests/regression/web_ui/test_migrations.py.
+    """
+    saved_disable = logging.root.manager.disable
+    saved_root_level = logging.root.level
+    logging.disable(logging.NOTSET)
+    logging.root.setLevel(logging.WARNING)
+    yield
+    logging.disable(saved_disable)
+    logging.root.setLevel(saved_root_level)
+
+
 class RuntimeErrorExecutor:
     def __init__(self, max_workers=None, initializer=None):
         self.initializer = initializer

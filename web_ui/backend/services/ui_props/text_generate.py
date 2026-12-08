@@ -353,8 +353,8 @@ UI: dict[str, UIFieldProps] = {
     "compilation-config": UIFieldProps(
         label=I18nText("编译优化选项", "Compilation Config"),
         tooltip=I18nText(
-            "选择要启用的编译期优化（多选）。",
-            "Select compilation optimizations to enable (multi-select).",
+            "选择要启用的编译期优化（多选）。enable_dispatch_ffn_combine 按模型族选择融合 MoE FFN 路径：DeepSeek 系走 dispatch_ffn_combine，Kimi-K3 走 MegaMoe 融合单 kernel。",
+            "Select compilation optimizations to enable (multi-select). enable_dispatch_ffn_combine selects the fused MoE FFN path per model family: dispatch_ffn_combine for DeepSeek-style graphs and the Kimi-K3 MegaMoe single kernel.",
         ),
         placeholder=I18nText("请选择编译优化选项", "Select compilation options"),
         choices=[
