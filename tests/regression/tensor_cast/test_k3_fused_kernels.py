@@ -28,7 +28,7 @@ from tensor_cast.core.quantization.datatypes import LinearQuantType
 from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.device import TEST_DEVICE, ATLAS_800, A5
 from tensor_cast.performance_model import OpInvokeInfo
-from tensor_cast.performance_model.op_estimator_registry import _op_estimator_table
+from tensor_cast.performance_model.op_estimator_registry import get_op_estimator
 from tensor_cast.performance_model.utils import bytes_of_tensor
 from tensor_cast.transformers.builtin_model.kimi_k3_fused_kernels import (
     _mega_moe_ep_split_sizes,
@@ -44,7 +44,11 @@ _K_LATENT, _N_FFN, _K_GROUPS = 3584, 3072, 112
 
 
 def _mega_moe_estimator():
-    return _op_estimator_table[None][torch.ops.tensor_cast.mega_moe.default]
+    # Resolve through the registry API: the table stores
+    # (estimator, supports_op_efficiency) tuples since the Roofline
+    # op-efficiency export support landed (issue #773), so a raw table
+    # subscript hands back the tuple, not a callable.
+    return get_op_estimator(torch.ops.tensor_cast.mega_moe.default, None)
 
 
 @pytest.fixture(autouse=True)
