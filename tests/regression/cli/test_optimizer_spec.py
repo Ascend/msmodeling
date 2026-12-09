@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from serving_cast.service.utils import build_pp_search_candidates
+from serving_cast.service.utils import build_pp_search_candidates, resolve_parallel_search_candidates
 from tensor_cast.device import DeviceProfile
 from tools.perf_data_collection.grid_generator.optimizer_spec import (
     OptimizerSpecError,
@@ -66,7 +66,7 @@ workloads:
     quantize_linear_action: W8A8_DYNAMIC
     compile: true
     compilation_config: [enable_sequence_parallel, enable_dispatch_ffn_combine]
-    enable_shared_expert_tp: true
+    shared_expert_tp_size: 2
     reserved_memory_gb: 10
   - model: org/model
     device: TEST_DEVICE
@@ -81,8 +81,8 @@ workloads:
     prefill = spec.workload_summaries[0]
     assert (prefill.name, prefill.model, prefill.num_devices) == ("prefill-20k", "zai-org/GLM-5.1", 4)
     assert prefill.requested_combinations == 3
-    assert prefill.expanded_workloads == 3
-    assert prefill.skipped_combinations == 0
+    assert prefill.expanded_workloads == 1
+    assert prefill.skipped_combinations == 2
     # One subprocess per parallel combination, like the internal policy.
     assert all(
         len(scenario.tp_sizes) == len(scenario.ep_sizes) == len(scenario.moe_dp_sizes) == 1
@@ -110,11 +110,10 @@ workloads:
     tpot_limit: 70
     max_batched_tokens: 320000
     batch_range: [1, 32]
-    tp_sizes: [2]
-    # EP must equal TP x DP = 32 (issue #456 domain conservation); the former
-    # EP=4 was a domain-broken combo now rejected at candidate generation.
-    ep_sizes: [32]
-    moe_dp_sizes: [1]
+    tp_sizes: [1]
+    # With local TP enabled, the global layout must stay at TP=1.
+    ep_sizes: [16]
+    moe_dp_sizes: [2]
     dcp_sizes: [1]
     num_mtp_tokens: [0, 2]
     mtp_acceptance_rates: [0.9, 0.6]
@@ -123,7 +122,7 @@ workloads:
     reserved_memory_gb: 10
     compile: true
     compilation_config: [enable-sequence-parallel, enable_dispatch_ffn_combine]
-    enable_shared_expert_tp: true
+    shared_expert_tp_size: 2
 """,
         )
     )
@@ -134,7 +133,9 @@ workloads:
     assert "--max-batched-tokens 320000" in text
     assert "--mtp-acceptance-rates 0.9 0.6" in text
     assert "--reserved-memory-gb 10" in text
-    assert "--enable-shared-expert-tp" in text
+    assert "--shared-expert-tp-size" in text
+    moe_dp_index = command.index("--moe-dp-sizes")
+    assert command[moe_dp_index + 1] == "2"
     assert "--compile" in command
     # Display-name tokens are canonicalized exactly like the optimizer CLI.
     cc_index = command.index("--compilation-config")
@@ -397,6 +398,99 @@ def test_default_search_ranges_match_cli_omitted_flags(tmp_path: Path) -> None:
     assert {scenario.tp_sizes for scenario in spec.scenarios} == {(1,), (2,), (4,)}
     assert all(scenario.dcp_sizes == (1,) for scenario in spec.scenarios)
     assert all(scenario.ep_sizes == (4,) and scenario.moe_dp_sizes == (1,) for scenario in spec.scenarios)
+
+
+def test_local_tp_uses_tp_one_when_global_tp_is_omitted(tmp_path: Path) -> None:
+    text = _SCENARIO_YAML.replace("num_devices: 1", "num_devices: 8")
+    text += "shared_expert_tp_size: 4\n"
+    spec = load_optimizer_spec(_write_spec(tmp_path, text))
+    assert spec.scenarios
+    assert all(scenario.tp_sizes == (1,) for scenario in spec.scenarios)
+    assert all(scenario.shared_expert_tp_size == 4 for scenario in spec.scenarios)
+
+
+def test_local_tp_rejects_search_without_tp_one(tmp_path: Path) -> None:
+    text = _SCENARIO_YAML.replace("num_devices: 1", "num_devices: 8")
+    text += "tp_sizes: [2, 4]\nshared_expert_tp_size: 4\n"
+    with pytest.raises(OptimizerSpecError, match="Local TP requires TP=PP=DCP=1"):
+        load_optimizer_spec(_write_spec(tmp_path, text))
+
+
+def test_local_tp_rejects_explicit_global_tp_and_non_dividing_dp_size():
+    with pytest.raises(ValueError, match="Local TP requires TP=1"):
+        resolve_parallel_search_candidates(
+            tp_sizes=[2, 4],
+            ep_sizes=None,
+            moe_dp_sizes=None,
+            num_mtp_token_sizes=None,
+            num_mtp_tokens=0,
+            target_devices=8,
+            local_tp_sizes=(4, 1, 1),
+        )
+
+    with pytest.raises(ValueError, match="every local TP size to divide DP size"):
+        resolve_parallel_search_candidates(
+            tp_sizes=[1],
+            ep_sizes=None,
+            moe_dp_sizes=None,
+            num_mtp_token_sizes=None,
+            num_mtp_tokens=0,
+            target_devices=8,
+            local_tp_sizes=(3, 1, 1),
+        )
+
+
+def test_pp_candidate_builder_filters_local_tp_topologies():
+    candidates = build_pp_search_candidates(
+        num_devices=8,
+        tp_sizes=None,
+        pp_sizes=None,
+        num_hidden_layers=24,
+        local_tp_sizes=(4, 1, 1),
+    )
+    assert candidates
+    assert all(
+        (candidate.tp_size, candidate.pp_size, candidate.dp_size, candidate.dcp_size) == (1, 1, 8, 1)
+        for candidate in candidates
+    )
+
+    with pytest.raises(ValueError, match="Local TP requires TP=PP=DCP=1"):
+        build_pp_search_candidates(
+            num_devices=8,
+            tp_sizes=[1],
+            pp_sizes=[2],
+            num_hidden_layers=24,
+            local_tp_sizes=(2, 1, 1),
+        )
+
+    dcp_candidates = build_pp_search_candidates(
+        num_devices=8,
+        tp_sizes=[1],
+        pp_sizes=[1],
+        num_hidden_layers=24,
+        dcp_sizes=[1, 2, 4],
+        local_tp_sizes=(4, 1, 1),
+    )
+    assert dcp_candidates
+    assert {candidate.dcp_size for candidate in dcp_candidates} == {1}
+
+
+def test_legacy_optimizer_candidates_default_to_tp_one_for_local_tp():
+    tp, _, _, _ = resolve_parallel_search_candidates(
+        tp_sizes=[],
+        ep_sizes=None,
+        moe_dp_sizes=None,
+        num_mtp_token_sizes=None,
+        num_mtp_tokens=0,
+        target_devices=8,
+        local_tp_sizes=(4, 1, 1),
+    )
+    assert tp == [1]
+
+
+def test_legacy_shared_expert_switch_requests_explicit_migration(tmp_path: Path) -> None:
+    with pytest.raises(OptimizerSpecError, match="no size information"):
+        load_optimizer_spec(_write_spec(tmp_path, _SCENARIO_YAML + "enable_shared_expert_tp: true\n"))
 
 
 def test_report_dict_contains_workload_summaries(tmp_path: Path) -> None:

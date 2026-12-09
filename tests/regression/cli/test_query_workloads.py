@@ -28,6 +28,7 @@ import time
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 
 from tensor_cast.device import DeviceProfile
@@ -399,7 +400,7 @@ def test_scenario_command_forwards_actual_optimizer_flags(tmp_path: Path) -> Non
         disagg=True,
         tpot_limit=70,
         reserved_memory_gb=10,
-        enable_shared_expert_tp=True,
+        shared_expert_tp_size=2,
         word_embedding_tp="row",
         mtp_acceptance_rates=(0.9, 0.6),
         compile=True,
@@ -410,7 +411,7 @@ def test_scenario_command_forwards_actual_optimizer_flags(tmp_path: Path) -> Non
     assert "--disagg" in text
     assert "--tpot-limit 70" in text
     assert "--reserved-memory-gb 10" in text
-    assert "--enable-shared-expert-tp" in text
+    assert "--shared-expert-tp-size" in text
     assert "--word-embedding-tp row" in text
     assert "--mtp-acceptance-rates 0.9 0.6" in text
     assert "--compile" in command
@@ -432,3 +433,11 @@ def test_scenario_command_forwards_actual_optimizer_flags(tmp_path: Path) -> Non
         WorkloadScenario(**{**scenario.__dict__, "mtp_acceptance_rates": (0.5,)}).workload_id,
     }
     assert len(identities) == 4
+
+
+@pytest.mark.parametrize("value", (0, -1, True, "4"))
+def test_scenario_command_rejects_invalid_local_tp_sizes(tmp_path: Path, value) -> None:
+    scenario = _scenario()
+    invalid = WorkloadScenario(**{**scenario.__dict__, "shared_expert_tp_size": value})
+    with pytest.raises(ValueError, match="shared_expert_tp_size must be a positive integer"):
+        invalid.command(tmp_path)

@@ -66,5 +66,5 @@ class SimpleArgs:
         self.performance_model = "analytic"
         self.profiling_database = None
         self.word_embedding_tp = None
-        self.enable_shared_expert_tp = False
+        self.shared_expert_tp_size = 1
         self.quantize_non_expert_linear_action = "DISABLED"

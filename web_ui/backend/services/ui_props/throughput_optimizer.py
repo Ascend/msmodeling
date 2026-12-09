@@ -494,7 +494,9 @@ UI: dict[str, UIFieldProps] = {
     "image-cache-capacities": UIFieldProps(hidden=True),
     "vision-tp-sizes": UIFieldProps(hidden=True),
     "dcp-sizes": UIFieldProps(hidden=True),
-    "enable-shared-expert-tp": UIFieldProps(hidden=True),
+    "shared-expert-tp-size": UIFieldProps(control="number"),
+    "qkv-iproj-tp-size": UIFieldProps(control="number"),
+    "gproj-tp-size": UIFieldProps(control="number"),
     "compilation-config": UIFieldProps(
         label=I18nText("编译优化选项", "Compilation Config"),
         tooltip=I18nText(

@@ -43,6 +43,7 @@ from torch.nn import functional as F
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from ... import config
 from ...layers.moe_layer import ParallelMoELayer
+from ...layers.kda_projection_tp import project_owner_inputs
 from ...layers.parallel_linear import RowParallelLinear, ParallelLinearBase
 from ...layers.utils import ModelWrapperBase
 
@@ -2945,7 +2946,10 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # TP-local head counts: q_proj is COLWISE-sharded by the mla_config
             # TP branch (head_num=96), carrying a ``tp_size`` attribute after
             # TP sharding. Defaults to 1 for single-device runs.
-            _tp_size = getattr(self.q_proj, "tp_size", 1)
+            qkv_group = getattr(self, "tensor_cast_qkv_iproj_group", None)
+            gproj_group = getattr(self, "tensor_cast_gproj_group", None)
+            fused_qkv_projection = getattr(self, "tensor_cast_fused_qkv_projection", None)
+            _tp_size = 1 if qkv_group is not None else getattr(self.q_proj, "tp_size", 1)
             local_num_k_heads = self.num_k_heads // _tp_size
             local_num_v_heads = self.num_heads // _tp_size
             head_k_dim = self.head_k_dim
@@ -2994,9 +2998,34 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                 core_batch_size, core_seq_len = batch_size, seq_len
 
             # --- 1. Q/K/V projections (→ aten.mm) ---
-            q_proj_states = self.q_proj(hidden_states)
-            k_proj_states = self.k_proj(hidden_states)
-            v_proj_states = self.v_proj(hidden_states)
+            gathered_input = None
+            if qkv_group is not None and gproj_group is not None and qkv_group.rank_group == gproj_group.rank_group:
+                gathered_input = qkv_group.all_gather(hidden_states.flatten(0, -2), dim=0)
+            if qkv_group is None:
+                q_proj_states = self.q_proj(hidden_states)
+                k_proj_states = self.k_proj(hidden_states)
+                v_proj_states = self.v_proj(hidden_states)
+            elif fused_qkv_projection is not None:
+                qkv_states, beta = project_owner_inputs(
+                    hidden_states,
+                    qkv_group,
+                    fused_qkv_projection,
+                    self.b_proj,
+                    gathered_input=gathered_input,
+                )
+                q_proj_states, k_proj_states, v_proj_states = qkv_states.split(
+                    (self.q_proj.out_features, self.k_proj.out_features, self.v_proj.out_features), dim=-1
+                )
+            else:
+                q_proj_states, k_proj_states, v_proj_states, beta = project_owner_inputs(
+                    hidden_states,
+                    qkv_group,
+                    self.q_proj,
+                    self.k_proj,
+                    self.v_proj,
+                    self.b_proj,
+                    gathered_input=gathered_input,
+                )
 
             # --- 2. Short convolution (→ linear_attn_causal_conv[_update]) ---
             # Merge q/k/v into mixed_qkv (matches Qwen3.5 in_proj_qkv output layout)
@@ -3058,7 +3087,8 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # b_proj is now COLWISE TP-sharded, so beta is
             # TP-local (12 at TP=8), matching query's local_num_v_heads.
             # Profiling alignment: NPU runs 7168→12/rank.
-            beta = self.b_proj(hidden_states)
+            if qkv_group is None:
+                beta = self.b_proj(hidden_states)
 
             # --- 5. Delta rule (→ linear_attn_[chunk|recurrent]_gated_delta_rule) ---
             if use_recurrent:
@@ -3099,7 +3129,7 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # so output is TP-local (12 heads × 128 = 1536 at TP=8). The -1
             # auto-infers the local head count, matching query's heads.
             if self.use_full_rank_gate:
-                g_out = self.g_proj(hidden_states)
+                (g_out,) = project_owner_inputs(hidden_states, gproj_group, self.g_proj, gathered_input=gathered_input)
             else:
                 g_out = self.g_b_proj(self.g_a_proj(hidden_states))
             g_out = g_out.reshape(core_batch_size, core_seq_len, -1, head_v_dim)
@@ -3341,7 +3371,11 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                 return _original_postprocess_attention_output(self, attn_output, hidden_states)
 
             g_proj = self._inner.g_proj
-            if getattr(g_proj, "tp_size", 1) > 1:
+            gproj_group = getattr(self._inner, "tensor_cast_gproj_group", None)
+            if gproj_group is not None:
+                (gate,) = project_owner_inputs(hidden_states, gproj_group, g_proj)
+                local_gate = torch.sigmoid(gate)
+            elif getattr(g_proj, "tp_size", 1) > 1:
                 local_gate = torch.sigmoid(g_proj(hidden_states))
             else:
                 full_gate = torch.sigmoid(g_proj(hidden_states))
@@ -4564,7 +4598,7 @@ class KimiSPTextModel(ModelWrapperBase):
                 if not moe.has_ep or moe.num_external_shared_experts:
                     raise ValueError("K3-family SP requires EP without external shared experts")
                 moe.sequence_parallel_input = True
-                if moe._inner.fused_moe.shared_experts is not None and moe._inner.moe_config.enable_shared_expert_tp:
+                if moe.shared_expert_tp_enabled:
                     _kimi_partial_output(moe._inner.fused_moe.shared_experts.down_proj, group)
             else:
                 dense = mlp.representative if isinstance(mlp, CopyLayerWrapper) else mlp
@@ -4794,6 +4828,8 @@ def configure_kimi_resident_weights(model):
     for module in list(root.modules()):
         if (
             not is_k31
+            or getattr(module, "tensor_cast_qkv_iproj_group", None) is not None
+            or getattr(module, "tensor_cast_gproj_group", None) is not None
             or not deployment.get("merge_kda_f", True)
             or not all(attr in module._modules for attr in ("q_conv1d", "f_a_proj", "f_b_proj"))
         ):

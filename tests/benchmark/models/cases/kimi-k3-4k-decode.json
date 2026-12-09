@@ -33,7 +33,6 @@
     "pp_size": 1,
     "dp_size": 4,
     "ep_size": 64,
-    "dcp_size": 16,
-    "enable_shared_expert_tp": true
+    "dcp_size": 16
   }
 }

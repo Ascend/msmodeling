@@ -838,9 +838,18 @@ def resolve_parallel_search_candidates(
     num_mtp_token_sizes: list[int] | None,
     num_mtp_tokens: int,
     target_devices: int,
+    local_tp_sizes: tuple[int, ...] = (),
 ) -> tuple[list[int], list[int], list[int], list[int]]:
     """Resolve throughput optimizer TP/EP/MOE-DP/MTP candidate lists."""
-    tp_candidates = resolve_search_sizes(tp_sizes, target_devices, target_devices)
+    active_local_tp_sizes = tuple(size for size in local_tp_sizes if size > 1)
+    if active_local_tp_sizes and not tp_sizes:
+        tp_candidates = [1]
+    else:
+        tp_candidates = resolve_search_sizes(tp_sizes, target_devices, target_devices)
+        if active_local_tp_sizes:
+            tp_candidates = [tp for tp in tp_candidates if tp == 1]
+    if active_local_tp_sizes and (not tp_candidates or any(target_devices % size for size in active_local_tp_sizes)):
+        raise ValueError("Local TP requires TP=1 and every local TP size to divide DP size")
     ep_candidates = resolve_search_sizes(ep_sizes, target_devices, target_devices)
     moe_dp_candidates = resolve_search_sizes(moe_dp_sizes, target_devices, 1)
     mtp_candidates = num_mtp_token_sizes or [num_mtp_tokens]
@@ -1032,6 +1041,7 @@ def build_pp_search_candidates(
     dcp_sizes: list[int] | None = None,
     enforce_ep_domain: bool = False,
     collapse_dcp_to_largest: bool = False,
+    local_tp_sizes: tuple[int, ...] = (),
 ) -> list[ParallelSearchCandidate]:
     """Enumerate PP-aware parallel search candidates with stage-local arithmetic.
 
@@ -1073,6 +1083,7 @@ def build_pp_search_candidates(
     resolve to ``stage_devices = num_devices // pp`` so that adding
     ``--pp-sizes`` alone produces valid candidates.
     """
+    active_local_tp_sizes = tuple(size for size in local_tp_sizes if size > 1)
     pp_list = resolve_pp_sizes(pp_sizes, num_devices)
     moe_dp_list = resolve_search_sizes(moe_dp_sizes, num_devices, 1)
     mtp_list = num_mtp_token_sizes or [num_mtp_tokens]
@@ -1108,12 +1119,19 @@ def build_pp_search_candidates(
         # Resolve TP/EP defaults per-pp using stage_devices, so PP>1 with no
         # explicit --tp-sizes/--ep-sizes still produces valid candidates.
         # PP=1: stage_devices == num_devices, matching legacy defaults.
-        tp_list_pp = resolve_search_sizes(tp_sizes, stage_devices, stage_devices)
+        if active_local_tp_sizes and not tp_sizes:
+            tp_list_pp = [1]
+        else:
+            tp_list_pp = resolve_search_sizes(tp_sizes, stage_devices, stage_devices)
+            if active_local_tp_sizes:
+                tp_list_pp = [tp for tp in tp_list_pp if tp == 1]
         ep_list_pp = resolve_search_sizes(ep_sizes, stage_devices, stage_devices)
         # DCP reuses TP devices (constraint: tp % dcp == 0), decoded later in
         # the inner loop.  Prefill callers pass dcp_sizes=None so this resolves
         # to [1] (DCP is decode-only).
         dcp_list_pp = resolve_search_sizes(dcp_sizes, stage_devices, 1)
+        if active_local_tp_sizes:
+            dcp_list_pp = [dcp for dcp in dcp_list_pp if dcp == 1]
 
         # MTP is compatible with PP>1: the model builder places MTP proposal
         # layers on the last pipeline stage (pipeline_parallel.py:348), and the
@@ -1139,10 +1157,14 @@ def build_pp_search_candidates(
 
         pp_had_valid_base = False
         candidates_added_this_pp = False
+        if active_local_tp_sizes and pp != 1:
+            continue
         for tp in tp_list_pp:
             if num_devices % (tp * pp) != 0:
                 continue
             dp = num_devices // (tp * pp)
+            if any(dp % size for size in active_local_tp_sizes):
+                continue
             # Invariant product for the EP-domain check, hoisted out of the
             # ep/moe_dp inner loops (review note on PR #894).
             token_domain = tp * dp
@@ -1197,6 +1219,8 @@ def build_pp_search_candidates(
             if not pp_had_valid_base:
                 base_failed_pp_sizes.append(pp)
 
+    if not candidates and active_local_tp_sizes:
+        raise ValueError("Local TP requires TP=PP=DCP=1 and every local TP size to divide the resulting DP size")
     if not candidates and pp_sizes is not None and len(pp_sizes) > 0:
         logger.warning(
             "No valid PP parallel combination found for the given "

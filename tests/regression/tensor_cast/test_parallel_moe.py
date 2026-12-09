@@ -337,9 +337,13 @@ class _FakeParallelGroup:
         self.rank_in_group = rank_in_group
         self.name = name
         self.all_reduce_calls = 0
+        self.all_reduce_shapes = []
+        self.all_gather_shapes = []
+        self.reduce_scatter_shapes = []
 
     def all_reduce(self, input_):
         self.all_reduce_calls += 1
+        self.all_reduce_shapes.append(tuple(input_.shape))
         return input_
 
     def slice(self, input_, dim=0):
@@ -348,7 +352,12 @@ class _FakeParallelGroup:
         return torch.narrow(input_, dim=dim, start=start, length=split_size)
 
     def all_gather(self, input_, dim=0):
+        self.all_gather_shapes.append((tuple(input_.shape), dim))
         return torch.cat([input_] * self.world_size, dim=dim)
+
+    def reduce_scatter(self, input_, dim=0):
+        self.reduce_scatter_shapes.append((tuple(input_.shape), dim))
+        return input_.chunk(self.world_size, dim=dim)[self.rank_in_group]
 
     def all_to_all(self, input_, output_split_sizes, input_split_sizes):
         return input_
@@ -386,7 +395,7 @@ def test_parallel_moe_ep_route_before_tp_slice_smoke():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=1),
             global_tp_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
-            mlp_tp_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
+            shared_expert_tp_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
             ep_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -424,7 +433,7 @@ def test_parallel_moe_ep_route_before_tp_slice_small_seq_len():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=1),
             global_tp_group=_FakeParallelGroup(world_size=8, rank_in_group=0),
-            mlp_tp_group=_FakeParallelGroup(world_size=8, rank_in_group=0),
+            shared_expert_tp_group=_FakeParallelGroup(world_size=8, rank_in_group=0),
             ep_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -605,7 +614,6 @@ def test_parallel_moe_shared_expert_tp_routing_alignment(num_tokens, tp_size, ga
 
         config = MoEConfig(
             module_name="FakeMoE",
-            enable_shared_expert_tp=True,
             gate_returns_raw_logits=gate_kind == "raw_logits",
             gate_router=custom_router if gate_kind == "custom" else None,
             route_after_dp_transform=gate_kind == "route_after",
@@ -640,7 +648,7 @@ def test_parallel_moe_shared_expert_tp_routing_alignment(num_tokens, tp_size, ga
         assert states.shape == (local_tokens, 16)
         assert indices.shape == weights.shape == (local_tokens, 2)
         assert output.shape == hidden.shape
-        assert parallel_moe.mlp_tp_group.all_reduce_calls == 1
+        assert parallel_moe.shared_expert_tp_group.all_reduce_calls == 1
         if gate_kind == "raw_logits":
             # The custom kernel models shapes, not routing values.
             continue
@@ -688,7 +696,6 @@ def test_parallel_moe_shared_expert_tp_skip_inner_shared_experts():
     )
     moe_config = MoEConfig(
         module_name="FakeMoE",
-        enable_shared_expert_tp=True,
     )
 
     with patch("tensor_cast.layers.moe_layer.FusedMoETensorCast", _make_fake_fused_moe):
@@ -699,7 +706,7 @@ def test_parallel_moe_shared_expert_tp_skip_inner_shared_experts():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=1),
             global_tp_group=global_tp_group,
-            mlp_tp_group=mlp_tp_group,
+            shared_expert_tp_group=mlp_tp_group,
             ep_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -734,7 +741,6 @@ def test_parallel_moe_shared_expert_tp_with_gate():
     )
     moe_config = MoEConfig(
         module_name="FakeMoE",
-        enable_shared_expert_tp=True,
     )
 
     with patch("tensor_cast.layers.moe_layer.FusedMoETensorCast", _make_fake_fused_moe):
@@ -745,7 +751,7 @@ def test_parallel_moe_shared_expert_tp_with_gate():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=1),
             global_tp_group=global_tp_group,
-            mlp_tp_group=mlp_tp_group,
+            shared_expert_tp_group=mlp_tp_group,
             ep_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -781,7 +787,6 @@ def test_parallel_moe_shared_expert_tp_without_dp_transform():
     )
     moe_config = MoEConfig(
         module_name="FakeMoE",
-        enable_shared_expert_tp=True,
     )
 
     with patch("tensor_cast.layers.moe_layer.FusedMoETensorCast", _make_fake_fused_moe):
@@ -792,7 +797,7 @@ def test_parallel_moe_shared_expert_tp_without_dp_transform():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=2),
             global_tp_group=global_tp_group,
-            mlp_tp_group=mlp_tp_group,
+            shared_expert_tp_group=mlp_tp_group,
             ep_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -812,6 +817,38 @@ def test_parallel_moe_shared_expert_tp_without_dp_transform():
     fused_moe = _make_fake_fused_moe.last_instance
     assert fused_moe is not None
     assert fused_moe.forward_inputs == [((6, 16), (6, 2), (6, 2), True)]
+
+
+def test_parallel_moe_shared_expert_global_tp_uses_all_reduce_on_full_tokens():
+    gate = _make_fake_gate(top_k=2)
+    shared_experts = _make_spy_identity()
+    module = SimpleNamespace(
+        gate=gate,
+        top_k=2,
+        norm_topk_prob=False,
+        experts=torch.nn.ModuleList([torch.nn.Identity() for _ in range(4)]),
+        shared_experts=shared_experts,
+        shared_experts_gate=None,
+    )
+    group = _FakeParallelGroup(world_size=2, rank_in_group=0, name="global_tp")
+
+    with patch("tensor_cast.layers.moe_layer.FusedMoETensorCast", _make_fake_fused_moe):
+        parallel = ParallelMoELayer(
+            MoELayer(MoEConfig(module_name="FakeMoE"), module),
+            global_dp_group=_FakeParallelGroup(world_size=2),
+            global_tp_group=group,
+            shared_expert_tp_group=group,
+            ep_group=_FakeParallelGroup(world_size=2, rank_in_group=0),
+            num_external_shared_experts=0,
+            num_redundant_experts=0,
+        )
+        output = parallel(torch.empty(1, 6, 16, device="meta", dtype=torch.float16))
+
+    assert output.shape == (1, 6, 16)
+    assert shared_experts.seen_shape == (6, 16)
+    assert group.all_reduce_shapes == [(6, 16)]
+    assert group.all_gather_shapes == []
+    assert group.reduce_scatter_shapes == []
 
 
 # ---------------------------------------------------------------------------
@@ -843,7 +880,7 @@ def test_raw_logits_non_shared_ep_gate_sees_full_tokens():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=1),
             global_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
-            mlp_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
+            shared_expert_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             ep_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -888,7 +925,7 @@ def test_raw_logits_non_shared_ep_small_seq_len_pad_boundary():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=1),
             global_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
-            mlp_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
+            shared_expert_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             ep_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -929,7 +966,7 @@ def test_raw_logits_non_shared_ep_no_dp_transform():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=tp_size),
             global_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
-            mlp_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
+            shared_expert_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             ep_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -973,7 +1010,7 @@ def test_raw_logits_false_non_shared_ep_regression():
             module=moe_layer,
             global_dp_group=_FakeParallelGroup(world_size=1),
             global_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
-            mlp_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
+            shared_expert_tp_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             ep_group=_FakeParallelGroup(world_size=tp_size, rank_in_group=0),
             num_external_shared_experts=0,
             num_redundant_experts=0,
@@ -1403,3 +1440,86 @@ def test_dfc_estimator_fast_path_bills_dispatch_and_combine_payloads():
 
     expected = _gather_time(4) + _gather_time(4 * 2)
     assert result.statistics["comm_time_s"] == expected
+
+
+@pytest.mark.parametrize("ep_size", [1, 2])
+def test_shared_expert_local_tp_restores_owner_tokens_without_reducing_routed(ep_size):
+    hidden = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]])
+    remote = torch.tensor([[10.0, 20.0], [30.0, 40.0]])
+
+    from copy import deepcopy
+    from tensor_cast.layers.parallel_linear import ColumnParallelLinear, RowParallelLinear
+
+    class SharedMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = torch.nn.Linear(2, 4, bias=False)
+            self.up_proj = torch.nn.Linear(2, 4, bias=False)
+            self.down_proj = torch.nn.Linear(4, 2, bias=False)
+            with torch.no_grad():
+                for projection in (self.gate_proj, self.up_proj, self.down_proj):
+                    projection.weight.copy_(torch.arange(8).reshape_as(projection.weight) / 10)
+
+        def forward(self, x):
+            return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    dense = SharedMLP()
+    gathered_input = torch.cat((hidden.flatten(0, -2), remote), dim=0)
+
+    def make_shard(group):
+        shard = deepcopy(dense)
+        shard.gate_proj = ColumnParallelLinear(shard.gate_proj, group, group)
+        shard.up_proj = ColumnParallelLinear(shard.up_proj, group, group)
+        shard.down_proj = RowParallelLinear(shard.down_proj, group, group, reduce_output=False)
+        return shard
+
+    remote_shard = make_shard(_FakeParallelGroup(2, 1))
+
+    class SharedGroup(_FakeParallelGroup):
+        def all_gather(self, input_, dim=0):
+            self.all_gather_shapes.append((tuple(input_.shape), dim))
+            assert dim == 0
+            torch.testing.assert_close(input_, hidden.flatten(0, -2))
+            return gathered_input
+
+        def reduce_scatter(self, partial, dim=0):
+            self.reduce_scatter_shapes.append((tuple(partial.shape), dim))
+            summed = partial + remote_shard(gathered_input)
+            torch.testing.assert_close(summed, dense(gathered_input))
+            return summed.chunk(self.world_size, dim=dim)[0]
+
+    class Gate(torch.nn.Module):
+        def forward(self, x):
+            shape = (*x.shape[:-1], 1)
+            return torch.zeros(shape, dtype=torch.int64), torch.ones(shape)
+
+    shared_group = SharedGroup(2)
+    module = SimpleNamespace(
+        gate=Gate(),
+        top_k=1,
+        norm_topk_prob=False,
+        experts=torch.nn.ModuleList([torch.nn.Identity() for _ in range(4)]),
+        shared_experts=make_shard(shared_group),
+        shared_experts_gate=None,
+    )
+    with patch("tensor_cast.layers.moe_layer.FusedMoETensorCast", _make_fake_fused_moe):
+        parallel = ParallelMoELayer(
+            MoELayer(MoEConfig(module_name="FakeMoE"), module),
+            _FakeParallelGroup(2),
+            _FakeParallelGroup(1),
+            shared_group,
+            _FakeParallelGroup(ep_size),
+            0,
+            0,
+            shared_expert_local_tp=True,
+        )
+        torch.testing.assert_close(parallel(hidden), hidden + dense(hidden))
+    assert shared_group.all_reduce_calls == 0
+    assert shared_group.all_gather_shapes == [((2, 2), 0)]
+    assert shared_group.reduce_scatter_shapes == [((4, 2), 0)]
+    fused_moe = _make_fake_fused_moe.last_instance
+    assert fused_moe is not None
+    expected_routed_shape = (4, 2) if ep_size == 1 else (1, 2, 2)
+    assert fused_moe.forward_inputs == [
+        (expected_routed_shape, (*expected_routed_shape[:-1], 1), (*expected_routed_shape[:-1], 1), True)
+    ]

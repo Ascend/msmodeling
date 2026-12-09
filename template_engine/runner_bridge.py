@@ -122,6 +122,12 @@ def wrap_registered_runner(runner, *, enabled=True, incompatible_reason=''):
         log_template_route(runner, None, 'FALLBACK', reason=reason)
         return runner
 
+    # Existing templates can encode replicated shared-expert weights and communication.
+    parallel = getattr(getattr(getattr(runner, 'model', None), 'model_config', None), 'parallel_config', None)
+    if getattr(parallel, 'shared_expert_global_tp', False) is True:
+        log_template_route(runner, None, 'FALLBACK', reason='shared_expert_global_tp_layout')
+        return runner
+
     user = runner.user_input
     defaults = {field.name: field.default for field in fields(UserInputConfig)}
     # These graph modifiers are absent from capture's template identity.
@@ -139,7 +145,9 @@ def wrap_registered_runner(runner, *, enabled=True, incompatible_reason=''):
         'enable_mlapo',
         'prefix_cache_hit_rate',
         'enable_redundant_experts',
-        'enable_shared_expert_tp',
+        'shared_expert_tp_size',
+        'qkv_iproj_tp_size',
+        'gproj_tp_size',
         'enable_external_shared_experts',
         'host_external_shared_experts',
         'word_embedding_tp',

@@ -62,7 +62,6 @@ workloads:
     reserved_memory_gb: 10
     compile: true
     compilation_config: [enable_sequence_parallel, enable_dispatch_ffn_combine]
-    enable_shared_expert_tp: true
   - name: decode-20k
     model: zai-org/GLM-5.1
     device: ATLAS_800_A3_752T_128G_DIE
@@ -84,7 +83,6 @@ workloads:
     reserved_memory_gb: 10
     compile: true
     compilation_config: [enable_sequence_parallel, enable_dispatch_ffn_combine]
-    enable_shared_expert_tp: true
 ```
 
 ```powershell

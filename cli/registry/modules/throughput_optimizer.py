@@ -204,15 +204,6 @@ DECODE_CONTEXT_PARALLEL_SIZES = Param(
     cli_help="Enable DCP search. Optional explicit sizes; default is powers of 2 up to world size.",
 )
 
-ENABLE_SHARED_EXPERT_TP = Param(
-    name="enable-shared-expert-tp",
-    data_type="boolean",
-    default=False,
-    cli_action="store_true",
-    group="Model & Quantization Options",
-    cli_help="Enable vLLM-style tensor parallel for shared experts. This uses dense-MLP TP for shared_experts with delayed down_proj reduction.",
-)
-
 WORD_EMBEDDING_TP = Param(
     name="word-embedding-tp",
     data_type="string",
@@ -682,7 +673,9 @@ SPEC = ModuleSpec(
         PIPELINE_PARALLEL_SIZES,
         PIPELINE_LAYER_PARTITIONS,
         DECODE_CONTEXT_PARALLEL_SIZES,
-        ENABLE_SHARED_EXPERT_TP,
+        S.SHARED_EXPERT_TP_SIZE.override(group="Model & Quantization Options"),
+        S.QKV_IPROJ_TP_SIZE.override(group="Model & Quantization Options"),
+        S.GPROJ_TP_SIZE.override(group="Model & Quantization Options"),
         S.MOE_ALLGATHER_TOKEN_THRESHOLD,
         S.COMPILATION_CONFIG,
         WORD_EMBEDDING_TP,

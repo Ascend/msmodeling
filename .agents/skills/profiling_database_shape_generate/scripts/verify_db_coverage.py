@@ -69,7 +69,7 @@ def load_case_workloads(cases_yaml: Path) -> dict[int, dict]:
     """case id (1-based workload order) -> workload dict from the cases yaml.
 
     每个 workload dict 同时提供 input_length/output_length 与模型/并行/量化参数；
-    text_generate 命令模板从中继承模型专属 flag（如 enable_shared_expert_tp），
+    text_generate 命令模板从中继承模型专属 flag（如 shared_expert_tp_size），
     CLI 显式参数优先级更高。cases yaml 必须存在（无模型默认回退）。
     """
     if not cases_yaml.is_file():
@@ -134,6 +134,9 @@ def build_argparser() -> argparse.ArgumentParser:
         "--ep-size", type=int, default=None, help="Expert-parallel size (default: first ep_sizes entry)."
     )
     parser.add_argument(
+        "--moe-dp-size", type=int, default=None, help="MoE data-parallel size (default: first moe_dp_sizes entry)."
+    )
+    parser.add_argument(
         "--num-devices", type=int, default=None, help="Total device count (default: workload num_devices)."
     )
     parser.add_argument(
@@ -146,11 +149,10 @@ def build_argparser() -> argparse.ArgumentParser:
         default=None,
         help="Word-embedding TP mode; omitted when the workload has no word_embedding_tp (model-specific).",
     )
-    parser.add_argument(
-        "--enable-shared-expert-tp",
-        action="store_true",
-        help="Enable shared-expert TP; only appended when set via CLI or the workload field (model-specific).",
-    )
+    for name in ("shared-expert-tp-size", "qkv-iproj-tp-size", "gproj-tp-size"):
+        parser.add_argument(
+            f"--{name}", type=int, default=None, help="DP-axis local TP size. Defaults to the workload value."
+        )
     parser.add_argument(
         "--log-dir",
         type=Path,
@@ -207,7 +209,7 @@ def build_command(
 ) -> list[str]:
     """Assemble the text_generate command for one case-phase.
 
-    模型/设备/并行/量化/模型专属 flag（word_embedding_tp、enable_shared_expert_tp、
+    模型/设备/并行/量化/模型专属 flag（word_embedding_tp、shared_expert_tp_size、
     compile）优先从 cases yaml 的 workload 条目继承，CLI 显式参数覆盖；
     这样 dense 模型（如 Qwen3-32B）不会误带 GLM-5.2 专属的 shared-expert flag。
     workload 缺少 model/device/num_devices/tp_sizes 时直接报错（无模型默认回退）。
@@ -220,10 +222,16 @@ def build_command(
             "workload missing required fields (model/device/num_devices/tp_sizes); "
             "fix the cases yaml or pass --model/--device/--num-devices/--tp-size explicitly"
         )
+    if workload.get("enable_shared_expert_tp") is True:
+        raise SystemExit(
+            "legacy enable_shared_expert_tp has no size information; migrate the case to shared_expert_tp_size"
+        )
     tp_size = args.tp_size or _first_candidate(workload.get("tp_sizes"))
     quantize = args.quantize_linear_action or workload.get("quantize_linear_action")
     word_embedding_tp = args.word_embedding_tp or workload.get("word_embedding_tp")
-    shared_expert_tp = args.enable_shared_expert_tp or bool(workload.get("enable_shared_expert_tp"))
+    moe_dp_size = getattr(args, "moe_dp_size", None)
+    if moe_dp_size is None and "moe_dp_sizes" in workload:
+        moe_dp_size = _first_candidate(workload.get("moe_dp_sizes"))
     # compile 缺省与 text_generate CLI（store_true，default False）及生成侧
     # build_cases（compile=bool(args.compile)）一致，yaml 未写时不带 --compile。
     compile_flag = bool(workload.get("compile", False))
@@ -270,6 +278,8 @@ def build_command(
         command += ["--ep-size", str(args.ep_size)]
     elif workload.get("ep_sizes"):
         command += ["--ep-size", str(_first_candidate(workload["ep_sizes"]))]
+    if moe_dp_size is not None:
+        command += ["--moe-dp-size", str(moe_dp_size)]
     if quantize:
         command += ["--quantize-linear-action", str(quantize)]
     if non_expert_quantize and str(non_expert_quantize) != "DISABLED":
@@ -282,8 +292,14 @@ def build_command(
         command.append("--compile")
     if word_embedding_tp:
         command += ["--word-embedding-tp", str(word_embedding_tp)]
-    if shared_expert_tp:
-        command.append("--enable-shared-expert-tp")
+    for name in ("shared-expert-tp-size", "qkv-iproj-tp-size", "gproj-tp-size"):
+        key = name.replace("-", "_")
+        override = getattr(args, key, None)
+        size = workload.get(key, 1) if override is None else override
+        if type(size) is not int or size < 1:
+            raise SystemExit(f"{key} must be a positive integer, got {size!r}")
+        if size > 1:
+            command.extend((f"--{name}", str(size)))
     if phase == "decode":
         command.append("--decode")
     else:

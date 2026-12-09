@@ -442,3 +442,34 @@ TEMPLATE_GRAPH_OPTIMIZATION = Param(
     group="Debug Options",
     cli_help="Use registered template graphs when covered (default: enabled).",
 )
+
+
+SHARED_EXPERT_TP_SIZE = Param(
+    name="shared-expert-tp-size",
+    data_type="integer",
+    default=1,
+    min=1,
+    group="Expert",
+    cli_metavar="<N>",
+    cli_help="DP-axis local tensor parallel size for shared experts. 1 keeps the global-TP layout. [default: 1]",
+)
+
+QKV_IPROJ_TP_SIZE = Param(
+    name="qkv-iproj-tp-size",
+    data_type="integer",
+    default=1,
+    min=1,
+    group="Advanced Parallelism",
+    cli_metavar="<N>",
+    cli_help="DP-axis local tensor parallel size for KDA QKV input projections. [default: 1]",
+)
+
+GPROJ_TP_SIZE = Param(
+    name="gproj-tp-size",
+    data_type="integer",
+    default=1,
+    min=1,
+    group="Advanced Parallelism",
+    cli_metavar="<N>",
+    cli_help="DP-axis local tensor parallel size for Kimi K3.1 G projection. [default: 1]",
+)

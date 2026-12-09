@@ -96,7 +96,7 @@ class ParallelGroup:
 
     def all_to_all(
         self,
-        input_: List[torch.Tensor],
+        input_: torch.Tensor,
         output_split_sizes: List[int],
         input_split_sizes: List[int],
     ) -> torch.Tensor:
@@ -211,6 +211,14 @@ class ParallelGroupManager:
             data_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
         )
+
+        def local_tp_group(size):
+            groups = [ranks[i : i + size] for ranks in self.dp_group.rank_groups for i in range(0, len(ranks), size)]
+            return ParallelGroup(rank, groups, world_size)
+
+        self.shared_expert_tp_group = local_tp_group(self.parallel_config.shared_expert_tp_size)
+        self.qkv_iproj_tp_group = local_tp_group(self.parallel_config.qkv_iproj_tp_size)
+        self.gproj_tp_group = local_tp_group(self.parallel_config.gproj_tp_size)
 
         self.o_proj_tp_group = initialize_parallel(
             ParallelGroupType.TENSOR_PARALLEL,

@@ -274,6 +274,10 @@ class WordEmbeddingTPMode(StrEnum):
     row = "row"
 
 
+class InvalidLocalTPError(ValueError):
+    """A requested local TP size is incompatible with the candidate topology."""
+
+
 @dataclasses.dataclass
 class ParallelConfig:
     world_size: int = 1
@@ -282,6 +286,9 @@ class ParallelConfig:
     data_parallel_size: Optional[int] = None
     pipeline_parallel_size: int = 1
     source_pipeline_parallel_size: Optional[int] = None
+    shared_expert_tp_size: int = 1
+    qkv_iproj_tp_size: int = 1
+    gproj_tp_size: int = 1
     o_proj_tensor_parallel_size: Optional[int] = None
     o_proj_data_parallel_size: Optional[int] = None
     mlp_tensor_parallel_size: Optional[int] = None
@@ -301,6 +308,7 @@ class ParallelConfig:
     it only layers sequence-sharding semantics onto the TP partitioning. The KV
     cache is sliced along the sequence dimension so per-device per-sequence KV
     occupancy drops to ``1 / decode_context_parallel_size``."""
+    shared_expert_global_tp: bool = False
 
     def has_attn_tp(self) -> bool:
         return self.tensor_parallel_size > 1
@@ -354,6 +362,22 @@ class ParallelConfig:
                 f"pipeline_parallel_size ({self.pipeline_parallel_size}) "
                 f"must equal world_size ({self.world_size})"
             )
+
+        for name in ("shared_expert_tp_size", "qkv_iproj_tp_size", "gproj_tp_size"):
+            size = getattr(self, name)
+            if type(size) is not int or size < 1:
+                raise ValueError(f"{name} must be a positive integer")
+            if size > 1:
+                if self.data_parallel_size % size:
+                    raise InvalidLocalTPError(f"{name} ({size}) must divide DP size ({self.data_parallel_size})")
+                if (
+                    self.tensor_parallel_size != 1
+                    or self.source_pipeline_parallel_size != 1
+                    or self.pipeline_parallel_size != 1
+                    or self.ulysses_size != 1
+                    or self.decode_context_parallel_size != 1
+                ):
+                    raise InvalidLocalTPError(f"{name} > 1 requires global TP, PP, PCP and DCP sizes of 1")
 
         moe_world_size = self.world_size // self.pipeline_parallel_size
 
@@ -479,12 +503,11 @@ class MoEConfig:
     """optional model-specific router callback returning (topk_indices, topk_weights)"""
     # TODO: add expert-parallel configuration
     enable_redundant_experts: bool = False
-    enable_shared_expert_tp: bool = False
     enable_external_shared_experts: bool = False
     host_external_shared_experts: bool = False
     num_experts_key: Union[str, List[str]] = "num_experts"
     route_after_dp_transform: bool = False
-    """When True and enable_shared_expert_tp=True, route() is called after
+    """On the shared-expert global TP path, route() is called after
     _dp_transform_enter() instead of before. Required for models where DP≠EP
     to avoid routing on tokens that will be discarded by DP slicing."""
     dispatch_with_quant: bool = False

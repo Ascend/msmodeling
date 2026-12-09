@@ -490,6 +490,8 @@ def _run_context_after_model_load(profile: object, model_runner: object) -> Mode
     if _is_moe_config(hf_config):
         # Keep the captured Context consistent with UserInputConfig: these are
         # diagnostics MoE execution settings, not generic model metadata.
+        parallel_config = getattr(getattr(model, "model_config", None), "parallel_config", None)
+        model_config["shared_expert_global_tp"] = getattr(parallel_config, "shared_expert_global_tp", False)
         model_config["moe_tp_size"] = 1  # MoE TP is fixed at 1 (MTPt>1 unsupported).
         model_config["moe_dp_size"] = profile.parallel.moe_data_parallel_size
         model_config["enable_redundant_experts"] = profile.enable_redundant_experts

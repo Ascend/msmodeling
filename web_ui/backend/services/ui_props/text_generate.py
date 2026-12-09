@@ -130,13 +130,13 @@ VALIDATOR_UI = {
     },
     "sharedExpertMutex": {
         "fields": [
-            "enable-shared-expert-tp",
+            "shared-expert-tp-size",
+            "enable-external-shared-experts",
             "host-external-shared-experts",
-            "ep-size",
         ],
         "message": I18nText(
-            "共享专家相关参数互斥或需 ep_size > 1",
-            "Shared-expert options are mutually exclusive or require ep_size > 1",
+            "共享专家 Local TP 大于 1 时不能启用外部共享专家",
+            "Shared-expert Local TP greater than 1 conflicts with external shared experts",
         ),
     },
     "effectiveLenGe1": {
@@ -597,15 +597,23 @@ UI: dict[str, UIFieldProps] = {
         group={"zh": "专家并行", "en": "Expert"},
         control="switch",
     ),
-    "enable-shared-expert-tp": UIFieldProps(
-        label=I18nText("启用共享专家 TP", "Enable Shared Expert TP"),
-        tooltip=I18nText(
-            "对共享专家启用张量并行。此字段要求 ep_size > 1，且与 host_external_shared_experts 互斥（不能同时启用）",
-            "Tensor-parallelize the shared expert. This field requires ep_size > 1 and is mutually exclusive with host_external_shared_experts (cannot be enabled simultaneously)",
-        ),
-        default=False,
-        group={"zh": "专家并行", "en": "Expert"},
-        control="switch",
+    "shared-expert-tp-size": UIFieldProps(
+        label=I18nText("共享专家 Local TP", "Shared Expert Local TP"),
+        default=1,
+        group={"zh": "高级并行", "en": "Advanced Parallelism"},
+        control="number",
+    ),
+    "qkv-iproj-tp-size": UIFieldProps(
+        label=I18nText("KDA QKV 投影 Local TP", "KDA QKV Input Projection Local TP"),
+        default=1,
+        group={"zh": "高级并行", "en": "Advanced Parallelism"},
+        control="number",
+    ),
+    "gproj-tp-size": UIFieldProps(
+        label=I18nText("Kimi K3.1 G 投影 Local TP", "Kimi K3.1 G Projection Local TP"),
+        default=1,
+        group={"zh": "高级并行", "en": "Advanced Parallelism"},
+        control="number",
     ),
     "enable-external-shared-experts": UIFieldProps(
         label=I18nText("启用外部共享专家", "Enable External Shared Experts"),
@@ -620,8 +628,8 @@ UI: dict[str, UIFieldProps] = {
     "host-external-shared-experts": UIFieldProps(
         label=I18nText("宿主外部共享专家", "Host External Shared Experts"),
         tooltip=I18nText(
-            "将外部共享专家宿主于计算流。此字段与 enable_shared_expert_tp 互斥（不能同时启用）",
-            "Host external shared experts on the compute stream. This field is mutually exclusive with enable_shared_expert_tp (cannot be enabled simultaneously)",
+            "将外部共享专家宿主于计算流。此字段与 shared_expert_tp_size > 1 互斥（不能同时启用）",
+            "Host external shared experts on the compute stream. This field is mutually exclusive with shared_expert_tp_size > 1 (cannot be enabled simultaneously)",
         ),
         default=False,
         group={"zh": "专家并行", "en": "Expert"},

@@ -54,7 +54,7 @@ text_generate ↔ workload spec 字段映射表（模式1）：
     --num-speculative-tokens N     num_mtp_tokens: [N]                非 mtp 方法不支持，告警
   --quantize-linear-action 等 3 项 同名字段                             直接
   --compile / --compilation-config compile / compilation_config       直接（config 列表）
-  --enable-shared-expert-tp        enable_shared_expert_tp: true      仅显式开启
+  --shared-expert-tp-size N        shared_expert_tp_size: N      仅显式开启
   --word-embedding-tp              word_embedding_tp                  仅显式提供
   --prefix-cache-hit-rate          prefix_cache_hit_rate              仅 >0
   --reserved-memory-gb             reserved_memory_gb                 仅提供
@@ -221,8 +221,10 @@ def map_args_to_spec(args, command_warnings: list[str], output_length: int, name
         workload["compile"] = True
     if args.word_embedding_tp:
         workload["word_embedding_tp"] = args.word_embedding_tp
-    if args.enable_shared_expert_tp:
-        workload["enable_shared_expert_tp"] = True
+    for name in ("shared_expert_tp_size", "qkv_iproj_tp_size", "gproj_tp_size"):
+        size = getattr(args, name, 1)
+        if size > 1:
+            workload[name] = size
     if args.prefix_cache_hit_rate and args.prefix_cache_hit_rate > 0:
         workload["prefix_cache_hit_rate"] = args.prefix_cache_hit_rate
     if args.reserved_memory_gb:
@@ -298,7 +300,9 @@ def build_mode2_workloads(args: argparse.Namespace) -> tuple[list[dict], list[st
             "quantize_attention_action",
             "compilation_config",
             "compile",
-            "enable_shared_expert_tp",
+            "shared_expert_tp_size",
+            "qkv_iproj_tp_size",
+            "gproj_tp_size",
             "disagg",
             "ttft_limit",
             "tpot_limit",

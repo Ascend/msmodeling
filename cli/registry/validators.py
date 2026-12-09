@@ -200,26 +200,11 @@ def effective_len_ge1(params: dict[str, Any]) -> str | None:
 
 
 def shared_expert_mutex(params: dict[str, Any]) -> str | None:
-    """enable_shared_expert_tp XOR host_external_shared_experts; EP>1 if shared_expert_tp.
-
-    Args:
-        params: Dict keyed by kebab-case param names.
-
-    Returns:
-        None if valid, error message string if invalid.
-    """
-    shared_expert_tp = params.get("enable-shared-expert-tp")
-    host_external = params.get("host-external-shared-experts")
-    ep_size = params.get("ep-size")
-
-    # Constraint 1: XOR
-    if shared_expert_tp is True and host_external is True:
-        return "enable_shared_expert_tp and host_external_shared_experts are mutually exclusive"
-
-    # Constraint 2: ep_size > 1 if shared_expert_tp
-    if shared_expert_tp is True and (not ep_size or ep_size <= 1):
-        return "enable_shared_expert_tp requires ep_size > 1"
-
+    """Check external shared experts against DP-axis local TP."""
+    if (params.get("shared-expert-tp-size") or 1) > 1 and (
+        params.get("host-external-shared-experts") or params.get("enable-external-shared-experts")
+    ):
+        return "Shared expert local TP is incompatible with external shared experts"
     return None
 
 

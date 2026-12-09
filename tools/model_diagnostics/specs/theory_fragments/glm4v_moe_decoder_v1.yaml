@@ -110,15 +110,14 @@ stages:
         - add
   - id: shared_expert
     modules:
-      # HF applies shared_experts to every pre-routing residual token. Tshared
-      # is that full local token domain; it is not the top-k-expanded routed
-      # domain Tmoe*Ktop (or the EP-local expert domain Te).
+      # Tshared is the input domain of the shared FFN before activation
+      # and projection, independent of the routed expert token counts.
       - name: shared_gate_up_projection
         tensors:
-          OUTPUT[0]: {shape: "[Tshared, 2 * Fshared]", dtype: OUT}
+          OUTPUT[0]: {shape: "[Tshared, 2 * FsharedLocal]", dtype: OUT}
       - name: shared_swiglu
         tensors:
-          OUTPUT[0]: {shape: "[Tshared, Fshared]", dtype: ACT}
+          OUTPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
       - name: shared_down_projection
         tensors:
           OUTPUT[0]: {shape: "[Tshared, H]", dtype: OUT}

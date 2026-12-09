@@ -340,15 +340,6 @@ ENABLE_REDUNDANT_EXPERTS = Param(
     cli_help="Use redundant experts. If shared-expert externalization is off, each device adds one redundant expert. If it is on and every device has the same number of routing experts, each device hosting routing experts also adds one redundant expert. [default: off]",
 )
 
-ENABLE_SHARED_EXPERT_TP = Param(
-    name="enable-shared-expert-tp",
-    data_type="boolean",
-    default=False,
-    cli_action="store_true",
-    group="Expert",
-    cli_help="Enable vLLM-style tensor parallel for shared experts. This uses dense-MLP TP for shared_experts with delayed down_proj reduction. [default: off]",
-)
-
 ENABLE_EXTERNAL_SHARED_EXPERTS = Param(
     name="enable-external-shared-experts",
     data_type="boolean",
@@ -499,7 +490,9 @@ SPEC = ModuleSpec(
         MOE_DP_SIZE,
         S.WORD_EMBEDDING_TP,
         ENABLE_REDUNDANT_EXPERTS,
-        ENABLE_SHARED_EXPERT_TP,
+        S.SHARED_EXPERT_TP_SIZE,
+        S.QKV_IPROJ_TP_SIZE,
+        S.GPROJ_TP_SIZE,
         ENABLE_EXTERNAL_SHARED_EXPERTS,
         HOST_EXTERNAL_SHARED_EXPERTS,
         S.MOE_ALLGATHER_TOKEN_THRESHOLD,

@@ -877,8 +877,9 @@ Model & Quantization Options:
                         Enable EP search. Optional explicit EP sizes. If no value is provided, defaults to powers of 2 up to world_size. (default: None)
   --moe-dp-sizes [MOE_DP_SIZES ...]
                         Enable MOE-DP search. Optional explicit MOE-DP sizes. If no value is provided, defaults to powers of 2 up to world_size. (default: None)
-  --enable-shared-expert-tp
-                        Enable vLLM-style tensor parallel for shared experts. (default: False)
+  --shared-expert-tp-size N
+  --qkv-iproj-tp-size N
+  --gproj-tp-size N
   --compilation-config [{enable_multistream,enable_sequence_parallel,enable_matmul_allreduce,enable_dispatch_ffn_combine} ...]
                         按需启用指定的编译特性。多个特性以空格分隔，例如
                         `--compilation-config enable_sequence_parallel enable_dispatch_ffn_combine`。
@@ -997,7 +998,9 @@ KV Cache Offload Options:
 | --moe-dp-sizes | Model & Quantization Options | 可选 | 启用 MOE-DP 搜索，并可显式指定 MOE-DP 取值范围。<br>1. 类型：List[Int]。<br>2. 取值范围：正整数列表。<br>3. 默认值：`None`；仅传入参数但不指定取值时，默认搜索不超过 `world_size` 的 2 的幂。 |
 | --pp-sizes | Model & Quantization Options | 可选 | 启用流水线并行（Pipeline Parallel，PP）搜索，并可显式指定 PP 取值范围。<br>1. 类型：List[Int]（`nargs="*"`）。<br>2. 取值范围：正整数列表，每个值需为正整数且不超过 `num_devices`，且不超过模型 `num_hidden_layers`。<br>3. 默认值：`None`；未指定时 PP 固定为 1（向后兼容，走原有 TP/EP/DCP 搜索路径）。仅传入参数但不指定取值时，默认搜索不超过 `num_devices` 的 2 的幂（`1, 2, 4, ...`）。<br>4. 指定后进入 PP-aware 搜索路径：按 stage-local 算术推导 `dp = num_devices // (tp * pp)`、`moe_tp = (num_devices // pp) // (ep * moe_dp)`，并使用前向阻塞式流水线调度器计算 PP>1 候选的 makespan、bubble ratio 与 schedule-aware 吞吐量。PP 与 DCP 可联合搜索（显式 `--dcp-sizes` 不会被丢弃）。<br>5. 暂不支持 PP>1 的场景：VL/多模态模型、变长输入分布（`length_distribution`）——命中时跳过候选并记录 warning。PP 与投机解码（`--speculative-method mtp/dflash/dspark`）可联合搜索，投机解码的 proposal/draft 计算在流水线最后一个 stage 上执行。 |
 | --pp-layer-partitions | Model & Quantization Options | 可选 | 显式指定 PP 各 stage 的层划分。<br>1. 类型：Str（JSON list of lists）。<br>2. 格式：如 `'[[31,30],[16,15,15,15]]'`；每个内层 list 长度必须等于对应的 `pp_size`，所有内层 list 元素之和必须等于模型 `num_hidden_layers`（DeepSeek-V3.1 有 61 层，31+30=61，16+15+15+15=61）。内层 list 按长度自动匹配对应的 `pp_size`。<br>3. 默认值：`None`；未指定时使用均匀切分（余数放在前面的 stage，避免最后 stage 同时背 norm + lm_head）。<br>4. 仅 PP>1 时生效。 |
-| --enable-shared-expert-tp | Model & Quantization Options | 可选 | 启用 vLLM 风格的 shared experts 张量并行。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. shared experts 使用 dense MLP TP，并延迟执行 `down_proj` 规约。 |
+| --shared-expert-tp-size | Model & Quantization Options | 可选 | 沿 DP 轴切分共享专家。默认 1 时，设备内共享专家使用全局 TP。 并行度大于 1 时须整除 DP，且要求全局 TP、PP、PCP和 DCP 均为 1。 |
+| --qkv-iproj-tp-size | Model & Quantization Options | 可选 | 沿 DP 轴切分 Kimi K3.1 和 GLM-5.3-Flash 的 KDA Q/K/V 与 beta 投影。默认 1 沿用原 TP 布局。 并行度大于 1 时须整除 DP，且要求全局 TP、PP、PCP和 DCP 均为 1。 |
+| --gproj-tp-size | Model & Quantization Options | 可选 | 沿 DP 轴切分 Kimi K3.1 的 KDA 和 DSA 输出门投影。默认 1 沿用原 TP 布局。 并行度大于 1 时须整除 DP，且要求全局 TP、PP、PCP和 DCP 均为 1。 |
 | --compilation-config | Model & Quantization Options | 可选 | 按需启用指定的编译特性。<br>1. 类型：List[Str]。<br>2. 取值范围：`enable_multistream`、`enable_sequence_parallel`、`enable_matmul_allreduce`、`enable_dispatch_ffn_combine`，可同时传入多个，以空格分隔，例如 `--compilation-config enable_sequence_parallel enable_dispatch_ffn_combine`。<br>3. 默认值：`None`，未指定时所有编译特性保持关闭。<br>4. 该参数自 PR #573 起统一替代原 `--enable_sequence_parallel` / `--enable_dispatch_ffn_combine` 等分散开关。<br>5. 取值大小写及下划线/连字符写法均可，例如 `enable_multistream` 与 `enable-multistream`。 |
 | --word-embedding-tp | Model & Quantization Options | 可选 | 启用 word embedding 张量并行并指定并行模式。<br>1. 类型：Str。<br>2. 参考值：`col`、`row`。<br>3. 默认值：`None`，表示不启用 embedding TP。 |
 | --enable-decode-kv-offload | KV Cache Offload Options | 可选 | 开启 Decode 稀疏 KV Cache 卸载建模。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 稀疏窗口 top-k 从模型 checkpoint config（`index_topk`，或 `topk_limit` + `index_n_heads`）解析，config 未声明时开启即拒绝；dense/GQA 模型（无 indexer cache）同样拒绝。 |

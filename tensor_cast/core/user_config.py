@@ -170,16 +170,13 @@ class UserInputConfig:
     word_embedding_tp: Optional[WordEmbeddingTPMode] = None
     enable_redundant_experts: bool = False
     """Pad routing-expert count to a multiple of EP size for load balancing."""
-    enable_shared_expert_tp: bool = False
-    """Apply tensor-parallelism to shared experts across the EP group.
-    Requires expert_parallel_size > 1.
-    Mutually exclusive with ``host_external_shared_experts``.
-    """
+    shared_expert_tp_size: int = 1
+    qkv_iproj_tp_size: int = 1
+    gproj_tp_size: int = 1
     enable_external_shared_experts: bool = False
     """Allocate dedicated ranks within the EP group to run shared experts."""
     host_external_shared_experts: bool = False
     """Place external shared experts on the host (CPU) side instead of device.
-    Mutually exclusive with ``enable_shared_expert_tp``.
     """
     moe_allgather_token_threshold: int = 0
     """vLLM-Ascend ``moe_allgather_token_threshold``: when the per-rank input
@@ -461,6 +458,9 @@ class UserInputConfig:
             mlp_data_parallel_size=self.mlp_dp_size,
             lmhead_tensor_parallel_size=self.lmhead_tp_size,
             lmhead_data_parallel_size=self.lmhead_dp_size,
+            shared_expert_tp_size=self.shared_expert_tp_size,
+            qkv_iproj_tp_size=self.qkv_iproj_tp_size,
+            gproj_tp_size=self.gproj_tp_size,
             expert_parallel_size=self.ep_size,
             moe_tensor_parallel_size=self.moe_tp_size,
             moe_data_parallel_size=self.moe_dp_size,

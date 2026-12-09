@@ -87,8 +87,8 @@ def test_glm5_next_zero_rotary_dimension_has_no_modeled_rope_cost():
     assert properties.extra_static_cost_count == 0
 
 
-@pytest.mark.parametrize("tp_size", [1, 2])
-def test_glm5_next_kda_patch_uses_local_tp_heads(tp_size):
+@pytest.mark.parametrize("tp_size, projection_tp_size", [(1, 1), (2, 1), (1, 2)])
+def test_glm5_next_kda_patch_preserves_state_head_layout(tp_size, projection_tp_size):
     modeling_glm5_next = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
     from tensor_cast.core.input_generator import glm5_next_kda_state_shape
@@ -111,6 +111,13 @@ def test_glm5_next_kda_patch_uses_local_tp_heads(tp_size):
     ]:
         setattr(parent, name, ColumnParallelLinear(getattr(parent, name), group, group, head_num=4))
     module.o_proj = RowParallelLinear(module.o_proj, group, group, head_num=4)
+    if projection_tp_size > 1:
+        projection_group = ParallelGroup(0, [list(range(projection_tp_size))], projection_tp_size)
+        module.tensor_cast_qkv_iproj_group = projection_group
+        for name in ("q_proj", "k_proj", "v_proj", "b_proj"):
+            projection = ColumnParallelLinear(getattr(module, name)._inner, projection_group, projection_group)
+            setattr(module, name, projection)
+            assert projection._inner.weight.shape[0] == projection.out_features // projection_tp_size
     metadata = SimpleNamespace(
         query_lens=torch.tensor([1, 1]), seq_lens=torch.tensor([20, 100]), is_decode_values=[True, True]
     )
@@ -129,6 +136,8 @@ def test_glm5_next_kda_patch_uses_local_tp_heads(tp_size):
     expected_mma, _, _ = gated_delta_rule_ops(1, 1, 4 // tp_size, 8, 8, use_recurrent=True)
     assert props.compute_ops[torch.float32].mma_ops == 2 * expected_mma
     assert any("all_reduce" in str(info.func) for info in events) == (tp_size > 1)
+    for collective in ("all_gather", "all_to_all"):
+        assert sum(collective in str(info.func) for info in events) == (projection_tp_size > 1)
 
 
 @pytest.mark.parametrize("decode", [False, True])

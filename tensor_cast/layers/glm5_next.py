@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 
 from .glm5 import Glm5SparseAttention
+from .kda_projection_tp import project_owner_inputs
 from .mla import tp_plan_nested_module_path
 from . import COLWISE_LINEAR
 from ..utils import exact_division
@@ -103,9 +104,16 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
     dim = self.head_dim
     rank = getattr(self, "tensor_cast_tp_rank", 0)
     shape = (*hidden_states.shape[:2], heads, dim)
-    q, k, v = (projection(hidden_states).view(shape) for projection in (self.q_proj, self.k_proj, self.v_proj))
+    q, k, v, beta = project_owner_inputs(
+        hidden_states,
+        getattr(self, "tensor_cast_qkv_iproj_group", None),
+        self.q_proj,
+        self.k_proj,
+        self.v_proj,
+        self.b_proj,
+    )
+    q, k, v = q.view(shape), k.view(shape), v.view(shape)
     forget = self.forget_gate.f_b_proj(self.forget_gate.f_a_proj(hidden_states)).view(shape)
-    beta = self.b_proj(hidden_states)
     gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(shape)
     # Conv and scalar parameters are not Linear modules: explicitly select each
     # local Q/K/V head partition without applying a global-group Conv1d.

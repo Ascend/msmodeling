@@ -29,6 +29,7 @@ from serving_cast.service.utils import LengthBin, LengthDistribution, OptimizerD
 from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.device import DeviceProfile
 from tensor_cast.layers.parallel_linear import InvalidHeadParallelismError
+from tensor_cast.model_config import InvalidLocalTPError
 from tests.helpers.model_assets import vendored_model_config_path
 
 from .test_common import SimpleArgs
@@ -97,6 +98,21 @@ def test_invalid_head_candidate_is_skipped_without_error_log(caplog):
     assert not any(
         record.levelno >= logging.ERROR and record.name == "serving_cast.parallel_runner" for record in caplog.records
     )
+
+
+def test_invalid_local_tp_candidate_is_skipped_with_warning(caplog):
+    args = SimpleArgs()
+    task_runner = ParallelRunner(args)
+    user_config = UserInputConfig.from_args(args)
+
+    with patch(
+        "template_engine.runner_bridge.create_runner",
+        side_effect=InvalidLocalTPError("local TP size is incompatible with the model"),
+    ):
+        assert task_runner._get_model_runnner(user_config) is None
+
+    assert "Skipping unsupported local TP candidate" in caplog.text
+    assert "local TP size is incompatible with the model" in caplog.text
 
 
 class TestTaskRunner(unittest.TestCase):

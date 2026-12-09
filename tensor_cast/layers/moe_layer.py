@@ -398,6 +398,8 @@ class MoELayer(torch.nn.Module):
         self,
         hidden_states: torch.Tensor,
         input_ids: Optional[torch.Tensor] = None,
+        *,
+        skip_shared_experts: bool = False,
     ):
         """Forward pass through the MoE layer.
 
@@ -412,8 +414,7 @@ class MoELayer(torch.nn.Module):
                 ``hidden_states``.
         """
         topk_indices, topk_weights = self.route(hidden_states, input_ids=input_ids)
-        hidden_states = self.fused_moe(hidden_states, topk_indices, topk_weights)
-        return hidden_states
+        return self.fused_moe(hidden_states, topk_indices, topk_weights, skip_shared_experts=skip_shared_experts)
 
     def get_attr(self, module: torch.nn.Module, name: str, default: Any) -> Any:
         if hasattr(self.moe_config.field_names, name):
@@ -427,10 +428,12 @@ class ParallelMoELayer(ModelWrapperBase):
         module: MoELayer,
         global_dp_group: ParallelGroup,
         global_tp_group: ParallelGroup,
-        mlp_tp_group: Optional[ParallelGroup],
+        shared_expert_tp_group: Optional[ParallelGroup],
         ep_group: ParallelGroup,
         num_external_shared_experts: int,
         num_redundant_experts: int,
+        *,
+        shared_expert_local_tp: bool = False,
     ):
         super().__init__(module)
         self.ep_group = ep_group
@@ -472,7 +475,13 @@ class ParallelMoELayer(ModelWrapperBase):
 
         self.global_dp_group = global_dp_group
         self.global_tp_group = global_tp_group
-        self.mlp_tp_group = mlp_tp_group or global_tp_group
+        self.shared_expert_tp_group = shared_expert_tp_group or global_tp_group
+        self.shared_expert_local_tp = shared_expert_local_tp
+        self.shared_expert_tp_enabled = (
+            self.shared_expert_tp_group.world_size > 1
+            and shared_experts is not None
+            and not num_external_shared_experts
+        )
         if self.has_ep:
             self.transform_dp_group = self.global_dp_group.world_size != self.ep_group.world_size
         else:
@@ -482,25 +491,18 @@ class ParallelMoELayer(ModelWrapperBase):
         self,
         hidden_states: torch.Tensor,
         input_ids: Optional[torch.Tensor],
+        skip_shared_experts: bool = False,
     ) -> tuple[torch.Tensor, int]:
-        """EP path with gate_returns_raw_logits=True.
-
-        Gate runs on full packed-local tokens first, router_logits are
-        pad+sliced inside route() to match vllm-ascend
-        All2AllPrepareFinalize.prepare() order, then hidden_states is
-        sliced by _dp_transform_enter().  skip_shared_experts=False is
-        correct: models without shared_experts (GLM4-MoE/GLM4V/GLM5) are
-        unaffected, and models with shared_experts (e.g. DeepSeek-V3) have
-        them run per-rank on the disjoint TP slice, reassembled by
-        _dp_transform_exit's all_gather.
-        """
+        """Route full tokens before slicing to the routed EP input layout."""
         tp_size = self.global_tp_group.world_size
         tp_rank = self.global_tp_group.rank_in_group
         topk_indices, topk_weights = self._inner.route(
             hidden_states, tp_size=tp_size, tp_rank=tp_rank, input_ids=input_ids
         )
         hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
-        hidden_states = self._inner.fused_moe(hidden_states, topk_indices, topk_weights, skip_shared_experts=False)
+        hidden_states = self._inner.fused_moe(
+            hidden_states, topk_indices, topk_weights, skip_shared_experts=skip_shared_experts
+        )
         return hidden_states, num_tokens
 
     def _run_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -510,7 +512,13 @@ class ParallelMoELayer(ModelWrapperBase):
         # all-reduce only the shared-expert partial output here.
         role = "shared_expert"
         hidden_states = mark_lane_begin(hidden_states, role)
-        reduced = self.mlp_tp_group.all_reduce(self._inner.fused_moe._run_shared_experts(hidden_states))
+        if self.shared_expert_local_tp:
+            hidden_states = self.shared_expert_tp_group.all_gather(hidden_states, dim=0)
+            shared_output = self._inner.fused_moe._run_shared_experts(hidden_states)
+            reduced = self.shared_expert_tp_group.reduce_scatter(shared_output, dim=0)
+        else:
+            shared_output = self._inner.fused_moe._run_shared_experts(hidden_states)
+            reduced = self.shared_expert_tp_group.all_reduce(shared_output)
         return mark_lane_end(reduced, role)
 
     def _get_dp_alignment(self):
@@ -592,7 +600,11 @@ class ParallelMoELayer(ModelWrapperBase):
     ):
         if getattr(self, "sequence_parallel_input", False):
             return self._forward_sequence_parallel(hidden_states, input_ids)
-        if self.has_ep and self._inner.moe_config.enable_shared_expert_tp:
+        if self.shared_expert_local_tp and self.shared_expert_tp_enabled:
+            routed = self._forward_default(hidden_states, input_ids, skip_shared_experts=True)
+            shared = self._run_shared_experts(hidden_states.flatten(0, -2))
+            return routed + shared.reshape_as(routed)
+        if self.shared_expert_tp_enabled:
             origin_shape = hidden_states.shape
             if len(origin_shape) == 3:
                 hidden_states = hidden_states.view(-1, *origin_shape[2:])
@@ -602,7 +614,16 @@ class ParallelMoELayer(ModelWrapperBase):
             skip_shared_experts = (
                 self._inner.fused_moe.shared_experts is not None and self.num_external_shared_experts == 0
             )
-            if self.transform_dp_group:
+            if not self.has_ep and self.transform_dp_group:
+                num_tokens = hidden_states.shape[0]
+                hidden_states, _ = self._dp_transform_enter(hidden_states)
+                input_ids = self._dp_transform_routing_tensor(input_ids, num_tokens)
+                topk_indices, topk_weights = self._inner.route(hidden_states, input_ids=input_ids)
+                hidden_states = self._inner.fused_moe(
+                    hidden_states, topk_indices, topk_weights, skip_shared_experts=True
+                )
+                hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
+            elif self.transform_dp_group:
                 tp_size = self.global_tp_group.world_size
                 tp_rank = self.global_tp_group.rank_in_group
                 route_after_dp = self._inner.moe_config.route_after_dp_transform
@@ -642,15 +663,18 @@ class ParallelMoELayer(ModelWrapperBase):
                 hidden_states = hidden_states.view(*origin_shape[:2], *hidden_states.shape[1:])
             return hidden_states
 
+        return self._forward_default(hidden_states, input_ids)
+
+    def _forward_default(self, hidden_states, input_ids, *, skip_shared_experts=False):
         if self.has_ep and self._inner.moe_config.gate_returns_raw_logits:
             origin_shape = hidden_states.shape
             if len(origin_shape) == 3:
                 hidden_states = hidden_states.view(-1, *origin_shape[2:])
             if self.transform_dp_group:
-                hidden_states, num_tokens = self._forward_ep_raw_logits(hidden_states, input_ids)
+                hidden_states, num_tokens = self._forward_ep_raw_logits(hidden_states, input_ids, skip_shared_experts)
                 hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
             else:
-                hidden_states = self._inner(hidden_states, input_ids=input_ids)
+                hidden_states = self._inner(hidden_states, input_ids=input_ids, skip_shared_experts=skip_shared_experts)
             if len(origin_shape) == 3:
                 hidden_states = hidden_states.view(*origin_shape[:2], *hidden_states.shape[1:])
             return hidden_states
@@ -663,7 +687,7 @@ class ParallelMoELayer(ModelWrapperBase):
             hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
             input_ids = self._dp_transform_routing_tensor(input_ids, original_num_tokens)
 
-        hidden_states = self._inner(hidden_states, input_ids=input_ids)
+        hidden_states = self._inner(hidden_states, input_ids=input_ids, skip_shared_experts=skip_shared_experts)
 
         if self.transform_dp_group:
             hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
@@ -681,10 +705,10 @@ class ParallelMoELayer(ModelWrapperBase):
         shared = fused.shared_experts is not None and self.num_external_shared_experts == 0
         out = fused(hidden_states, ids, weights, skip_shared_experts=shared)
         if shared:
-            if self._inner.moe_config.enable_shared_expert_tp:
-                full = self.global_tp_group.all_gather(hidden_states, dim=0)
+            if self.shared_expert_tp_enabled:
+                full = self.shared_expert_tp_group.all_gather(hidden_states, dim=0)
                 partial = fused._run_shared_experts(full)
-                shared_out = self.global_tp_group.reduce_scatter(partial, dim=0)
+                shared_out = self.shared_expert_tp_group.reduce_scatter(partial, dim=0)
             else:
                 shared_out = fused._run_shared_experts(hidden_states)
             out = out + shared_out

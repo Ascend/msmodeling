@@ -252,7 +252,7 @@ uv run python .agents/skills/profiling_database_shape_generate/scripts/mock_repl
 # 2. 运行输入 case 对应的 prefill+decode text_generate 仿真并判定命中
 # case id 是 --cases-yaml 中 workload 的 1-based 顺序号（任意个数，--cases 缺省跑全部）；
 # model/device/tp/ep/num-devices/量化与模型专属 flag（word_embedding_tp、
-# enable_shared_expert_tp、compile）默认从对应 workload 条目继承，CLI 参数仅作显式覆盖
+# shared_expert_tp_size、compile）默认从对应 workload 条目继承，CLI 参数仅作显式覆盖
 uv run python .agents/skills/profiling_database_shape_generate/scripts/verify_db_coverage.py \
   --database-path <DB>_mockverify --cases-yaml .agents/skills/profiling_database_shape_generate/cases/my_cases.yaml \
   --cases 1,2,3
@@ -271,7 +271,7 @@ runtime 汇总表（`empirical total`/`analytic total` 列）判定 Top-N **计�
 flag 默认从 `--cases-yaml` 对应 workload 条目继承**（case id = workload 的 1-based
 顺序号，个数不限），`--cases-yaml` 为必填（无模型默认回退）；
 `--model`/`--device`/`--tp-size`/`--ep-size`/`--num-devices`/
-`--quantize-linear-action`/`--word-embedding-tp`/`--enable-shared-expert-tp`
+`--quantize-linear-action`/`--word-embedding-tp`/`--shared-expert-tp-size`
 按需显式覆盖。decode 的 context 按实测算子约定取 `input + output_length`
 （`--query-length 1`，带 `--decode`），与 build_cases 的反推公式对齐。
 
@@ -309,9 +309,9 @@ uv run python .agents/skills/profiling_database_shape_generate/scripts/generate_
 `python -m cli.inference.text_generate` 命令，规则统一、与具体模型解耦：
 
 - **参数继承**：model/device/num_devices/tp_sizes/ep_sizes/quantize_linear_action/
-  word_embedding_tp/enable_shared_expert_tp/compile 全部取自 cases yaml 的对应
+  word_embedding_tp/shared_expert_tp_size/compile 全部取自 cases yaml 的对应
   workload 条目；CLI 同名参数仅作显式覆盖。dense 模型不写
-  `enable_shared_expert_tp`/`word_embedding_tp`/`ep_sizes` 字段即可，命令不会携带
+  `shared_expert_tp_size`/`word_embedding_tp`/`ep_sizes` 字段即可，命令不会携带
   这些 flag（也不会附加默认值 `--ep-size 1` 的 MoE 专属噪音）；
 - **长度语义**：prefill 用 `--query-length <input_length> --context-length 0`
   （或带 `--prefill`）；decode 用 `--query-length 1 --context-length
@@ -385,7 +385,7 @@ empirical avg / analytic total / analytic avg / # of Calls`）为判定依据：
 2. **cases yaml**：用 `build_cases.py`（`--command` 或 `--set`）为目标模型生成新的
    cases yaml（命名建议 `<model>_cases.yaml`），workload 个数不限（2 个、5 个均可）；
    workload 条目必须包含该模型真实的并行与量化字段，不要从其他模型的 yaml 复制
-   dense 模型不具备的字段（如 `enable_shared_expert_tp`/`word_embedding_tp`）；
+   dense 模型不具备的字段（如 `shared_expert_tp_size`/`word_embedding_tp`）；
 3. **生成**：`generate_shape_db.py --database-path <DB> --cases-yaml <新yaml>`
    （`--database-path`/`--cases-yaml` 均为必填；`--with-model-sweep` 时
    `--target-model` 缺省自动取 yaml 第一个 workload 的 model）；

@@ -369,10 +369,9 @@ class Routed(nn.Module):
 
 
 class Moe(nn.Module):
-    def __init__(self, shared_tp):
+    def __init__(self):
         super().__init__()
         self.fused_moe = Routed()
-        self.moe_config = SimpleNamespace(enable_shared_expert_tp=shared_tp)
         self.route_shapes = []
 
     def route(self, x, input_ids=None):
@@ -384,10 +383,12 @@ class Moe(nn.Module):
 def test_moe_does_not_slice_again_and_shared_tp_gathers(shared_tp):
     module = object.__new__(ParallelMoELayer)
     nn.Module.__init__(module)
-    module._inner = Moe(shared_tp)
+    module._inner = Moe()
     module.sequence_parallel_input = True
     module.num_external_shared_experts = 0
     module.global_tp_group = Group()
+    module.shared_expert_tp_group = module.global_tp_group
+    module.shared_expert_tp_enabled = shared_tp
     x = torch.empty(1, 12, 32, device='meta')
     out = module(x)
     assert out.shape == x.shape

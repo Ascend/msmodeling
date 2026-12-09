@@ -28,6 +28,9 @@ class ParallelConfig:
     tp_size: int = 1
     dp_size: int = 1
     dcp_size: int = 1  # Decode Context Parallel size; reuses TP devices, must divide tp_size
+    shared_expert_tp_size: int = 1
+    qkv_iproj_tp_size: int = 1
+    gproj_tp_size: int = 1
     mlp_tp_size: int | None = None
     mlp_dp_size: int | None = None
     lmhead_tp_size: int | None = None

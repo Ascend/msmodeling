@@ -84,12 +84,12 @@ stages:
           OUTPUT[0]: {shape: "[1, T, H]", dtype: ACT}
       - name: moe_gate_linear
         tensors:
-          INPUT[0]: {shape: "[Tmoe, H]", dtype: ACT}
-          OUTPUT[0]: {shape: "[Tmoe, E]", dtype: ACT}
+          INPUT[0]: {shape: "[MOE_GATE_TOKENS, H]", dtype: ACT}
+          OUTPUT[0]: {shape: "[MOE_GATE_TOKENS, E]", dtype: ACT}
       - name: topk
         tensors:
-          OUTPUT[0]: {shape: "[Tmoe, Ktop]", dtype: float32}
-          OUTPUT[1]: {shape: "[Tmoe, Ktop]", dtype: int64}
+          OUTPUT[0]: {shape: "[MOE_GATE_TOKENS, Ktop]", dtype: float32}
+          OUTPUT[1]: {shape: "[MOE_GATE_TOKENS, Ktop]", dtype: int64}
     runtime:
       boundary_operators: [add_rms_norm2, add_rms_norm_dynamic_quant2_symmetric, add_rms_norm_quant2]
       ignored_operators: [add, rms_norm, view, reshape, sigmoid, softmax, mul, div, sum, gather, all_gather]
@@ -143,18 +143,18 @@ stages:
           OUTPUT[0]: {shape: "[Tmoe, H]", dtype: ACT}
     runtime:
       boundary_operators: [unpermute_tokens]
-      ignored_operators: [view, reshape, unsqueeze, all_to_all, all_gather, add]
+      ignored_operators: [view, reshape, unsqueeze, all_to_all, all_gather, slice, add]
   - id: shared_expert
     modules:
       - name: gate_up_projection
         tensors:
-          OUTPUT[0]: {shape: "[Tmoe, 2 * Fshared]", dtype: OUT}
+          OUTPUT[0]: {shape: "[Tshared, 2 * FsharedLocal]", dtype: OUT}
       - name: swiglu
         tensors:
-          OUTPUT[0]: {shape: "[Tmoe, Fshared]", dtype: ACT}
+          OUTPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
       - name: down_projection
         tensors:
-          OUTPUT[0]: {shape: "[Tmoe, H]", dtype: OUT}
+          OUTPUT[0]: {shape: "[Tshared, H]", dtype: OUT}
     runtime:
       boundary_operators: [mm, static_quant_linear]
       # The MTP wrapper prepares proposal indices immediately after the shared

@@ -211,6 +211,26 @@ def _summary(events, **kwargs):
 
 
 class AdapterAutomationTestCase(unittest.TestCase):
+    def test_local_tp_sizes_are_parsed_as_integers(self):
+        options = (
+            "--shared-expert-tp-size 8 --qkv-iproj-tp-size 4 --gproj-tp-size 2",
+            "--shared-expert-tp-size=8 --qkv-iproj-tp-size=4 --gproj-tp-size=2",
+        )
+        for flags in options:
+            with self.subTest(flags=flags):
+                context = parse_simulation_command(f"python -m cli.inference.text_generate model/test {flags}")
+                self.assertEqual(context.normalized_args["shared_expert_tp_size"], 8)
+                self.assertEqual(context.normalized_args["qkv_iproj_tp_size"], 4)
+                self.assertEqual(context.normalized_args["gproj_tp_size"], 2)
+
+    def test_local_tp_size_without_value_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "requires an integer value"):
+            parse_simulation_command("python -m cli.inference.text_generate model/test --shared-expert-tp-size")
+
+    def test_legacy_shared_expert_switch_requests_explicit_migration(self):
+        with self.assertRaisesRegex(ValueError, "was removed"):
+            parse_simulation_command("python -m cli.inference.text_generate model/test --enable-shared-expert-tp")
+
     def test_parse_simulation_command_builds_adaptation_context(self):
         command = """
 python -m cli.inference.text_generate MiniMaxAI/MiniMax-M2.7 \

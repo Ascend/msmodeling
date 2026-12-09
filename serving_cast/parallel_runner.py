@@ -35,6 +35,7 @@ from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.device import DeviceProfile
 from serving_cast.service.multimodal import UndeployableCandidateError
 from tensor_cast.layers.parallel_linear import InvalidHeadParallelismError
+from tensor_cast.model_config import InvalidLocalTPError
 from .service.optimizer_factory import OptimizerFactory
 from .service.optimizer_summary import OptimizerSummary
 from .service.pd_ratio_throughput_optimizer import PDRatioThroughputOptimizer
@@ -456,6 +457,9 @@ class ParallelRunner:
                     user_input,
                     enabled=getattr(args, 'template_graph_optimization', True),
                 )
+        except InvalidLocalTPError as exc:
+            logger.warning("Skipping unsupported local TP candidate: %s", exc)
+            return None
         except InvalidHeadParallelismError:
             # The layer already warned about the incompatible TP candidate.
             return None
@@ -687,6 +691,11 @@ class ParallelRunner:
             dcp_sizes=dcp_sizes_arg,
             enforce_ep_domain=enforce_ep_domain,
             collapse_dcp_to_largest=collapse_dcp,
+            local_tp_sizes=(
+                base_user_input.shared_expert_tp_size,
+                base_user_input.qkv_iproj_tp_size,
+                base_user_input.gproj_tp_size,
+            ),
         )
 
         total_combinations = len(candidates)
@@ -792,6 +801,11 @@ class ParallelRunner:
             getattr(self.args, "num_mtp_token_sizes", None),
             self.args.num_mtp_tokens,
             target_devices,
+            local_tp_sizes=(
+                base_user_input.shared_expert_tp_size,
+                base_user_input.qkv_iproj_tp_size,
+                base_user_input.gproj_tp_size,
+            ),
         )
         if is_prefill:
             mtp_list = [0]
@@ -801,6 +815,15 @@ class ParallelRunner:
         # accounting (production P instances enable DCP), while DCP attention
         # benefit stays decode-only (see is_dcp_decode_batch).
         dcp_list = resolve_search_sizes(getattr(self.args, "dcp_sizes", None), target_devices, 1)
+        local_tp_sizes = (
+            base_user_input.shared_expert_tp_size,
+            base_user_input.qkv_iproj_tp_size,
+            base_user_input.gproj_tp_size,
+        )
+        if any(size > 1 for size in local_tp_sizes):
+            dcp_list = [dcp for dcp in dcp_list if dcp == 1]
+            if not dcp_list:
+                raise ValueError("Local TP requires DCP size 1")
         # Prefill latency is unchanged by DCP (see is_dcp_decode_batch), so
         # expanding the dcp dimension would only multiply candidates with
         # identical throughput. Collapse per tp to the largest dcp that tp

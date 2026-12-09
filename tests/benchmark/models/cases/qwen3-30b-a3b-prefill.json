@@ -53,7 +53,6 @@
     "moe_tp_size": null,
     "word_embedding_tp": null,
     "enable_redundant_experts": false,
-    "enable_shared_expert_tp": false,
     "enable_dispatch_ffn_combine": false,
     "enable_external_shared_experts": false,
     "host_external_shared_experts": false,

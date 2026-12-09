@@ -209,8 +209,8 @@ stages:
     modules:
       - name: moe_gate_linear
         tensors:
-          INPUT[0]: {shape: "[Tmoe, H]", dtype: float32}
-          OUTPUT[0]: {shape: "[Tmoe, E]", dtype: float32}
+          INPUT[0]: {shape: "[MOE_GATE_TOKENS, H]", dtype: float32}
+          OUTPUT[0]: {shape: "[MOE_GATE_TOKENS, E]", dtype: float32}
       - name: moe_topk
         tensors:
           INPUT[0]: {shape: "[Tmoe, E]", dtype: float32}
@@ -303,17 +303,17 @@ stages:
     modules:
       - name: gate_up_projection
         tensors:
-          INPUT[0]: {shape: "[Tmoe, H]", dtype: LINEAR_IN}
-          OUTPUT[0]: {shape: "[Tmoe, 2 * Fshared]", dtype: OUT}
+          INPUT[0]: {shape: "[Tshared, H]", dtype: LINEAR_IN}
+          OUTPUT[0]: {shape: "[Tshared, 2 * FsharedLocal]", dtype: OUT}
       - name: clamped_swiglu
         tensors:
-          INPUT[0]: {shape: "[Tmoe, Fshared]", dtype: ACT}
-          INPUT[1]: {shape: "[Tmoe, Fshared]", dtype: ACT}
-          OUTPUT[0]: {shape: "[Tmoe, Fshared]", dtype: ACT}
+          INPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
+          INPUT[1]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
+          OUTPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
       - name: down_projection
         tensors:
-          INPUT[0]: {shape: "[Tmoe, Fshared]", dtype: LINEAR_IN}
-          OUTPUT[0]: {shape: "[Tmoe, H]", dtype: OUT}
+          INPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: LINEAR_IN}
+          OUTPUT[0]: {shape: "[Tshared, H]", dtype: OUT}
     runtime:
       boundary_operators:
         - static_quant_linear

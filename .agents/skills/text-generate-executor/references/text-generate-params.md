@@ -42,7 +42,7 @@ This reference summarizes high-value parameters for `python -m cli.inference.tex
 - `--moe-tp-size`, `--moe-dp-size`: expert-layer overrides.
 - `--word-embedding-tp`: enables word embedding TP with `col` or `row`.
 - `--enable-redundant-experts`: enables redundant experts for relevant MoE layouts.
-- `--enable-shared-expert-tp`: enables vLLM-style TP for shared experts.
+- `--shared-expert-tp-size`: sets shared expert DP-axis local TP. Default 1 uses global TP.
 - `--enable-external-shared-experts`: uses external shared experts.
 - `--host-external-shared-experts`: hosts external shared experts on the current device.
 

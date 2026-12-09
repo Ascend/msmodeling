@@ -73,7 +73,9 @@ def user_config_build_cache_key(user_config: UserInputConfig) -> tuple:
         user_config.moe_tp_size,
         user_config.enable_redundant_experts,
         user_config.enable_external_shared_experts,
-        user_config.enable_shared_expert_tp,
+        user_config.shared_expert_tp_size,
+        user_config.qkv_iproj_tp_size,
+        user_config.gproj_tp_size,
         user_config.host_external_shared_experts,
         user_config.disable_repetition,
     )

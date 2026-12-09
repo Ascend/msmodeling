@@ -99,7 +99,9 @@ SPEC_FIELDS = {
     "quantize_attention_action",
     "compile",
     "compilation_config",
-    "enable_shared_expert_tp",
+    "shared_expert_tp_size",
+    "qkv_iproj_tp_size",
+    "gproj_tp_size",
     "disagg",
     "ttft_limit",
     "tpot_limit",
@@ -113,6 +115,7 @@ SPEC_FIELDS = {
 # dumps that this entry point cannot honor. They get a targeted message instead
 # of a generic unknown-field error so the spec never silently drops them.
 KNOWN_UNSUPPORTED_FIELDS = {
+    "enable_shared_expert_tp": "This legacy boolean has no size information. Replace it with an explicit shared_expert_tp_size.",
     "dp_sizes": "There is no independent --dp-sizes; plain DP is derived as num-devices / (TP x PP). Remove 'dp_sizes'.",
     "speculative_method": "The speculative (dflash/dspark/spec-mtp) entry is not supported by workload specs yet; use 'num_mtp_tokens'.",
     "num_speculative_tokens": "The speculative (dflash/dspark/spec-mtp) entry is not supported by workload specs yet; use 'num_mtp_tokens'.",
@@ -437,8 +440,16 @@ def _build_source_scenario(scenario_label: str, config: dict[str, Any]) -> Workl
     # Mirror the optimizer's own candidate resolution so omitted spec keys keep
     # the exact semantics of omitted CLI flags (including the TP-only
     # backward-compatibility default).
+    local_tp_sizes = (
+        _require_int(scenario_label, "shared_expert_tp_size", config.get("shared_expert_tp_size", 1)),
+        _require_int(scenario_label, "qkv_iproj_tp_size", config.get("qkv_iproj_tp_size", 1)),
+        _require_int(scenario_label, "gproj_tp_size", config.get("gproj_tp_size", 1)),
+    )
+    candidate_tp_sizes = tp_sizes
+    if any(size > 1 for size in local_tp_sizes) and not candidate_tp_sizes:
+        candidate_tp_sizes = [1]
     tp_candidates, ep_candidates, moe_dp_candidates, mtp_resolved = resolve_parallel_search_candidates(
-        tp_sizes,
+        candidate_tp_sizes,
         ep_sizes,
         moe_dp_sizes,
         list(mtp_candidates),
@@ -504,11 +515,9 @@ def _build_source_scenario(scenario_label: str, config: dict[str, Any]) -> Workl
             minimum=0.0,
             allow_equal=True,
         ),
-        enable_shared_expert_tp=_require_bool(
-            scenario_label,
-            "enable_shared_expert_tp",
-            config.get("enable_shared_expert_tp", False),
-        ),
+        shared_expert_tp_size=_require_int(scenario_label, "shared_expert_tp_size", config.get("shared_expert_tp_size", 1)),
+        qkv_iproj_tp_size=_require_int(scenario_label, "qkv_iproj_tp_size", config.get("qkv_iproj_tp_size", 1)),
+        gproj_tp_size=_require_int(scenario_label, "gproj_tp_size", config.get("gproj_tp_size", 1)),
         word_embedding_tp=(
             _require_enum(
                 scenario_label,
@@ -612,6 +621,11 @@ def _expand_with_optimizer_candidates(
             enforce_ep_domain=(
                 "enable_sequence_parallel" in source_scenario.compilation_config
                 or "enable_dispatch_ffn_combine" in source_scenario.compilation_config
+            ),
+            local_tp_sizes=(
+                source_scenario.shared_expert_tp_size,
+                source_scenario.qkv_iproj_tp_size,
+                source_scenario.gproj_tp_size,
             ),
         )
     except ValueError as error:

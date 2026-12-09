@@ -79,7 +79,9 @@ class WorkloadScenario:
     tpot_limit: float | None = None
     reserved_memory_gb: float | None = None
     prefix_cache_hit_rate: float = 0.0
-    enable_shared_expert_tp: bool = False
+    shared_expert_tp_size: int = 1
+    qkv_iproj_tp_size: int = 1
+    gproj_tp_size: int = 1
     word_embedding_tp: str = ""
     mtp_acceptance_rates: tuple[float, ...] = ()
     compile: bool = False
@@ -112,7 +114,8 @@ class WorkloadScenario:
         serving = (
             f"disagg={int(self.disagg)};ttft={self.ttft_limit or 0};tpot={self.tpot_limit or 0};"
             f"mem={self.reserved_memory_gb if self.reserved_memory_gb is not None else 'default'};"
-            f"prefix={self.prefix_cache_hit_rate};sharedexperttp={int(self.enable_shared_expert_tp)};"
+            f"prefix={self.prefix_cache_hit_rate};sharedexperttp={self.shared_expert_tp_size};"
+            f"qkviprojtp={self.qkv_iproj_tp_size};gprojtp={self.gproj_tp_size};"
             f"wordembeddingtp={self.word_embedding_tp or 'off'};"
             f"mtpacc={','.join(f'{rate:g}' for rate in self.mtp_acceptance_rates) or 'default'};"
             f"torchcompile={int(self.compile)};"
@@ -197,8 +200,12 @@ class WorkloadScenario:
             command.extend(["--reserved-memory-gb", f"{self.reserved_memory_gb:g}"])
         if self.prefix_cache_hit_rate:
             command.extend(["--prefix-cache-hit-rate", f"{self.prefix_cache_hit_rate:g}"])
-        if self.enable_shared_expert_tp:
-            command.append("--enable-shared-expert-tp")
+        for name in ("shared_expert_tp_size", "qkv_iproj_tp_size", "gproj_tp_size"):
+            size = getattr(self, name)
+            if type(size) is not int or size < 1:
+                raise ValueError(f"{name} must be a positive integer")
+            if size > 1:
+                command.extend((f"--{name.replace('_', '-')}", str(size)))
         if self.word_embedding_tp:
             command.extend(["--word-embedding-tp", self.word_embedding_tp])
         return command
@@ -400,6 +407,18 @@ def _expand_parallel_combinations(scenarios: Iterable[WorkloadScenario]) -> list
         ):
             if pp_size is not None and pp_size > 1 and (mtp_token or 0) != 0:
                 # PP>1 does not support MTP yet (model_builder rejects it).
+                continue
+            local_tp_sizes = (
+                scenario.shared_expert_tp_size,
+                scenario.qkv_iproj_tp_size,
+                scenario.gproj_tp_size,
+            )
+            if any(size > 1 for size in local_tp_sizes) and (
+                tp_size != 1
+                or (pp_size or 1) != 1
+                or dcp_size != 1
+                or any((scenario.num_devices // (tp_size * (pp_size or 1))) % size for size in local_tp_sizes)
+            ):
                 continue
             if not parallel_combination_is_legal(
                 num_devices=scenario.num_devices,

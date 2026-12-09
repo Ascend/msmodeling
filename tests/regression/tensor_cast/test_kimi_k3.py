@@ -37,7 +37,7 @@ class TestKimiK3(unittest.TestCase):
       - W4A8_DYNAMIC quantization (expert + non-expert linear)
       - DP4 / TP16 / EP64 with 64 devices
       - ``enable_multistream`` compilation config
-      - ``enable_shared_expert_tp`` for shared expert tensor parallelism
+      - ``shared expert global TP`` for shared expert tensor parallelism
       - K3 has no MTP; decode uses ``--decode`` flag (not ``--num-mtp-tokens``)
       - K3 uses SiTU activation (``tensor_cast.situ``) instead of SwiGLU
     """
@@ -196,7 +196,6 @@ class TestKimiK3(unittest.TestCase):
             quantize_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             quantize_non_expert_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             enable_multistream=True,
-            enable_shared_expert_tp=True,
             world_size=64,
             dp_size=4,
             tp_size=16,
@@ -320,7 +319,6 @@ class TestKimiK3(unittest.TestCase):
             quantize_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             quantize_non_expert_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             enable_multistream=True,
-            enable_shared_expert_tp=True,
             world_size=64,
             dp_size=4,
             tp_size=16,
@@ -377,7 +375,6 @@ class TestKimiK3(unittest.TestCase):
             quantize_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             quantize_non_expert_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             enable_multistream=True,
-            enable_shared_expert_tp=True,
             world_size=64,
             dp_size=4,
             tp_size=16,
@@ -473,7 +470,6 @@ class TestKimiK3(unittest.TestCase):
             quantize_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             quantize_non_expert_linear_action=QuantizeLinearAction.W4A8_DYNAMIC,
             enable_multistream=True,
-            enable_shared_expert_tp=True,
             world_size=64,
             dp_size=4,
             tp_size=16,

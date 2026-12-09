@@ -576,6 +576,7 @@ def build_theory_env(context: ModelRunContext) -> dict[str, object]:
     #     get_split_sizes over routed_tokens=Tmoe*Ktop (uniform-over-global-experts,
     #     optional external shared ranks + redundant experts, symmetric all_to_all;
     #     not T*Ktop/EP). Counts mirror shard_model_by_ep from enable_* flags.
+    shared_global_tp = _optional_config_bool(config, "shared_expert_global_tp")
     moe_env: dict[str, object] = {}
     has_routed = "num_experts" in config or "n_routed_experts" in config
     if has_routed or "num_experts_per_tok" in config or "moe_intermediate_size" in config:
@@ -644,20 +645,21 @@ def build_theory_env(context: ModelRunContext) -> dict[str, object]:
             "MTPt": 1,  # Fixed: --moe-tp-size > 1 is unsupported by this module.
             "MDP": mdp,
             "Tmoe": tmoe,
-            "Tshared": tmoe,
+            "Tshared": tokens if shared_global_tp else tmoe,
             "Fe": fe,
             "Te": te,
         }
         # MOE_GATE_TOKENS: number of tokens the routed gate observes. Runtime
         # models with raw-logits gating (DeepSeek V3/V3.1, GLM-5/5.1,
         # Kimi-K2-Base) run the gate on the full sequence when EP>1 and only
-        # then exchange tokens (ParallelMoELayer._forward_ep_raw_logits); all
-        # other layouts/models gate on the post-transform domain Tmoe. Qwen3.5
-        # MoE also gates on the full sequence under TP>1.
+        # then exchange tokens (ParallelMoELayer._forward_ep_raw_logits).
+        # DeepSeek V3.2/V4 and Kimi K2.5 also gate before the EP token
+        # transform when their shared experts use global TP. Qwen3.5 MoE
+        # gates on the full sequence under TP>1.
         model_type = config.get("model_type")
         if (model_type in {"deepseek_v3", "glm_moe_dsa", "glm4v_moe"} and ep > 1) or (
             model_type == "qwen3_5_moe_text" and tp > 1
-        ):
+        ) or (shared_global_tp and ep > 1 and model_type in {"deepseek_v32", "deepseek_v4", "kimi_k25"}):
             moe_env["MOE_GATE_TOKENS"] = tokens
         else:
             moe_env["MOE_GATE_TOKENS"] = tmoe
@@ -731,13 +733,14 @@ def build_theory_env(context: ModelRunContext) -> dict[str, object]:
         if not attention_types or any(kind != "minimax_m3_sparse" for kind in attention_types):
             raise SpecificationLoadError("MiniMax-M3.1 Theory requires an explicit all-sparse attention layout")
         dense_width = _config_int(config, "dense_intermediate_size")
+        shared_width = _config_int(config, "shared_intermediate_size")
         if dense_width % mlp_tp:
             raise SpecificationLoadError("dense_intermediate_size must be divisible by MLP_TP")
+        if shared_width % tp:
+            raise SpecificationLoadError("shared_intermediate_size must be divisible by global TP")
         m3_env = {
             "M3Dense": dense_width // mlp_tp,
-            # Shared experts are replicated under the approved default EP
-            # layout (enable_shared_expert_tp is disabled).
-            "M3Shared": _config_int(config, "shared_intermediate_size"),
+            "M3Shared": shared_width // tp,
             "M3Ih": _config_int(config, "index_n_heads"),
             "M3LocalIh": max(_config_int(config, "index_n_heads") // tp, 1),
             "M3Id": _config_int(config, "index_head_dim"),
@@ -757,6 +760,10 @@ def build_theory_env(context: ModelRunContext) -> dict[str, object]:
     elif "shared_expert_intermediate_size" in config:
         # Single shared-expert FFN width (e.g. Qwen3.5 MoE).
         shared_env = {"Fshared": _config_int(config, "shared_expert_intermediate_size")}
+
+    if "Fshared" in shared_env:
+        shared_width = shared_env["Fshared"]
+        shared_env["FsharedLocal"] = shared_width // tp if shared_global_tp else shared_width
 
     return {
         "B": local_batch,

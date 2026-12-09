@@ -25,6 +25,9 @@ def _make_resolver(ep_size: int = 1, tp_size: int = 2, dp_size: int = 2, moe_dp_
     # Defaults keep the EP token domain consistent (ep * moe_dp == tp * dp, issue #456).
     resolver = object.__new__(ConfigResolver)
     parallel_config = MagicMock(spec=ParallelConfig)
+    parallel_config.shared_expert_tp_size = 1
+    parallel_config.qkv_iproj_tp_size = 1
+    parallel_config.gproj_tp_size = 1
     parallel_config.expert_parallel_size = ep_size
     parallel_config.tensor_parallel_size = tp_size
     parallel_config.data_parallel_size = dp_size
@@ -39,15 +42,16 @@ class ValidateMoeParallelConfigSmokeTestCase(unittest.TestCase):
     def test_no_moe_config_passes(self):
         resolver = _make_resolver()
         resolver.model_config.moe_config = None
-        resolver.validate_moe_parallel_config()
+        resolver.validate_shared_expert_parallel_config()
 
     def test_valid_shared_expert_tp_with_ep(self):
         resolver = _make_resolver(ep_size=4)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = True
+        resolver.model_config.parallel_config.shared_expert_tp_size = 2
+        moe_config.enable_external_shared_experts = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
-        resolver.validate_moe_parallel_config()
+        resolver.validate_shared_expert_parallel_config()
 
 
 if __name__ == "__main__":

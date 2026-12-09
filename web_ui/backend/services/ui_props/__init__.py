@@ -108,7 +108,7 @@ class UIFieldProps:
     ##            gt, gte, lt, lte, notEmpty, empty, isTrue, isFalse, present, absent
     ## Combinators: and, or, not
     ##
-    ## Example: {"enabled": {"not": {"field": "enable-shared-expert-tp", "op": "isTrue"}}}
+    ## Example: {"enabled": {"not": {"field": "enable-external-shared-experts", "op": "isTrue"}}}
     ##       → mutex: A on ⇒ B disabled (A=true → enabled=false)
     ## Example: {"enabled": {"field": "quantize-linear-action", "op": "contains", "value": "mxfp4"}}
     ##       → dependency: MXFP4 selected ⇒ field enabled (MXFP4 selected → enabled=true)

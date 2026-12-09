@@ -42,6 +42,9 @@ _MX_ACTIVATION_QUANT_OPS = {
 }
 
 
+_DEFAULT_PARAMETER = object()
+
+
 class QuantLinearBase(torch.nn.Module):
     """
     A quantized linear layer that replaces a standard torch.nn.Linear layer.
@@ -426,6 +429,11 @@ class TensorCastQuantLinear(QuantLinearBase):
         self,
         x: torch.Tensor,
         external_activation_scale: Optional[torch.Tensor] = None,
+        *,
+        qweight_override: Optional[torch.Tensor] = None,
+        weight_scale_override: Optional[torch.Tensor] = None,
+        weight_offset_override: Optional[torch.Tensor] = None,
+        bias_override=_DEFAULT_PARAMETER,
     ) -> torch.Tensor:
         """
         Performs the quantized linear operation using custom tensor_cast ops.
@@ -437,7 +445,10 @@ class TensorCastQuantLinear(QuantLinearBase):
         """
         x_shape = x.shape
         x = x.reshape(-1, x_shape[-1])
-        qweight = self.qweight.transpose(0, 1)
+        qweight = (self.qweight if qweight_override is None else qweight_override).transpose(0, 1)
+        weight_scale = self.weight_scale if weight_scale_override is None else weight_scale_override
+        weight_offset = self.weight_offset if weight_offset_override is None else weight_offset_override
+        bias = self.bias if bias_override is _DEFAULT_PARAMETER else bias_override
         # A fused activation may supply an already-quantized integer payload.
         # Dequantized matmul output retains the original floating-point dtype,
         # just as it does when this layer performs activation quantization.
@@ -459,9 +470,9 @@ class TensorCastQuantLinear(QuantLinearBase):
                 )
             # Bias is a separate high-precision epilogue. This also supports
             # backends whose HIF8 quantized matmul does not accept bias.
-            out = torch.ops.tensor_cast.hif8_linear(x, qweight, activation_scale, self.weight_scale, None, out_dtype)
-            if self.bias is not None:
-                out = out + self.bias.to(out_dtype)
+            out = torch.ops.tensor_cast.hif8_linear(x, qweight, activation_scale, weight_scale, None, out_dtype)
+            if bias is not None:
+                out = out + bias.to(out_dtype)
             return out.reshape(*x_shape[:-1], out.shape[-1])
         if external_activation_scale is not None:
             activation_scale = external_activation_scale
@@ -488,7 +499,7 @@ class TensorCastQuantLinear(QuantLinearBase):
                 x, activation_scale = torch.ops.tensor_cast.dynamic_quantize_symmetric(
                     x,
                     dims=dims,
-                    scale_dtype=self.weight_scale.dtype,
+                    scale_dtype=weight_scale.dtype,
                     out_dtype=torch.int8,
                 )
                 activation_offset = None
@@ -497,7 +508,7 @@ class TensorCastQuantLinear(QuantLinearBase):
                 x, activation_scale, activation_offset = torch.ops.tensor_cast.dynamic_quantize_asymmetric(
                     x,
                     dims=dims,
-                    scale_dtype=self.weight_scale.dtype,
+                    scale_dtype=weight_scale.dtype,
                     out_dtype=torch.int8,
                 )
         else:
@@ -520,8 +531,8 @@ class TensorCastQuantLinear(QuantLinearBase):
                 x,
                 qweight,
                 x_scale=activation_scale,
-                w_scale=self.weight_scale,
-                bias=self.bias,
+                w_scale=weight_scale,
+                bias=bias,
                 out_dtype=out_dtype,
             )
         elif self.quant_config.quant_type in MX_QUANT_TYPES:
@@ -534,8 +545,8 @@ class TensorCastQuantLinear(QuantLinearBase):
                 x,
                 qweight,
                 x_scale=activation_scale,
-                w_scale=self.weight_scale,
-                bias=self.bias,
+                w_scale=weight_scale,
+                bias=bias,
                 out_dtype=out_dtype,
             )
         else:
@@ -548,11 +559,11 @@ class TensorCastQuantLinear(QuantLinearBase):
             out = op(
                 x,
                 qweight,
-                self.weight_scale,
-                w_offset=self.weight_offset,
+                weight_scale,
+                w_offset=weight_offset,
                 x_scale=activation_scale,
                 x_offset=activation_offset,
-                bias=self.bias,
+                bias=bias,
                 out_dtype=out_dtype,
             )
         return out.reshape(*x_shape[:-1], out.shape[-1]).to(out_dtype)

@@ -499,28 +499,31 @@ def _patch_model_classes_for_kimi_k25(config, model_id):
         moe_cls.moe_infer = patched_moe_infer
 
         # ----------------------------------------------------------------
-        # Patch 8: MoEGate — deterministic routing for simulation
-        # ----------------------------------------------------------------
-        # WHY:   The real gate performs top-k softmax + random sampling
-        #        which is non-deterministic and untraceable.  We replace
-        #        it with equal-weight routing to produce deterministic
-        #        shapes during graph capture.
-        # WITHOUT: Non-deterministic / un-traceable routing logic during
-        #          torch.compile; shape mismatches downstream.
+        # Patch 8: use a BF16 gate projection and retain FP32 routing scores.
         gate_cls = _dynamic_class("modeling_deepseek", "MoEGate")
 
         def patched_gate_forward(self, hidden_states, **kwargs):
-            if hidden_states.dim() == 3:
-                bsz, seq_len, _ = hidden_states.shape
-            else:
-                bsz = hidden_states.shape[0]
-                seq_len = 1
-            device = hidden_states.device
-            dtype = hidden_states.dtype
-            top_k = self.top_k
-            topk_idx = torch.zeros(bsz * seq_len, top_k, dtype=torch.long, device=device)
-            topk_weight = torch.ones(bsz * seq_len, top_k, dtype=dtype, device=device) / top_k
-            return topk_idx, topk_weight
+            if self.scoring_func != "sigmoid" or self.topk_method != "noaux_tc":
+                raise NotImplementedError("Kimi K2.5 gate requires sigmoid scoring and noaux_tc routing")
+
+            tokens = hidden_states.flatten(0, -2).to(torch.bfloat16)
+            # Keep the router projection separate from the shared FFN merge.
+            logits = torch.mm(self.weight.to(torch.bfloat16), tokens.t()).t()
+            scores = logits.float().sigmoid()
+            scores_for_choice = scores + self.e_score_correction_bias.unsqueeze(0)
+            experts_per_group = self.n_routed_experts // self.n_group
+            grouped_scores = scores_for_choice.reshape(tokens.shape[0], self.n_group, experts_per_group)
+            group_scores = grouped_scores.topk(2, dim=-1).values.sum(dim=-1)
+            group_indices = group_scores.topk(self.topk_group, dim=-1, sorted=False).indices
+            group_mask = torch.zeros_like(group_scores).scatter_(1, group_indices, 1)
+            score_mask = group_mask.unsqueeze(-1).expand_as(grouped_scores).reshape_as(scores_for_choice)
+            selected_scores = scores_for_choice.masked_fill(~score_mask.bool(), 0.0)
+            topk_indices = selected_scores.topk(self.top_k, dim=-1, sorted=False).indices
+            topk_weights = scores.gather(1, topk_indices)
+            if self.top_k > 1 and self.norm_topk_prob:
+                topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+            topk_weights = topk_weights * self.routed_scaling_factor
+            return topk_indices, topk_weights.to(hidden_states.dtype)
 
         gate_cls.forward = patched_gate_forward
 
@@ -1346,7 +1349,5 @@ register_model_profile(
             "qk_head_dim": "q_head_dim",
         },
         hf_config_patch_method=_hf_config_patch_for_kimi_k25,
-        # When DP≠EP, route is executed after DP slicing to avoid performance bloat caused by routing all tokens
-        moe_route_after_dp_transform=True,
     )
 )

@@ -109,7 +109,13 @@ def shard_qk_norm(model: TransformerModel) -> TransformerModel:
 
 
 class MoELayerWithBias(MoELayer):
-    def forward(self, hidden_states: torch.Tensor, input_ids: Optional[torch.Tensor] = None):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: Optional[torch.Tensor] = None,
+        *,
+        skip_shared_experts: bool = False,
+    ):
         num_experts = getattr(self.gate, "num_experts", None)
         if num_experts is None and hasattr(self.gate, "weight") and len(self.gate.weight.shape) == 2:
             num_experts = self.gate.weight.shape[0]
@@ -153,7 +159,7 @@ class MoELayerWithBias(MoELayer):
                 topk_indices = topk_indices.view(*target_shape)
                 topk_weights = topk_weights.view(*target_shape)
 
-        return self.fused_moe(hidden_states, topk_indices, topk_weights)
+        return self.fused_moe(hidden_states, topk_indices, topk_weights, skip_shared_experts=skip_shared_experts)
 
 
 @register_custom_model("minimax_m2")

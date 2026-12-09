@@ -31,7 +31,6 @@ _BOOL_OPTIONS = {
     "enable_external_shared_experts",
     "enable_redundant_experts",
     "enable_sequence_parallel",
-    "enable_shared_expert_tp",
     "host_external_shared_experts",
     "quantize_lmhead",
 }
@@ -59,6 +58,9 @@ _INT_OPTIONS = {
     "o_proj_tp_size",
     "pp_size",
     "query_length",
+    "shared_expert_tp_size",
+    "qkv_iproj_tp_size",
+    "gproj_tp_size",
     "tp_size",
     "vision_tp_size",
 }
@@ -150,9 +152,13 @@ def parse_simulation_command(command: str) -> AdaptationContext:
             elif index + 1 < len(option_tokens) and not option_tokens[index + 1].startswith("--"):
                 value = _coerce_value(key, option_tokens[index + 1])
                 index += 2
+            elif key in _INT_OPTIONS:
+                raise ValueError(f"Option --{key.replace('_', '-')} requires an integer value.")
             else:
                 value = True
                 index += 1
+        if key == "enable_shared_expert_tp":
+            raise ValueError("--enable-shared-expert-tp was removed; specify --shared-expert-tp-size explicitly.")
         if key in _REPEAT_OPTIONS:
             normalized_args.setdefault(key, []).append(value)
         else:

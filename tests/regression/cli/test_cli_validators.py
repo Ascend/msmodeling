@@ -92,6 +92,20 @@ class TestValidatorIntegration:
     def test_moe_pipeline_requires_divisible_device_count(self):
         assert V.moe_product_eq_num_devices({"num-devices": 63, "pp-size": 4}) is not None
 
+    @pytest.mark.parametrize(
+        "external_options",
+        [
+            {"host-external-shared-experts": True},
+            {"enable-external-shared-experts": True},
+        ],
+    )
+    def test_shared_expert_local_tp_rejects_external_shared_experts(self, external_options):
+        params = {"shared-expert-tp-size": 2, **external_options}
+        assert V.shared_expert_mutex(params) == "Shared expert local TP is incompatible with external shared experts"
+
+    def test_shared_expert_tp_size_one_allows_external_shared_experts(self):
+        assert V.shared_expert_mutex({"shared-expert-tp-size": 1, "host-external-shared-experts": True}) is None
+
     def test_text_generate_tp_product_mismatch(self, capsys):
         """tg: tp_size × dp_size × pp_size != num_devices → validator error."""
         with pytest.raises(SystemExit) as exc_info:

@@ -70,7 +70,7 @@ def test_official_m31_dimensions_and_hybrid_layer_layout():
     assert (env["B"], env["T"], env["Lh"], env["Lkv"]) == (1, 1, 16, 1)
     assert (env["M3Ih"], env["M3Id"], env["M3Topk"]) == (4, 128, 16)
     assert env["M3LocalIh"] == 1
-    assert (env["M3Dense"], env["M3Shared"], env["Fe"]) == (3072, 3072, 3072)
+    assert (env["M3Dense"], env["M3Shared"], env["Fe"]) == (3072, 768, 3072)
     assert env["int32"] == "int32"
     loader = _loader()
     spec = loader.materialize(loader.load("minimax_m3_v1"), context)

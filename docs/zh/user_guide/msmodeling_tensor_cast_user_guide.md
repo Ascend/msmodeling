@@ -314,7 +314,7 @@ usage: text_generate.py [-h]
                         [--o-proj-dp-size O_PROJ_DP_SIZE] [--mlp-tp-size MLP_TP_SIZE] [--mlp-dp-size MLP_DP_SIZE]
                         [--lmhead-tp-size LMHEAD_TP_SIZE] [--lmhead-dp-size LMHEAD_DP_SIZE]
                         [--moe-tp-size MOE_TP_SIZE] [--moe-dp-size MOE_DP_SIZE] [--word-embedding-tp {col,row}]
-                        [--enable-redundant-experts] [--enable-shared-expert-tp] [--enable-external-shared-experts]
+                        [--enable-redundant-experts] [--shared-expert-tp-size N] [--qkv-iproj-tp-size N] [--gproj-tp-size N] [--enable-external-shared-experts]
                         [--host-external-shared-experts] [--vision-tp-size VISION_TP_SIZE]
                         [--image-batch-size IMAGE_BATCH_SIZE] [--image-height IMAGE_HEIGHT]
                         [--image-width IMAGE_WIDTH]
@@ -379,7 +379,11 @@ Run a simulated LLM inference pass and dump the perf result.
 | --moe-dp-size | Parallelism Options | 可选 | 指定 experts 的 DP 并行规模，可覆盖 `--dp-size`。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
 | --word-embedding-tp | Parallelism Options | 可选 | 启用 word embedding 张量并行并指定并行模式。<br>1. 类型：Str。<br>2. 参考值：`col`、`row`。<br>3. 默认值：`None`，表示不启用 embedding TP。 |
 | --enable-redundant-experts | Parallelism Options | 可选 | 启用冗余 expert 配置。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 单独启用时，每张设备会额外托管 1 个 redundant expert。<br>5. 与 --enable-external-shared-experts 同时启用时，分配逻辑与外置 shared experts 相同；若 routing experts 已在各设备间均匀分布、无需 redundant experts 填充，则每个托管 routing experts 的设备会额外托管 1 个 redundant expert。 |
-| --enable-shared-expert-tp | Parallelism Options | 可选 | 启用 vLLM 风格的 shared experts 张量并行。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. shared experts 使用 dense MLP TP，并延迟执行 `down_proj` 规约。 |
+| --shared-expert-tp-size | Parallelism Options | 可选 | 沿 DP 轴切分共享专家。默认 1 时，设备内共享专家使用全局 TP。 并行度大于 1 时须整除 DP，且要求全局 TP、PP、PCP和 DCP 均为 1。 |
+| --qkv-iproj-tp-size | Parallelism Options | 可选 | 沿 DP 轴切分 Kimi K3.1 和 GLM-5.3-Flash 的 KDA Q/K/V 与 beta 投影。默认 1 沿用原 TP 布局。 并行度大于 1 时须整除 DP，且要求全局 TP、PP、PCP和 DCP 均为 1。 |
+| --gproj-tp-size | Parallelism Options | 可选 | 沿 DP 轴切分 Kimi K3.1 的 KDA 和 DSA 输出门投影。默认 1 沿用原 TP 布局。 并行度大于 1 时须整除 DP，且要求全局 TP、PP、PCP和 DCP 均为 1。 |
+
+Local TP collective 的形状按组内 rank 具有相同 token 数建模。当前不覆盖同一组内部分 rank 空闲、各 rank token 数不一致的场景。
 | --enable-external-shared-experts | Parallelism Options | 可选 | 启用外置 shared experts。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 启用后，设备按 `1:top_k` 的比例分配给 external shared experts 与 routing experts；如有需要，会使用 redundant experts 对 routing experts 进行填充。<br>5. 例如 `world_size=64`、`top_k=8`、routing experts 数量为 256 时，8 个设备托管 external shared experts，其余 56 个设备分布 256 个 routing experts：32 个设备各托管 5 个 routing experts，24 个设备各托管 4 个 routing experts 和 1 个 redundant expert。 |
 | --host-external-shared-experts | Parallelism Options | 可选 | 指定当前设备承载外置 shared experts。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
 | --vision-tp-size | Parallelism Options | 可选 | 指定 vision 模块的 tensor parallel 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`，表示 vision 模块不切分。 |
@@ -393,6 +397,8 @@ Run a simulated LLM inference pass and dump the perf result.
 | --analytic-calibration-profile | Options | 可选 | 指定用于校准解析模型的 SQLite profile。<br>1. 类型：Str。<br>2. 取值范围：SQLite 文件路径。<br>3. 默认值：`None`。<br>4. 校准 analytic 延迟，无需 profiling OP mapping。 |
 | --analytic-calibration-stack | Options | 可选 | 指定多栈 analytic profile 的实际软件栈；单栈 profile 自动选择。<br>1. 类型：Str。<br>2. 取值范围：软件栈名称。<br>3. 默认值：`None`，自动选择。 |
 | --export-empirical-metrics | Options | 可选 | 导出 M1-M5 metrics JSON，用于离线 M6 计算。<br>1. 类型：Str。<br>2. 取值范围：JSON 文件路径。<br>3. 默认值：`None`。<br>4. 仅开发调试使用，需配合 `--performance-model profiling` 使用。 |
+
+迁移旧命令时，删除 `--enable-shared-expert-tp`。设备内共享专家默认使用全局 TP，单独设置的 dense MLP TP 只用于 dense FFN。
 
 FP8、MXFP4 和 MXFP8 线性层量化按 `DeviceProfile.mma_ops` 中的计算能力校验：FP8 和 MXFP8 需要有效且为正的 `DTYPE_FP8` 峰值，MXFP4 需要有效且为正的 `DTYPE_FP4` 峰值。内置 A5 profile 已配置对应峰值；自定义或派生 profile 只需配置相应计算能力。MXFP8 固定使用 32 元素分组。
 

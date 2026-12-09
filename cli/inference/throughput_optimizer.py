@@ -195,6 +195,11 @@ def arg_parse():
             args.num_mtp_token_sizes,
             args.num_mtp_tokens,
             args.num_devices,
+            local_tp_sizes=(
+                args.shared_expert_tp_size,
+                args.qkv_iproj_tp_size,
+                args.gproj_tp_size,
+            ),
         )
         dcp_candidates = resolve_search_sizes(args.dcp_sizes, args.num_devices, 1)
         total_combinations = count_search_combinations(

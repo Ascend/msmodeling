@@ -175,15 +175,15 @@ stages:
     modules:
       - name: mm
         tensors:
-          INPUT[0]: {shape: "[Tmoe, H]", dtype: LINEAR_IN}
-          OUTPUT[0]: {shape: "[Tmoe, 2 * Fshared]", dtype: OUT}
+          INPUT[0]: {shape: "[Tshared, H]", dtype: LINEAR_IN}
+          OUTPUT[0]: {shape: "[Tshared, 2 * FsharedLocal]", dtype: OUT}
       - name: swiglu
         tensors:
-          OUTPUT[0]: {shape: "[Tmoe, Fshared]", dtype: ACT}
+          OUTPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
       - name: mm
         tensors:
-          INPUT[0]: {shape: "[Tmoe, Fshared]", dtype: LINEAR_IN}
-          OUTPUT[0]: {shape: "[Tmoe, H]", dtype: OUT}
+          INPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: LINEAR_IN}
+          OUTPUT[0]: {shape: "[Tshared, H]", dtype: OUT}
     runtime:
       # The in-model shared expert has no dedicated Runtime wrapper. Its first
       # observable operation is the gate/up linear, so a linear boundary is the

@@ -206,7 +206,6 @@ class ConfigResolver:
         )
         self.update_moe_config(
             enable_redundant_experts=self.user_input.enable_redundant_experts,
-            enable_shared_expert_tp=self.user_input.enable_shared_expert_tp,
             enable_external_shared_experts=self.user_input.enable_external_shared_experts,
             host_external_shared_experts=self.user_input.host_external_shared_experts,
         )
@@ -276,6 +275,8 @@ class ConfigResolver:
                 context_length=self.user_input.context_length,
             )
         self.update_parallel_config()
+        self.validate_shared_expert_parallel_config()
+        self.validate_projection_parallel_config()
         self.validate_moe_parallel_config()
         # Apply remote source configuration
         self.model_config.remote_source = self.user_input.remote_source
@@ -285,7 +286,6 @@ class ConfigResolver:
         self,
         model_type: str = "",
         enable_redundant_experts: bool = False,
-        enable_shared_expert_tp: bool = False,
         enable_external_shared_experts: bool = False,
         host_external_shared_experts: bool = False,
     ):
@@ -295,29 +295,14 @@ class ConfigResolver:
             model_type: The type of the model. If empty, uses the loaded model's type.
             enable_redundant_experts: Pad routing-expert count to a multiple of EP
                 size so that every rank hosts the same number of experts.
-            enable_shared_expert_tp: Apply tensor-parallelism to shared experts
-                across the EP group.  Requires ``expert_parallel_size > 1``.
-                Mutually exclusive with ``host_external_shared_experts``.
-            enable_external_shared_experts: Allocate dedicated ranks within the EP
-                group to run shared experts, separating them from routing experts.
-            host_external_shared_experts: Place external shared experts on the host
-                (CPU) side.  Mutually exclusive with ``enable_shared_expert_tp``.
-
-        Legal combinations (when both relate to shared experts)::
-
-            enable_shared_expert_tp  | host_external_shared_experts | OK?
-            -------------------------+------------------------------+-----
-            False                    | False                        | Yes
-            True                     | False                        | Yes (needs EP > 1)
-            False                    | True                         | Yes
-            True                     | True                         | NO — ValueError
+            enable_external_shared_experts: Allocate dedicated EP ranks for shared experts.
+            host_external_shared_experts: Place external shared experts on the host.
         """
         if not model_type:
             model_type = self.hf_config.model_type
         moe_config = get_moe_config(model_type)
         if moe_config is not None:
             moe_config.enable_redundant_experts = enable_redundant_experts
-            moe_config.enable_shared_expert_tp = enable_shared_expert_tp
             moe_config.enable_external_shared_experts = enable_external_shared_experts
             moe_config.host_external_shared_experts = host_external_shared_experts
             moe_config.dispatch_with_quant = (
@@ -591,38 +576,56 @@ class ConfigResolver:
             self.model_config.parallel_config.moe_tensor_parallel_size = 1
             self.model_config.parallel_config.moe_data_parallel_size = self.model_config.parallel_config.world_size
 
-    def validate_moe_parallel_config(self):
-        """Validate MoE-related parallel configuration constraints.
+    def validate_shared_expert_parallel_config(self):
+        """Validate shared-expert local TP against the MoE configuration."""
+        moe_config = self.model_config.moe_config
+        parallel = self.model_config.parallel_config
+        if parallel.shared_expert_tp_size > 1:
+            if moe_config is None:
+                raise ValueError("shared_expert_tp_size > 1 requires a model with shared experts")
+            if moe_config.enable_external_shared_experts or moe_config.host_external_shared_experts:
+                raise ValueError("Shared expert local TP is incompatible with external shared experts")
 
-        Raises:
-            ValueError: If enable_shared_expert_tp is True but EP size <= 1.
-            ValueError: If enable_shared_expert_tp and host_external_shared_experts
-                are both True (mutually exclusive).
-            ValueError: If EP > 1 and EP * MOE-DP != TP * DP while sequence
-                parallel or dispatch_ffn_combine is enabled (EP token-domain
-                conservation, issue #456; moe_tp > 1 with EP stays legal on
-                other model paths).
-        """
+    def validate_projection_parallel_config(self):
+        """Validate KDA projection local TP against model type and head layout."""
+        parallel = self.model_config.parallel_config
+        if parallel.qkv_iproj_tp_size > 1 or parallel.gproj_tp_size > 1:
+            model_type = self.hf_config.model_type
+            text_config = getattr(self.hf_config, "text_config", self.hf_config)
+            linear_attn = getattr(text_config, "linear_attn_config", None)
+            is_kimi_kda = bool(
+                linear_attn
+                and (model_type == "kimi_k31" or (model_type == "kimi_k3" and getattr(text_config, "dsa_config", None)))
+            )
+            is_glm_kda = model_type == "glm5_next"
+            if parallel.qkv_iproj_tp_size > 1 and not (is_kimi_kda or is_glm_kda):
+                raise ValueError("QKV input projection local TP requires Kimi K3.1 or GLM-5.3-Flash")
+            if parallel.gproj_tp_size > 1 and not is_kimi_kda:
+                raise ValueError("G projection local TP requires Kimi K3.1")
+            if is_kimi_kda:
+                layout = linear_attn or {}
+                if parallel.gproj_tp_size > 1 and not layout.get("use_full_rank_gate", False):
+                    raise ValueError("Kimi projection local TP requires full-rank KDA output gates")
+                qkv_heads = layout["num_heads"]
+                g_heads = text_config.num_attention_heads
+                if parallel.gproj_tp_size > 1 and g_heads % parallel.gproj_tp_size:
+                    raise ValueError("gproj_tp_size must divide the DSA head count")
+            else:
+                qkv_heads = g_heads = text_config.linear_num_heads
+            if qkv_heads % parallel.qkv_iproj_tp_size:
+                raise ValueError("qkv_iproj_tp_size must divide the KDA head count")
+            if parallel.gproj_tp_size > 1 and g_heads % parallel.gproj_tp_size:
+                raise ValueError("gproj_tp_size must divide the KDA head count")
+
+    def validate_moe_parallel_config(self):
+        """Validate MoE token-domain constraints."""
         moe_config = self.model_config.moe_config
         if moe_config is None:
             return
 
-        expert_parallel_size = self.model_config.parallel_config.expert_parallel_size
-        if moe_config.enable_shared_expert_tp and expert_parallel_size <= 1:
-            raise ValueError(
-                "When enable_shared_expert_tp=True, expert_parallel_size must be "
-                "greater than 1. Either set enable_shared_expert_tp=False or "
-                "set expert_parallel_size > 1."
-            )
+        parallel = self.model_config.parallel_config
 
-        if moe_config.enable_shared_expert_tp and moe_config.host_external_shared_experts:
-            raise ValueError(
-                "enable_shared_expert_tp and host_external_shared_experts are "
-                "mutually exclusive. enable_shared_expert_tp applies TP to shared "
-                "experts across the EP group, while host_external_shared_experts "
-                "dedicates separate ranks to run shared experts. Set at most one."
-            )
-
+        expert_parallel_size = parallel.expert_parallel_size
         # EP token-domain conservation (issue #456): with expert parallelism
         # enabled, the EP group must span the whole attention token world
         # (vLLM derives EP = TP x DP, i.e. moe_tp == 1), otherwise the MoE

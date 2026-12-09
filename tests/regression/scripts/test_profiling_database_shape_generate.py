@@ -170,7 +170,7 @@ class TestMapArgsToSpec:
             num_mtp_tokens=0,
             compilation_config=None,
             word_embedding_tp=None,
-            enable_shared_expert_tp=False,
+            shared_expert_tp_size=1,
             prefix_cache_hit_rate=0.0,
             reserved_memory_gb=None,
             mxfp4_group_size=None,
@@ -224,7 +224,7 @@ class TestMapArgsToSpec:
             num_speculative_tokens=2,
             compilation_config=["enable_sequence_parallel"],
             word_embedding_tp="row",
-            enable_shared_expert_tp=True,
+            shared_expert_tp_size=2,
             prefix_cache_hit_rate=0.5,
             reserved_memory_gb=4,
             mxfp4_group_size=32,
@@ -240,7 +240,7 @@ class TestMapArgsToSpec:
         assert workload["compilation_config"] == ["enable_sequence_parallel"]
         assert workload["compile"] is True
         assert workload["word_embedding_tp"] == "row"
-        assert workload["enable_shared_expert_tp"] is True
+        assert workload["shared_expert_tp_size"] == 2
         assert workload["prefix_cache_hit_rate"] == 0.5
         assert workload["reserved_memory_gb"] == 4
         assert workload["mxfp4_group_size"] == 32
@@ -874,7 +874,7 @@ def _verify_args(**overrides) -> SimpleNamespace:
         ep_size=None,
         quantize_linear_action=None,
         word_embedding_tp=None,
-        enable_shared_expert_tp=False,
+        shared_expert_tp_size=None,
         database_path=Path("/tmp/db_mockverify"),
     )
     base.update(overrides)
@@ -946,7 +946,7 @@ class TestVerifyHelpers:
 
 class TestBuildCommand:
     def test_prefill_command_inherits_workload(self):
-        workload = _base_workload(enable_shared_expert_tp=True, word_embedding_tp="row", compile=True)
+        workload = _base_workload(shared_expert_tp_size=2, word_embedding_tp="row", compile=True)
         command = verify_db_coverage.build_command(_verify_args(), workload, 4096, 1024, "prefill")
         assert command[command.index("--query-length") + 1] == "4096"
         assert command[command.index("--context-length") + 1] == "0"
@@ -954,7 +954,7 @@ class TestBuildCommand:
         assert command[command.index("--tp-size") + 1] == "16"
         assert command[command.index("--num-devices") + 1] == "16"
         assert command[command.index("--quantize-linear-action") + 1] == "W8A8_DYNAMIC"
-        assert "--enable-shared-expert-tp" in command
+        assert "--shared-expert-tp-size" in command
         assert command[command.index("--word-embedding-tp") + 1] == "row"
         assert "--compile" in command
         assert "--prefill" in command
@@ -971,12 +971,31 @@ class TestBuildCommand:
 
     def test_cli_overrides_take_precedence(self):
         workload = _base_workload()
-        args = _verify_args(model="Qwen/Qwen3-32B", device="TEST_DEVICE", num_devices=8, tp_size=8, ep_size=2)
+        args = _verify_args(
+            model="Qwen/Qwen3-32B", device="TEST_DEVICE", num_devices=8, tp_size=8, ep_size=2, moe_dp_size=4
+        )
         command = verify_db_coverage.build_command(args, workload, 1024, 512, "prefill")
         assert "Qwen/Qwen3-32B" in command
         assert command[command.index("--tp-size") + 1] == "8"
         assert command[command.index("--num-devices") + 1] == "8"
         assert command[command.index("--ep-size") + 1] == "2"
+        assert command[command.index("--moe-dp-size") + 1] == "4"
+
+    def test_moe_dp_size_is_inherited_from_workload(self):
+        workload = _base_workload(moe_dp_sizes=[2])
+        command = verify_db_coverage.build_command(_verify_args(), workload, 1024, 512, "prefill")
+        assert command[command.index("--moe-dp-size") + 1] == "2"
+
+    def test_legacy_shared_expert_boolean_requires_migration(self):
+        workload = _base_workload(enable_shared_expert_tp=True)
+        with pytest.raises(SystemExit, match="has no size information"):
+            verify_db_coverage.build_command(_verify_args(), workload, 1024, 512, "prefill")
+
+    @pytest.mark.parametrize("size", [0, -1, True, "4"])
+    def test_invalid_local_tp_sizes_are_rejected(self, size):
+        workload = _base_workload(shared_expert_tp_size=2)
+        with pytest.raises(SystemExit, match="shared_expert_tp_size must be a positive integer"):
+            verify_db_coverage.build_command(_verify_args(shared_expert_tp_size=size), workload, 1024, 512, "prefill")
 
     def test_batch_range_uses_upper_bound_for_num_queries(self):
         workload = _base_workload(batch_range=[1, 64])
@@ -987,7 +1006,7 @@ class TestBuildCommand:
         workload = _base_workload(model="Qwen/Qwen3-32B")
         workload.pop("ep_sizes")
         command = verify_db_coverage.build_command(_verify_args(), workload, 1024, 512, "prefill")
-        assert "--enable-shared-expert-tp" not in command
+        assert "--shared-expert-tp-size" not in command
         assert "--word-embedding-tp" not in command
         # dense 模型不附加默认值 1 的 --ep-size 噪音 flag
         assert "--ep-size" not in command

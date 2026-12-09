@@ -47,6 +47,9 @@ def _make_resolver(
     """
     resolver = object.__new__(ConfigResolver)
     parallel_config = MagicMock(spec=ParallelConfig)
+    parallel_config.shared_expert_tp_size = 1
+    parallel_config.qkv_iproj_tp_size = 1
+    parallel_config.gproj_tp_size = 1
     parallel_config.expert_parallel_size = ep_size
     parallel_config.tensor_parallel_size = tp_size
     parallel_config.data_parallel_size = dp_size
@@ -65,41 +68,95 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
     def test_no_moe_config_passes(self):
         resolver = _make_resolver()
         resolver.model_config.moe_config = None
-        resolver.validate_moe_parallel_config()  # should not raise
+        resolver.validate_moe_parallel_config()
 
-    def test_shared_expert_tp_requires_ep_greater_than_1(self):
+    def test_shared_expert_local_tp_supports_ep_1(self):
         resolver = _make_resolver(ep_size=1)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = True
+        resolver.model_config.parallel_config.shared_expert_tp_size = 2
+        moe_config.enable_external_shared_experts = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
-        with self.assertRaises(ValueError) as ctx:
-            resolver.validate_moe_parallel_config()
-        self.assertIn("expert_parallel_size must be greater than 1", str(ctx.exception))
+        resolver.validate_shared_expert_parallel_config()
 
     def test_shared_expert_tp_and_host_external_mutually_exclusive(self):
         resolver = _make_resolver(ep_size=4)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = True
+        resolver.model_config.parallel_config.shared_expert_tp_size = 2
+        moe_config.enable_external_shared_experts = False
         moe_config.host_external_shared_experts = True
         resolver.model_config.moe_config = moe_config
         with self.assertRaises(ValueError) as ctx:
-            resolver.validate_moe_parallel_config()
-        self.assertIn("mutually exclusive", str(ctx.exception))
+            resolver.validate_shared_expert_parallel_config()
+        self.assertIn("incompatible with external shared experts", str(ctx.exception))
+
+    def test_shared_expert_local_tp_requires_shared_expert_model(self):
+        resolver = _make_resolver()
+        resolver.model_config.parallel_config.shared_expert_tp_size = 2
+        resolver.model_config.moe_config = None
+
+        with self.assertRaisesRegex(ValueError, "requires a model with shared experts"):
+            resolver.validate_shared_expert_parallel_config()
 
     def test_valid_shared_expert_tp_with_ep(self):
         resolver = _make_resolver(ep_size=4)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = True
+        resolver.model_config.parallel_config.shared_expert_tp_size = 2
+        moe_config.enable_external_shared_experts = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
-        resolver.validate_moe_parallel_config()  # should not raise
+        resolver.validate_shared_expert_parallel_config()
+
+    def test_qkv_local_tp_does_not_require_full_rank_output_gate(self):
+        resolver = _make_resolver()
+        resolver.model_config.parallel_config.qkv_iproj_tp_size = 2
+        resolver.hf_config = SimpleNamespace(
+            model_type="kimi_k31",
+            text_config=SimpleNamespace(
+                linear_attn_config={"num_heads": 16, "use_full_rank_gate": False},
+                num_attention_heads=16,
+            ),
+        )
+        resolver.validate_projection_parallel_config()
+
+    def test_gproj_local_tp_requires_full_rank_output_gate(self):
+        resolver = _make_resolver()
+        resolver.model_config.parallel_config.gproj_tp_size = 2
+        resolver.hf_config = SimpleNamespace(
+            model_type="kimi_k31",
+            text_config=SimpleNamespace(
+                linear_attn_config={"num_heads": 16, "use_full_rank_gate": False},
+                num_attention_heads=16,
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "full-rank KDA output gates"):
+            resolver.validate_projection_parallel_config()
+
+    def test_glm_qkv_local_tp_is_supported_but_gproj_is_rejected(self):
+        resolver = _make_resolver()
+        resolver.model_config.parallel_config.qkv_iproj_tp_size = 2
+        resolver.hf_config = SimpleNamespace(model_type="glm5_next", linear_num_heads=16)
+        resolver.validate_projection_parallel_config()
+
+        resolver.model_config.parallel_config.gproj_tp_size = 2
+        with self.assertRaisesRegex(ValueError, "G projection local TP requires Kimi K3.1"):
+            resolver.validate_projection_parallel_config()
+
+    def test_projection_local_tp_rejects_non_kda_model_and_uneven_heads(self):
+        resolver = _make_resolver()
+        resolver.model_config.parallel_config.qkv_iproj_tp_size = 2
+        resolver.hf_config = SimpleNamespace(model_type="qwen3", linear_num_heads=16)
+        with self.assertRaisesRegex(ValueError, "requires Kimi K3.1 or GLM-5.3-Flash"):
+            resolver.validate_projection_parallel_config()
+
+        resolver.hf_config = SimpleNamespace(model_type="glm5_next", linear_num_heads=15)
+        with self.assertRaisesRegex(ValueError, "must divide the KDA head count"):
+            resolver.validate_projection_parallel_config()
 
     def test_ep_domain_mismatch_raises(self):
         """EP x MOE-DP != TP x DP is rejected under SP (issue #456: TP=2, DP=4, EP=4)."""
         resolver = _make_resolver(ep_size=4, tp_size=2, dp_size=4, moe_dp_size=1, sp_or_dfc=True)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
         with self.assertRaises(ValueError) as ctx:
@@ -118,7 +175,6 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
         """
         resolver = _make_resolver(ep_size=4, tp_size=2, dp_size=4, moe_dp_size=1, sp_or_dfc=False)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
         resolver.validate_moe_parallel_config()  # should not raise
@@ -127,7 +183,6 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
         """EP x MOE-DP == TP x DP with MOE-DP > 1 is a valid expert-replicated domain."""
         resolver = _make_resolver(ep_size=4, tp_size=2, dp_size=4, moe_dp_size=2, sp_or_dfc=True)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
         resolver.validate_moe_parallel_config()  # should not raise
@@ -136,7 +191,6 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
         """vLLM-style EP = TP x DP with MOE-DP = 1 passes."""
         resolver = _make_resolver(ep_size=8, tp_size=2, dp_size=4, moe_dp_size=1, sp_or_dfc=True)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
         resolver.validate_moe_parallel_config()  # should not raise
@@ -145,7 +199,6 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
         """EP=1 disables expert parallelism; the domain check must not apply."""
         resolver = _make_resolver(ep_size=1, tp_size=2, dp_size=4, moe_dp_size=2)
         moe_config = MagicMock()
-        moe_config.enable_shared_expert_tp = False
         moe_config.host_external_shared_experts = False
         resolver.model_config.moe_config = moe_config
         resolver.validate_moe_parallel_config()  # should not raise
@@ -409,6 +462,8 @@ class DraftSpecRepetitionTestCase(unittest.TestCase):
         resolver.update_dspark_config = MagicMock()
         resolver.update_dflash_config = MagicMock()
         resolver.update_parallel_config = MagicMock()
+        resolver.validate_shared_expert_parallel_config = MagicMock()
+        resolver.validate_projection_parallel_config = MagicMock()
         resolver.validate_moe_parallel_config = MagicMock()
         resolver.resolve()
         return captured
@@ -597,6 +652,8 @@ class DeepseekV41AttentionQuantValidationTestCase(unittest.TestCase):
         resolver.update_mla_config = MagicMock()
         resolver.update_mtp_config = MagicMock()
         resolver.update_parallel_config = MagicMock()
+        resolver.validate_shared_expert_parallel_config = MagicMock()
+        resolver.validate_projection_parallel_config = MagicMock()
         resolver.validate_moe_parallel_config = MagicMock()
 
         resolver.resolve()
@@ -617,6 +674,8 @@ class DeepseekV41SpeculativeEntryTestCase(unittest.TestCase):
             "update_mla_config",
             "update_mtp_config",
             "update_parallel_config",
+            "validate_shared_expert_parallel_config",
+            "validate_projection_parallel_config",
             "validate_moe_parallel_config",
         ):
             setattr(resolver, name, MagicMock())

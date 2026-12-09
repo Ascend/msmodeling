@@ -132,7 +132,6 @@ class TestKimiK25(unittest.TestCase):
             ep_size=16,
             moe_tp_size=1,
             moe_dp_size=1,
-            enable_shared_expert_tp=True,
             enable_dispatch_ffn_combine=False,
         )
 
@@ -181,7 +180,6 @@ class TestKimiK25(unittest.TestCase):
             ep_size=16,
             moe_tp_size=1,
             moe_dp_size=1,
-            enable_shared_expert_tp=True,
             enable_dispatch_ffn_combine=False,
             # Vision-language specific parameters
             image_batch_size=1,
@@ -262,7 +260,6 @@ class TestKimiK25(unittest.TestCase):
             ep_size=16,
             moe_tp_size=1,
             moe_dp_size=1,
-            enable_shared_expert_tp=True,
             enable_dispatch_ffn_combine=False,
         )
 
@@ -317,7 +314,6 @@ class TestKimiK25(unittest.TestCase):
             ep_size=16,
             moe_tp_size=1,
             moe_dp_size=1,
-            enable_shared_expert_tp=True,
             enable_dispatch_ffn_combine=False,
             # Vision-language specific parameters
             image_batch_size=1,
@@ -393,7 +389,6 @@ class TestKimiK25(unittest.TestCase):
             ep_size=16,
             moe_tp_size=1,
             moe_dp_size=1,
-            enable_shared_expert_tp=True,
             enable_dispatch_ffn_combine=False,
             num_mtp_tokens=3,
         )
@@ -444,7 +439,6 @@ class TestKimiK25(unittest.TestCase):
             ep_size=16,
             moe_tp_size=1,
             moe_dp_size=1,
-            enable_shared_expert_tp=True,
             enable_dispatch_ffn_combine=False,
             # Vision-language specific parameters
             image_batch_size=1,

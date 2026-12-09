@@ -96,6 +96,9 @@ class _FakeParallelConfig:
     embedding_parallel = None
     pipeline_parallel_size = 1
     source_pipeline_parallel_size = 1
+    shared_expert_tp_size = 1
+    qkv_iproj_tp_size = 1
+    gproj_tp_size = 1
 
     @staticmethod
     def has_ep():

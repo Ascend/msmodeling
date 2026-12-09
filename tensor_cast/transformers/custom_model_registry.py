@@ -163,7 +163,7 @@ class ModelProfile:
     moe_num_experts_key: Union[str, List[str]] = "num_experts"
 
     # Control the calling sequence of route() and _dp_transform_enter() in the shared-expert-tp branch
-    # The default value is False (maintaining the old behavior), and Kimi-K2.5 is set to True
+    # By default, route() runs before the token-domain transform.
     moe_route_after_dp_transform: bool = False
 
     # Indicates if the MoE gate/router returns *raw, unprocessed logits*.

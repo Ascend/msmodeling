@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 from .. import config
 from ..core.quantization.config import create_linear_quant_config
-from ..core.quantization.datatypes import QuantizeLinearAction
+from ..core.quantization.datatypes import MX_QUANT_TYPES, QuantizeLinearAction
 from ..layers import (
     COLWISE_LINEAR,
     PARALLEL_EMBEDDING,
@@ -46,6 +46,7 @@ from ..layers.glm5 import (
     resolve_glm5_indexer_source_layer,
 )
 from ..layers.internal import CopyLayerWrapper, RegionMarkerWrapper
+from ..layers.kda_projection_tp import FusedKimiQKVProjection
 from ..layers.mla import MultiheadLatentAttentionBase, tp_plan_module_path, tp_plan_nested_module_path
 from ..layers.moe_layer import MoELayer, ParallelMoELayer
 from ..layers.quant_linear import QuantLinearBase
@@ -808,6 +809,13 @@ def _shard_model_visual_by_tp_helper(model: "ModelWrapperBase"):
             module.num_heads = module.num_heads // tp_size
 
 
+def _get_shared_expert_tp_group(parallel_config, group_manager):
+    """Use global TP by default and the DP-axis group for explicit local TP."""
+    if parallel_config.shared_expert_tp_size > 1:
+        return group_manager.shared_expert_tp_group
+    return group_manager.tp_group
+
+
 def shard_model_by_tp(
     model: "ModelWrapperBase",
     report: PatchReport | None = None,
@@ -1096,52 +1104,18 @@ def shard_model_by_tp(
                             f"{prefix}.*.experts.*.down_proj": (ROWWISE_LINEAR, params),
                         }
                     )
-                    if (
-                        self.model_config.moe_config is not None
-                        and self.model_config.moe_config.enable_shared_expert_tp
-                    ):
-                        shared_expert_params = {
-                            "tp_group": mlp_tp_group,
-                            "global_tp_group": mlp_tp_group,
-                        }
-                        shared_expert_down_proj_params = {
-                            "tp_group": mlp_tp_group,
-                            "global_tp_group": mlp_tp_group,
-                            "reduce_output": False,
-                        }
-                        tp_plan.update(
-                            {
-                                f"{prefix}.*.shared_expert*.gate_proj": (
-                                    COLWISE_LINEAR,
-                                    shared_expert_params,
-                                ),
-                                f"{prefix}.*.shared_expert*.up_proj": (
-                                    COLWISE_LINEAR,
-                                    shared_expert_params,
-                                ),
-                                f"{prefix}.*.shared_expert*.down_proj": (
-                                    ROWWISE_LINEAR,
-                                    shared_expert_down_proj_params,
-                                ),
-                            }
-                        )
-                    else:
-                        tp_plan.update(
-                            {
-                                f"{prefix}.*.shared_expert.*.gate_proj": (
-                                    COLWISE_LINEAR,
-                                    params,
-                                ),
-                                f"{prefix}.*.shared_expert.*.up_proj": (
-                                    COLWISE_LINEAR,
-                                    params,
-                                ),
-                                f"{prefix}.*.shared_expert.*.down_proj": (
-                                    ROWWISE_LINEAR,
-                                    params,
-                                ),
-                            }
-                        )
+
+                if self.model_config.moe_config and (
+                    self.model_config.moe_config.enable_external_shared_experts
+                    or self.model_config.moe_config.host_external_shared_experts
+                ):
+                    for prefix in layer_prefixes:
+                        for projection, kind in (
+                            ("gate_proj", COLWISE_LINEAR),
+                            ("up_proj", COLWISE_LINEAR),
+                            ("down_proj", ROWWISE_LINEAR),
+                        ):
+                            tp_plan[f"{prefix}.*.shared_expert.*.{projection}"] = (kind, params)
 
             params = {
                 "tp_group": lmhead_tp_group,
@@ -1272,6 +1246,70 @@ def shard_model_by_tp(
     shard_plan = get_shard_plan(model)
     tp_plan = shard_plan["tp_plan"]
 
+    parallel_config = model.model_config.parallel_config
+    group_manager = model.parallel_group_manager
+    projection_overrides = {}
+    qkv_size = parallel_config.qkv_iproj_tp_size
+    gate_size = parallel_config.gproj_tp_size
+    if qkv_size > 1 or gate_size > 1:
+        model_type = model.hf_config.model_type
+        qkv_group = group_manager.qkv_iproj_tp_group
+        gate_group = group_manager.gproj_tp_group
+        found_kda = False
+        for module in model._inner.modules():
+            is_kda = (model_type in ("kimi_k31", "kimi_k3") and {"q_conv1d", "b_proj"} <= module._modules.keys()) or (
+                model_type == "glm5_next" and {"forget_gate", "b_proj"} <= module._modules.keys()
+            )
+            is_dsa_gate = "g_proj" in module._modules and getattr(module, "use_output_gate", False)
+            if is_kda:
+                found_kda = True
+                if qkv_size > 1:
+                    module.tensor_cast_qkv_iproj_group = qkv_group
+                    for projection, heads in (
+                        (module.q_proj, getattr(module, "num_k_heads", module.num_heads)),
+                        (module.k_proj, getattr(module, "num_k_heads", module.num_heads)),
+                        (module.v_proj, module.num_heads),
+                        (module.b_proj, module.num_heads),
+                    ):
+                        projection_overrides[id(projection)] = (qkv_group, heads)
+            if gate_size > 1 and (is_kda or is_dsa_gate):
+                gate = getattr(module, "g_proj", None)
+                if gate is None:
+                    raise ValueError("G projection local TP requires a full-rank output gate")
+                module.tensor_cast_gproj_group = gate_group
+                projection_overrides[id(gate)] = (gate_group, None)
+        if not found_kda:
+            raise ValueError("Projection local TP requires a supported KDA layer")
+
+    shared_overrides = {}
+    shared_local_tp = parallel_config.shared_expert_tp_size > 1
+    parallel_config.shared_expert_global_tp = False
+    for moe in model._inner.modules():
+        if not isinstance(moe, ParallelMoELayer):
+            continue
+        shared = moe._inner.fused_moe.shared_experts
+        if shared is None or moe.num_external_shared_experts:
+            continue
+        linears = tuple(getattr(shared, name, None) for name in ("gate_proj", "up_proj", "down_proj"))
+        group = moe.shared_expert_tp_group
+        if group.world_size == 1:
+            continue
+        if not all(isinstance(projection, (torch.nn.Linear, QuantLinearBase)) for projection in linears):
+            if shared_local_tp:
+                raise ValueError("Shared expert local TP requires gate_proj, up_proj and down_proj linears")
+            moe.shared_expert_tp_enabled = False
+            continue
+        if shared_local_tp and linears[2].in_features % group.world_size:
+            raise ValueError("Shared expert intermediate size must be divisible by shared_expert_tp_size")
+        if shared_local_tp:
+            _validate_shared_expert_mx_tp_shard(linears[2], group.world_size)
+        for projection, kind in zip(linears, (COLWISE_LINEAR, COLWISE_LINEAR, ROWWISE_LINEAR)):
+            shared_overrides[id(projection)] = (group, kind)
+    if shared_local_tp and not shared_overrides:
+        raise ValueError("shared_expert_tp_size > 1 requires a model with shared experts")
+    if shared_overrides and not shared_local_tp:
+        parallel_config.shared_expert_global_tp = True
+
     modules = {}
     module_stripped_to_names = {}
     for name, module in model._inner.named_modules():
@@ -1287,9 +1325,37 @@ def shard_model_by_tp(
         for stripped_name in matches:
             name = module_stripped_to_names[stripped_name]
             module = modules[name]
+            if id(module) in projection_overrides or id(module) in shared_overrides:
+                continue
             parallel_module = PARALLEL_MODULE_CLS[tp_config[0]](module, **tp_config[1])
             model._replace_module(name, parallel_module)
             report.add_replacement(name, type(module).__name__, type(parallel_module).__name__, {"pattern": pattern})
+
+    for name, module in modules.items():
+        if id(module) in projection_overrides:
+            group, heads = projection_overrides[id(module)]
+            parallel_module = PARALLEL_MODULE_CLS[COLWISE_LINEAR](
+                module, tp_group=group, global_tp_group=group, head_num=heads, gather_slice_data=False
+            )
+        elif id(module) in shared_overrides:
+            group, kind = shared_overrides[id(module)]
+            params = {"tp_group": group, "global_tp_group": group, "gather_slice_data": False}
+            if kind == ROWWISE_LINEAR:
+                params["reduce_output"] = False
+            parallel_module = PARALLEL_MODULE_CLS[kind](module, **params)
+        else:
+            continue
+        model._replace_module(name, parallel_module)
+        report.add_replacement(name, type(module).__name__, type(parallel_module).__name__, {"pattern": name})
+
+    if qkv_size > 1 and model.hf_config.model_type in ("kimi_k31", "kimi_k3"):
+        for module in model._inner.modules():
+            if getattr(module, "tensor_cast_qkv_iproj_group", None) is None:
+                continue
+            fused_projection = FusedKimiQKVProjection.from_projections((module.q_proj, module.k_proj, module.v_proj))
+            if fused_projection is None:
+                raise ValueError("Kimi QKV local TP requires compatible Q, K and V projection quantization")
+            object.__setattr__(module, "tensor_cast_fused_qkv_projection", fused_projection)
 
     _shard_model_visual_by_tp_helper(model)
     attach_patch_report(model, report)
@@ -1308,6 +1374,18 @@ def _find_dflash_wrapper(model: "ModelWrapperBase"):
             return node
         node = getattr(node, "_inner", None)
     return None
+
+
+def _validate_shared_expert_mx_tp_shard(down_proj, tp_size: int) -> None:
+    if not isinstance(down_proj, QuantLinearBase) or down_proj.quant_config.quant_type not in MX_QUANT_TYPES:
+        return
+    if tp_size <= 0:
+        raise ValueError("Shared expert down_proj local TP size must be positive")
+    if down_proj.in_features <= 0 or down_proj.in_features % tp_size:
+        raise ValueError("Shared expert down_proj K must be positive and divisible by the local TP size")
+    local_k = down_proj.in_features // tp_size
+    if down_proj.group_size <= 0 or local_k <= 0 or local_k % down_proj.group_size:
+        raise ValueError("Shared expert down_proj Local TP shards must align with MX weight groups")
 
 
 def _independent_bf16_head(head):
@@ -1508,7 +1586,10 @@ def shard_model_by_ep(model: "ModelWrapperBase") -> "ModelWrapperBase":
     dp_group = model.parallel_group_manager.dp_group
     tp_group = model.parallel_group_manager.tp_group
     moe_tp_group = model.parallel_group_manager.moe_tp_group
-    mlp_tp_group = model.parallel_group_manager.mlp_tp_group
+    shared_expert_tp_group = _get_shared_expert_tp_group(
+        model.model_config.parallel_config,
+        model.parallel_group_manager,
+    )
     routed_expert_global_tp_group = tp_group if model.model_config.parallel_config.has_ep() else moe_tp_group
     for name, module in model._inner.named_modules():
         if isinstance(module, MoELayer):
@@ -1518,10 +1599,11 @@ def shard_model_by_ep(model: "ModelWrapperBase") -> "ModelWrapperBase":
                     module,
                     dp_group,
                     routed_expert_global_tp_group,
-                    mlp_tp_group,
+                    shared_expert_tp_group,
                     ep_group,
                     model.num_external_shared_experts,
                     model.num_redundant_experts,
+                    shared_expert_local_tp=model.model_config.parallel_config.shared_expert_tp_size > 1,
                 ),
             )
     return model

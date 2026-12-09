@@ -318,7 +318,7 @@ usage: text_generate.py [-h]
                         [--o-proj-dp-size O_PROJ_DP_SIZE] [--mlp-tp-size MLP_TP_SIZE] [--mlp-dp-size MLP_DP_SIZE]
                         [--lmhead-tp-size LMHEAD_TP_SIZE] [--lmhead-dp-size LMHEAD_DP_SIZE]
                         [--moe-tp-size MOE_TP_SIZE] [--moe-dp-size MOE_DP_SIZE] [--word-embedding-tp {col,row}]
-                        [--enable-redundant-experts] [--enable-shared-expert-tp] [--enable-external-shared-experts]
+                        [--enable-redundant-experts] [--shared-expert-tp-size N] [--qkv-iproj-tp-size N] [--gproj-tp-size N] [--enable-external-shared-experts]
                         [--host-external-shared-experts] [--vision-tp-size VISION_TP_SIZE]
                         [--image-batch-size IMAGE_BATCH_SIZE] [--image-height IMAGE_HEIGHT]
                         [--image-width IMAGE_WIDTH]
@@ -385,7 +385,11 @@ The main parameters are as follows:
 | --moe-dp-size                        | Parallelism Options | Optional | Specifies the DP size for experts, overriding `--dp-size`.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
 | --word-embedding-tp                  | Parallelism Options | Optional | Enables tensor parallelism for word embeddings and specifies the parallel mode.<br>1. Type: Str.<br>2. Reference values: `col`, `row`.<br>3. Default: `None`, which means embedding TP is disabled. |
 | --enable-redundant-experts           | Parallelism Options | Optional | Enables the redundant expert configuration.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`.<br>4. When enabled alone, each device hosts one additional redundant expert.<br>5. When enabled together with `--enable-external-shared-experts`, the allocation logic is the same as for external shared experts. If the routing experts are already evenly distributed across devices and no redundant experts are needed to pad them, each device hosting routing experts hosts one additional redundant expert. |
-| --enable-shared-expert-tp            | Parallelism Options | Optional | Enables vLLM-style tensor parallelism for shared experts.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`.<br>4. Shared experts use dense MLP TP and defer the `down_proj` reduction. |
+| --shared-expert-tp-size | Parallelism Options | Optional | DP-axis local TP for shared experts. Default 1 uses global TP for in-device shared experts. Each size above 1 must divide DP and requires global TP, PP, PCP and DCP sizes of 1. |
+| --qkv-iproj-tp-size | Parallelism Options | Optional | DP-axis local TP for KDA Q/K/V and beta projections in Kimi K3.1 and GLM-5.3-Flash. Default 1 keeps the existing TP layout. Each size above 1 must divide DP and requires global TP, PP, PCP and DCP sizes of 1. |
+| --gproj-tp-size | Parallelism Options | Optional | DP-axis local TP for Kimi K3.1 KDA and DSA output gates. Default 1 keeps the existing TP layout. Each size above 1 must divide DP and requires global TP, PP, PCP and DCP sizes of 1. |
+
+Local TP collective shapes assume equal token counts across ranks in each group. Scenarios where some ranks are idle and token counts differ within a group are not currently modeled.
 | --enable-external-shared-experts     | Parallelism Options | Optional | Enables external shared experts.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`.<br>4. When enabled, devices are allocated between external shared experts and routing experts at a ratio of `1:top_k`. Redundant experts are used to pad the routing experts if needed.<br>5. For example, with `world_size=64`, `top_k=8`, and 256 routing experts, 8 devices host the external shared experts and the remaining 56 devices distribute the 256 routing experts: 32 devices host 5 routing experts each, and 24 devices host 4 routing experts and 1 redundant expert each. |
 | --host-external-shared-experts       | Parallelism Options | Optional | Specifies that the current device hosts the external shared experts.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`. |
 | --vision-tp-size                     | Parallelism Options | Optional | Specifies the tensor parallel size for the vision module.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1, which means the vision module is not sharded. |
@@ -399,6 +403,8 @@ The main parameters are as follows:
 | --analytic-calibration-profile       | Options | Optional | Specifies the SQLite profile used to calibrate the analytic model.<br>1. Type: Str.<br>2. Value range: SQLite file path.<br>3. Default: `None`.<br>4. Calibrates analytic latency without requiring profiling OP mapping. |
 | --analytic-calibration-stack         | Options | Optional | Specifies the actual software stack of a multi-stack analytic profile. A single-stack profile is selected automatically.<br>1. Type: Str.<br>2. Value range: software stack name.<br>3. Default: `None`, selected automatically. |
 | --export-empirical-metrics           | Options | Optional | Exports the M1-M5 metrics JSON for offline M6 calculation.<br>1. Type: Str.<br>2. Value range: JSON file path.<br>3. Default: `None`.<br>4. For development and debugging only. Requires `--performance-model profiling`. |
+
+Remove the old flag `--enable-shared-expert-tp` from existing commands. In-device shared experts use global TP by default. A separately configured dense MLP TP size applies only to dense FFNs.
 
 FP8, MXFP4 and MXFP8 linear quantization is validated using `DeviceProfile.mma_ops`: FP8 and MXFP8 require a finite, positive `DTYPE_FP8` peak rate; MXFP4 requires a finite, positive `DTYPE_FP4` peak rate. Built-in A5 profiles provide these rates. Custom and derived profiles only need the corresponding compute capability. MXFP8 uses fixed groups of 32 elements.
 
