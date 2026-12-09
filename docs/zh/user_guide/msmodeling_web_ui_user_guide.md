@@ -56,6 +56,8 @@ Modeling 是一个面向模型推理性能分析的仿真工具，核心能力�
 
 完整的环境搭建步骤（克隆仓库、创建虚拟环境、安装依赖、设置 `PYTHONPATH` 与 Hugging Face 访问）请参阅《[msModeling 安装指南](../install_guide/msmodeling_install_guide.md)》。
 
+> **注意**：Web UI 仅支持通过源码安装启动，不支持通过 whl 包安装启动。
+
 若已完成环境搭建，从仓库根目录启动 Web UI 一般无需额外配置。工具会读取模型配置，常见来源包括 Hugging Face、ModelScope 或本地模型目录；若网络无法访问 Hugging Face，可在 Web UI 的 `remote-source` 中选择 `modelscope`，或按安装指南设置 `HF_ENDPOINT` 镜像。
 
 ### 2.1 Web UI 额外依赖
