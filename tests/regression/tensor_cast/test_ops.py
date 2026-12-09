@@ -82,6 +82,37 @@ def test_register_and_get_op_estimator():
         _op_estimator_table[None][op_key] = original
 
 
+def test_get_op_estimator_falls_back_when_device_has_partial_registrations():
+    device_name = "_TEST_CUSTOM_DEVICE_FALLBACK"
+    op_a = object()
+    op_b = object()
+    op_unregistered = object()
+
+    try:
+
+        @register_op_estimator(op_a, device_name, True)
+        def _est_dev_a(op_invoke_info, device_profile):
+            return "dev_a"
+
+        @register_op_estimator(op_b, None, True)
+        def _est_generic_b(op_invoke_info, device_profile):
+            return "generic_b"
+
+        assert get_op_estimator(op_a, device_name) is _est_dev_a
+        assert get_op_estimator(op_b, device_name) is _est_generic_b
+        assert get_op_estimator(op_unregistered, device_name) is get_op_estimator(None, None)
+
+        @register_op_estimator(None, device_name, True)
+        def _est_dev_default(op_invoke_info, device_profile):
+            return "dev_default"
+
+        assert get_op_estimator(op_b, device_name) is _est_generic_b
+        assert get_op_estimator(op_unregistered, device_name) is _est_dev_default
+    finally:
+        _op_estimator_table.pop(device_name, None)
+        _op_estimator_table.get(None, {}).pop(op_b, None)
+
+
 def test_rms_norm_non_default_eps_path_consistency():
     module = _NonDefaultEpsRMSNormModule(eps=1e-6)
     hidden_states = torch.randn(2, 4, dtype=torch.float32)

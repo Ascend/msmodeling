@@ -60,11 +60,16 @@ def get_op_estimator(
 
 
 def _get_estimator_entry(op, device_name):
-    if device_name not in _op_estimator_table:
-        device_name = None
-    if op not in _op_estimator_table[device_name]:
-        op = None
-    return _op_estimator_table[device_name][op]
+    for dev_key, op_key in (
+        (device_name, op),
+        (None, op),
+        (device_name, None),
+        (None, None),
+    ):
+        device_table = _op_estimator_table.get(dev_key)
+        if device_table is not None and op_key in device_table:
+            return device_table[op_key]
+    raise KeyError(f"No op estimator registered for op={op} on device={device_name}")
 
 
 def estimate_op(info, device_profile, *, op_efficiency):
