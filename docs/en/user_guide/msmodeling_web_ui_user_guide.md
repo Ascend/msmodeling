@@ -56,6 +56,8 @@ The entry points most relevant to you in the repository are as follows:
 
 For the complete environment setup steps (cloning the repository, creating a virtual environment, installing dependencies, and configuring `PYTHONPATH` and Hugging Face access), see the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md).
 
+> **NOTE**: The Web UI supports installation and startup from source code only; installation and startup from a whl package are not supported.
+
 If the environment is already set up, starting the Web UI from the repository root generally requires no additional configuration. The tool reads model configurations, commonly from Hugging Face, ModelScope, or a local model directory. If Hugging Face is inaccessible from your network, you can select `modelscope` in the `remote-source` field of the Web UI, or configure the `HF_ENDPOINT` mirror as described in the installation guide.
 
 ### 2.1 Additional Web UI Dependencies
