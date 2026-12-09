@@ -1567,7 +1567,10 @@ def _stage_memory_breakdown_entry(result: Any, effective_peak_bytes: float = 0.0
         "layer_end": spec.layer_end,
         "weight_bytes": int(result.weight_size_bytes),
         "kv_cache_bytes": int(cache_stats.kv_cache_bytes),
+        "kv_cache_per_token_bytes": float(cache_stats.kv_cache_per_token_bytes),
         "indexer_cache_bytes": int(cache_stats.indexer_cache_bytes),
+        "indexer_cache_per_token_bytes": float(cache_stats.indexer_cache_per_token_bytes),
+        "fixed_cache_bytes": int(cache_stats.fixed_cache_bytes),
         "peak_bytes": int(max(runtime_peak, float(effective_peak_bytes))),
         "activation_bytes": int(result.activation_peak_bytes),
     }

@@ -1985,7 +1985,10 @@ def test_pipeline_result_carries_per_stage_memory_breakdown():
         "layer_end": stage_results[0].stage_spec.layer_end,
         "weight_bytes": 10,
         "kv_cache_bytes": 1,
+        "kv_cache_per_token_bytes": 1.0,
         "indexer_cache_bytes": 1,
+        "indexer_cache_per_token_bytes": 1.0,
+        "fixed_cache_bytes": 0,
         "peak_bytes": 100,
         "activation_bytes": 80,
     }
@@ -2054,6 +2057,7 @@ def test_model_runner_uses_pipeline_provided_activation_when_present():
     runner.model_weight_size_gb = 1.0
     runner.engram_host_resident_size_gb = 0.0
     runner.engram_host_resident_per_rank_gb = 0.0
+    runner.ple_ngram_host_resident_size_gb = 0.0
     runner.perf_models = [SimpleNamespace(name="constant")]
     pipeline_result = PipelineRunResult(
         logits=torch.empty(1, 4, 32, device="meta"),
@@ -2140,6 +2144,7 @@ def test_model_runner_builds_metrics_from_pipeline_result():
     runner.model_weight_size_gb = 1.0
     runner.engram_host_resident_size_gb = 8.0
     runner.engram_host_resident_per_rank_gb = 2.0
+    runner.ple_ngram_host_resident_size_gb = 0.0
     runner.perf_models = [SimpleNamespace(name="constant")]
     pipeline_result = PipelineRunResult(
         logits=torch.empty(1, 4, 32, device="meta"),

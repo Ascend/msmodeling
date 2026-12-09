@@ -184,10 +184,109 @@ class ModelRunner:
         engram_shard_size = max(int(getattr(all_rank_group, "world_size", 1)), 1)
         self.engram_host_resident_per_rank_gb = self.engram_host_resident_size_gb / engram_shard_size
 
+        self._apply_ple_ngram_budget_exclusion()
+
         logger.info("Initializing Sampler")
         self.sampler = Sampler()
         self._static_meta_forward = None
         logger.debug("Sampler initialized: %s", self.sampler)
+
+    def _pipeline_stage_pairs(self) -> List[tuple[int, torch.nn.Module]]:
+        """``(stage_id, stage)`` pairs in stage order; empty for non-PP models."""
+        stages = getattr(self.model, "stages", None)
+        if not stages:
+            return []
+        pairs = []
+        for index, stage in enumerate(stages):
+            stage_id = getattr(getattr(stage, "stage_spec", None), "stage_id", index)
+            pairs.append((stage_id, stage))
+        return pairs
+
+    def _apply_ple_ngram_budget_exclusion(self) -> None:
+        """Exclude host-resident PLE n-gram tables from the device weight budget.
+
+        The Qwen4-exp PLE n-gram embedding table is offloaded to host RAM at deployment
+        (``VLLM_PLE_CPU_OFFLOAD`` / checkpoint ``_no_placement_params``), so its bytes
+        must not count against the device weight budget. Detection is structural:
+        any ``Embedding`` module under a ``ple_embedding`` path. Models without such
+        modules keep a byte-identical budget.
+
+        Accounting mirrors ``weight_size``. Under pipeline parallelism every rank
+        materializes exactly one stage, so each stage's PLE bytes leave that stage's
+        weight *before* the cross-stage max is taken — mixing one stage's PLE into
+        another stage's weight would mis-state the per-rank budget when the heaviest
+        stage is not the PLE-holding one. ``ple_ngram_host_resident_size_gb`` reports
+        the per-rank maximum PLE residency, while the budget only drops by the amount
+        that per-rank maximum actually shrinks.
+        """
+        stage_pairs = self._pipeline_stage_pairs()
+        self._ple_ngram_stage_bytes = {
+            stage_id: self._ple_ngram_bytes_for_root(getattr(stage, "model", stage)) for stage_id, stage in stage_pairs
+        }
+        if self._ple_ngram_stage_bytes:
+            # Pipeline parallelism: per-stage exclusion before the cross-stage max.
+            self.ple_ngram_host_resident_size_gb = max(self._ple_ngram_stage_bytes.values()) / 1024**3
+            effective_stage_weight_bytes = max(
+                max(int(getattr(stage, "weight_size", 0)) - self._ple_ngram_stage_bytes.get(stage_id, 0), 0)
+                for stage_id, stage in stage_pairs
+            )
+            excluded_gb = max(self.model_weight_size_gb - effective_stage_weight_bytes / 1024**3, 0.0)
+        else:
+            self.ple_ngram_host_resident_size_gb = self._ple_ngram_bytes_for_root(self.model) / 1024**3
+            excluded_gb = self.ple_ngram_host_resident_size_gb
+            if excluded_gb > self.model_weight_size_gb:
+                logger.warning(
+                    "PLE n-gram host-resident size %.3f GB exceeds device weight budget %.3f GB; "
+                    "clamping the exclusion to keep the budget non-negative",
+                    self.ple_ngram_host_resident_size_gb,
+                    self.model_weight_size_gb,
+                )
+                excluded_gb = self.model_weight_size_gb
+        if excluded_gb > 0:
+            self.model_weight_size_gb -= excluded_gb
+            logger.info(
+                "PLE n-gram embedding offloaded to host memory: %.3f GB excluded from device weight budget",
+                excluded_gb,
+            )
+
+    def _ple_ngram_bytes_for_root(self, root: torch.nn.Module) -> int:
+        """PLE table bytes in one rank-local module tree, on the same accounting
+        as ``TransformerModel.weight_size``.
+
+        ``weight_size`` counts every represented copy of a merged layer:
+        ``get_represented_extra_weight_size`` adds ``(repeat_count - 1) x`` the
+        inner-layer bytes of each ``RegionMarkerWrapper``. A PLE table inside a
+        merged layer therefore occupies ``repeat_count`` budget entries, and the
+        exclusion must multiply by the enclosing wrapper's ``repeat_count``
+        instead of counting only the single physical table.
+        """
+        parents: dict[int, torch.nn.Module] = {}
+        for module in root.modules():
+            for child in module.children():
+                parents.setdefault(id(child), module)
+        total_bytes = 0
+        seen: set[int] = set()
+        for name, module in root.named_modules():
+            if "ple_embedding" not in name or type(module).__name__ != "Embedding":
+                continue
+            if id(module) in seen:
+                # RegionMarkerWrapper re-presents representative layers; the
+                # physical table is registered once, its represented copies are
+                # covered by the repeat_count multiplier below.
+                continue
+            seen.add(id(module))
+            weight = getattr(module, "weight", None)
+            if weight is None:
+                continue
+            repeat = 1
+            node = parents.get(id(module))
+            while node is not None:
+                ancestor_repeat = getattr(node, "repeat_count", None)
+                if isinstance(ancestor_repeat, int) and ancestor_repeat > repeat:
+                    repeat = ancestor_repeat
+                node = parents.get(id(node))
+            total_bytes += weight.numel() * weight.element_size() * repeat
+        return total_bytes
 
     def enable_static_meta_capture(self) -> bool:
         """Enable the validated static V4 serving path without changing model config.
@@ -903,6 +1002,7 @@ class ModelRunner:
             model_weight_size_gb=model_weight_size_gb,
             engram_host_resident_size_gb=self.engram_host_resident_size_gb,
             engram_host_resident_per_rank_gb=self.engram_host_resident_per_rank_gb,
+            ple_ngram_host_resident_size_gb=getattr(self, "ple_ngram_host_resident_size_gb", 0.0),
             host_to_device_bytes=host_to_device_bytes,
             host_to_device_time_s=host_to_device_time_s,
             multimodal_input_h2d_bytes=multimodal_input_h2d_bytes,
@@ -951,20 +1051,61 @@ class ModelRunner:
             if exec_time and exec_time > 0
         }
 
-        peak_memory_usage_gb = pipeline_result.peak_memory_usage_bytes / 1024**3
-        model_weight_size_gb = (
-            pipeline_result.model_weight_size_bytes / 1024**3
-            if pipeline_result.model_weight_size_bytes > 0
-            else self.model_weight_size_gb
-        )
-        kv_cache_bytes = pipeline_result.kv_cache_size_bytes
-        indexer_cache_bytes = pipeline_result.indexer_cache_size_bytes
+        # PLE n-gram tables are host-resident. The pipeline summary is the
+        # heaviest stage, which need not be the stage holding the PLE bytes,
+        # so the exclusion is applied per stage first: each breakdown entry
+        # drops only the PLE bytes its own stage hosts, and the summary
+        # peak/weight are then re-derived from the adjusted entries instead
+        # of mixing one stage's peak with another stage's PLE.
+        stage_ple_bytes = getattr(self, "_ple_ngram_stage_bytes", {})
+        stage_memory_breakdown = [dict(entry) for entry in pipeline_result.stage_memory_breakdown]
+        for entry in stage_memory_breakdown:
+            ple = stage_ple_bytes.get(entry.get("stage_id"), 0)
+            if ple:
+                entry["weight_bytes"] = max(int(entry.get("weight_bytes", 0)) - ple, 0)
+                entry["peak_bytes"] = max(int(entry.get("peak_bytes", 0)) - ple, 0)
+        if stage_memory_breakdown:
+            summary_entry = max(stage_memory_breakdown, key=lambda entry: entry.get("peak_bytes", 0))
+            peak_memory_usage_gb = summary_entry.get("peak_bytes", 0) / 1024**3
+            model_weight_size_gb = summary_entry.get("weight_bytes", 0) / 1024**3
+            # KV/indexer/activation must come from the same adjusted summary
+            # entry as peak/weight: once the exclusion moves the per-rank
+            # peak to a different stage, the pre-deduction summary stage's
+            # cache and activation numbers would no longer line up with
+            # peak_memory_usage_gb / device_memory_available_gb. The same
+            # holds for per-token cache and fixed cache: token-capacity
+            # estimates divide available memory by per-token bytes, so both
+            # sides must belong to the summary stage.
+            kv_cache_bytes = int(summary_entry.get("kv_cache_bytes", 0))
+            kv_cache_per_token_bytes = float(
+                summary_entry.get("kv_cache_per_token_bytes", pipeline_result.kv_cache_per_token_bytes)
+            )
+            indexer_cache_bytes = int(summary_entry.get("indexer_cache_bytes", 0))
+            indexer_cache_per_token_bytes = float(
+                summary_entry.get("indexer_cache_per_token_bytes", pipeline_result.indexer_cache_per_token_bytes)
+            )
+            fixed_cache_bytes = int(summary_entry.get("fixed_cache_bytes", pipeline_result.fixed_cache_bytes))
+            model_activation_size_gb = int(summary_entry.get("activation_bytes", 0)) / 1024**3
+        else:
+            # Degenerate pipeline result without per-stage entries: keep the
+            # pipeline aggregates untouched. Deducting the cross-stage max
+            # PLE here would mix one stage's bytes into another stage's
+            # summary; the init-time budget already applied the per-stage
+            # exclusion, so no further deduction is safe without stage data.
+            peak_memory_usage_gb = pipeline_result.peak_memory_usage_bytes / 1024**3
+            model_weight_size_gb = (
+                pipeline_result.model_weight_size_bytes / 1024**3
+                if pipeline_result.model_weight_size_bytes > 0
+                else self.model_weight_size_gb
+            )
+            kv_cache_bytes = pipeline_result.kv_cache_size_bytes
+            kv_cache_per_token_bytes = pipeline_result.kv_cache_per_token_bytes
+            indexer_cache_bytes = pipeline_result.indexer_cache_size_bytes
+            indexer_cache_per_token_bytes = pipeline_result.indexer_cache_per_token_bytes
+            fixed_cache_bytes = pipeline_result.fixed_cache_bytes
+            model_activation_size_gb = pipeline_result.model_activation_size_bytes / 1024**3
         kv_cache_size_gb = (kv_cache_bytes + indexer_cache_bytes) / 1024**3
-        kv_cache_per_token_gb = (
-            pipeline_result.kv_cache_per_token_bytes + pipeline_result.indexer_cache_per_token_bytes
-        ) / 1024**3
-        # The selected stage reports activation directly from its tracker.
-        model_activation_size_gb = pipeline_result.model_activation_size_bytes / 1024**3
+        kv_cache_per_token_gb = (kv_cache_per_token_bytes + indexer_cache_per_token_bytes) / 1024**3
         device_memory_available_gb = (
             self.total_device_memory_gb - peak_memory_usage_gb - self.user_input.reserved_memory_gb
         )
@@ -975,11 +1116,12 @@ class ModelRunner:
             model_weight_size_gb=model_weight_size_gb,
             engram_host_resident_size_gb=self.engram_host_resident_size_gb,
             engram_host_resident_per_rank_gb=self.engram_host_resident_per_rank_gb,
+            ple_ngram_host_resident_size_gb=getattr(self, "ple_ngram_host_resident_size_gb", 0.0),
             multimodal_input_h2d_bytes=multimodal_input_h2d_bytes,
             multimodal_input_h2d_time_s=multimodal_input_h2d_time_s,
             peak_memory_usage_gb=peak_memory_usage_gb,
             kv_cache_size_gb=kv_cache_size_gb,
-            fixed_cache_size_gb=pipeline_result.fixed_cache_bytes / 1024**3,
+            fixed_cache_size_gb=fixed_cache_bytes / 1024**3,
             kv_cache_per_token_gb=kv_cache_per_token_gb,
             indexer_cache_size_gb=indexer_cache_bytes / 1024**3,
             indexer_cache_per_token_gb=pipeline_result.indexer_cache_per_token_bytes / 1024**3,
@@ -995,7 +1137,7 @@ class ModelRunner:
             runtime_event_list=pipeline_result.runtime_event_list,
             perf_model_name=perf_model_name,
             stage_latency_breakdown=pipeline_result.stage_latency_breakdown,
-            stage_memory_breakdown=pipeline_result.stage_memory_breakdown,
+            stage_memory_breakdown=stage_memory_breakdown,
             pipeline_profile=pipeline_result.pipeline_profile,
             profiling_source_times_s=profiling_source_times_s or {},
             profiling_miss_reasons=profiling_miss_reasons or {},
@@ -1072,6 +1214,9 @@ class ModelRunnerMetrics:
     # Engram host-resident tables (DeepSeek V4.1 Flash, upstream).
     engram_host_resident_size_gb: float = 0.0
     engram_host_resident_per_rank_gb: float = 0.0
+    # PLE n-gram host-resident tables (Qwen4-exp), excluded from the device
+    # weight budget in ModelRunner.__init__.
+    ple_ngram_host_resident_size_gb: float = 0.0
     host_to_device_bytes: int = 0
     host_to_device_time_s: float = 0.0
     multimodal_input_h2d_bytes: int = 0
@@ -1134,6 +1279,8 @@ class ModelRunnerMetrics:
         if self.engram_host_resident_size_gb > 0:
             print(f"  Engram host-resident tables: {self.engram_host_resident_size_gb:.3f} GB")
             print(f"    Per-rank row shard: {self.engram_host_resident_per_rank_gb:.3f} GB")
+        if self.ple_ngram_host_resident_size_gb > 0:
+            print(f"  PLE n-gram host-resident tables: {self.ple_ngram_host_resident_size_gb:.3f} GB")
         if self.host_to_device_bytes > 0:
             print(f"  Host-to-device traffic: {self.host_to_device_bytes / 1024**2:.3f} MB")
             print(f"  Host-to-device time: {self.host_to_device_time_s * 1e3:.3f} ms")
@@ -1208,6 +1355,7 @@ class ModelRunnerMetrics:
             "memory_gb": {
                 "total_device": self.total_device_memory_gb,
                 "model_weight": self.model_weight_size_gb,
+                "ple_ngram_host_resident": self.ple_ngram_host_resident_size_gb,
                 "peak_usage": self.peak_memory_usage_gb,
                 "kv_cache": self.kv_cache_size_gb,
                 "kv_cache_per_token": self.kv_cache_per_token_gb,
