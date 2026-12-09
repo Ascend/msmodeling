@@ -195,7 +195,7 @@ If the current model or engine does not support prefix caching for this scenario
 
 | Parameter | Meaning and How to Modify It |
 |---|---|
-| total_devices | The total number of devices available for the final deployment. It is used to calculate the instance ratio and does not allocate specific device IDs. |
+| total_devices | The total device budget of the final deployment pool (it must fit at least one prefill instance plus one decode instance). It is used to calculate the instance ratio and does not allocate specific device IDs. |
 | prefill_devices_per_instance/decode_devices_per_instance | The number of devices used by each P/D instance. In this example, they correspond to `--tensor-parallel-size 4/2`. Set the total number of devices and these two parameters together. When all three are 0, only the theoretical ratio is calculated. |
 | use_full_device | When set to `true`, only combinations that use up exactly the total number of devices are recommended. When set to `false`, remaining devices are allowed. |
 | top_k | Controls the number of candidates retained in the phases and the number of fine-tuning rounds. The default value is 3. Setting it to 0 skips the fine-tuning in the P/D phases, but the optimal PSO result is still verified and the ratio is still calculated. When the device count constraint allows, an integer instance recommendation is still provided. |
@@ -206,6 +206,73 @@ If the current model or engine does not support prefix caching for this scenario
 | simulator_command_overrides | Modifies the vLLM startup configuration of the current phase, such as `port`, `model`, and `others`, without affecting the other phase. |
 | benchmark_command_overrides | Modifies the benchmark command configuration of the current phase, such as the input and output lengths in the example. |
 | phase_output_dir | The name of the P/D result directory, which is located in `output`. The default value is `pd_disagg`. |
+| machines / chips_per_node | Per-phase machine binding: embed the machine list directly in the phase as `[[pd_disagg.<phase>.machines]]` (the first machine acts as the master node, the rest are workers) together with the per-node device count `chips_per_node`; the optional `env` injects environment variables for that fleet. When `machines` is set, the phase must also use `engine = "multihost_infer"` — configuring one without the other fails at load time. Without `machines`, the phase stays in single-machine mode. Each phase independently decides whether to bind and which machines to bind; a bound phase runs its single-side search on its own machines. Binding both phases is recommended so the ratio conclusion reflects the full cross-machine deployment. |
+
+The topology flags (`--tensor-parallel-size` / `--data-parallel-size`) for a bound phase are resolved in the same order the launcher uses: a phase-level `simulator_command_overrides.others` wins when present (an empty string clears the shared value wholesale); next, the `TP` / `DP` environment variables in the phase `env`; when neither is set, the launcher defaults (tp=1, dp=machine count) would only start a half-empty fleet, so the preflight rejects the config and asks for explicit values. Both spellings (`--flag value` and `--flag=value`) are parsed exactly as the launcher passes them through.
+
+A bound machine fleet must satisfy all of the following topology constraints:
+
+- `tp × dp == machine count × chips_per_node`: the search unit occupies the entire bound fleet (`chips_per_node` is the NPU count per machine and binds whole machines — 8 for a full A2 node, 16 for a full A3 node);
+- `prefill_devices_per_instance` / `decode_devices_per_instance` for the current phase equals that product;
+- `dp` is divisible by the machine count, so every machine runs the same number of DP replicas.
+
+The cluster file is written to the run directory when each phase dispatches for the first time and represents the machine facts of that phase; it is not re-checked within the same run, and a changed `machines` list is rejected as a content mismatch on the next run (use a fresh run id instead).
+
+The following is a standalone, complete binding example. Do not merge it with the single-machine 16-device example above. P and D share the same two machines with 8 devices per node, `tp=4`, and `dp=4`; each instance therefore occupies 16 devices — for this homogeneous case, copy the `machines` list into the decode section; for heterogeneous searches, embed each phase's own machines and point the hosts at them. Note that `total_devices` is the budget of the final deployment pool — the example deploys one prefill instance plus one decode instance, 32 devices in total, which is not the 16-device capacity of a single bound fleet:
+
+```toml
+[pd_disagg]
+total_devices = 32
+prefill_devices_per_instance = 16
+decode_devices_per_instance = 16
+
+[pd_disagg.prefill]
+engine = "multihost_infer"
+chips_per_node = 8
+
+[[pd_disagg.prefill.machines]]
+host = "192.0.2.10"
+ssh_user = "optix"
+nic_name = "enp194s0f0"
+
+[[pd_disagg.prefill.machines]]
+host = "192.0.2.11"
+ssh_user = "optix"
+
+[pd_disagg.prefill.simulator_command_overrides]
+port = "8001"
+others = "--tensor-parallel-size 4 --data-parallel-size 4"
+# After the cluster is bound, the benchmark automatically targets this phase's
+# service (the fleet's first node and port), so no benchmark address is needed.
+# To set it explicitly, uncomment the following (explicit values win):
+# [pd_disagg.prefill.benchmark_command_overrides]
+# host = "192.0.2.10"
+# port = "8001"
+
+[pd_disagg.decode]
+engine = "multihost_infer"
+chips_per_node = 8
+
+[[pd_disagg.decode.machines]]
+host = "192.0.2.10"
+ssh_user = "optix"
+nic_name = "enp194s0f0"
+
+[[pd_disagg.decode.machines]]
+host = "192.0.2.11"
+ssh_user = "optix"
+
+[pd_disagg.decode.simulator_command_overrides]
+port = "8002"
+others = "--tensor-parallel-size 4 --data-parallel-size 4"
+# The benchmark follows this phase's service automatically; the explicit form
+# is the same as the prefill one above:
+# [pd_disagg.decode.benchmark_command_overrides]
+# host = "192.0.2.10"
+# port = "8002"
+```
+
+Replace the addresses and the non-root SSH user with your actual values. This single configuration file is all you maintain: before each bound phase is dispatched, the tool renders the machines bound by that phase into the launcher configuration inside the current run directory (`cluster_prefill.toml` / `cluster_decode.toml`), so no hand-written cluster files are needed and the run directory archives exactly the machines the search used. The benchmark target is aligned automatically too: a cluster-bound phase benchmarks against its own service endpoint (the fleet's first node and the port after phase overrides), while an explicit `host` / `port` in `benchmark_command_overrides` wins. The first machine in `machines` acts as the master node and the rest are workers. `nic_name` is optional; when unset, the launcher detects it automatically before optimization starts. `ssh_port` defaults to `22`, and containerized nodes may set `docker_container_id`. The bound machines are used for the single-side searches only: the complete-service stage still deploys from the hand-written node pool in the `[vllm_pd]` configuration (`[[vllm_pd.nodes]]`), exactly as in single-machine mode.
 
 A phase-level override of `others` replaces the entire string. If the common configuration still contains necessary startup parameters such as quantization, keep them in the `others` of both phases as well.
 

@@ -116,7 +116,7 @@ Decode 的两轮请求需要一致，所以示例在 **benchmark 命令**中设�
 
 | 参数 | 含义与修改方法 |
 |---|---|
-| `total_devices` | 最终部署可使用的总卡数，用于实例配比计算，不负责分配具体卡号。 |
+| `total_devices` | 最终部署池的总卡数（需容纳至少一个 P 实例与一个 D 实例的卡数之和），用于实例配比计算，不负责分配具体卡号。 |
 | `prefill_devices_per_instance` / `decode_devices_per_instance` | 每个 P/D 实例使用的卡数。本例分别与 `--tensor-parallel-size 4/2` 对应；总卡数和这两项应同时设置。三项均为 `0` 时只计算理论配比。 |
 | `use_full_device` | `true` 时只推荐恰好用满总卡数的组合；`false` 时允许剩余设备。 |
 | `top_k` | 控制阶段候选保留与微调数量，默认 `3`。设为 `0` 可跳过 P/D 阶段内的微调，仍会验证 PSO 最优结果并计算配比；卡数约束允许时仍有整数实例推荐。 |
@@ -127,6 +127,73 @@ Decode 的两轮请求需要一致，所以示例在 **benchmark 命令**中设�
 | `simulator_command_overrides` | 修改当前阶段的 vLLM 启动配置，如 `port`、`model`、`others`，不影响另一个阶段。 |
 | `benchmark_command_overrides` | 修改当前阶段的压测命令配置，如示例中的输入输出长度。 |
 | `phase_output_dir` | P/D 结果目录名，位于 `output` 下，默认 `pd_disagg`。 |
+| `machines` / `chips_per_node` | 阶段级多机绑定：阶段内直接内嵌 `[[pd_disagg.<phase>.machines]]` 机器列表（首台为主节点，其余为工作节点）与每节点卡数 `chips_per_node`，可选 `env` 为绑定的机器组注入环境变量。配置 `machines` 时必须将当前阶段的 `engine` 设为 `multihost_infer`，两者缺一即报错；不配置则保持单机模式。两个阶段各自独立决定绑定或不绑定、绑哪些机器；绑定的阶段在其机器上执行单侧搜索，建议两个阶段都绑定，使配比结论反映完整的跨机部署形态。 |
+
+拓扑参数（`--tensor-parallel-size` / `--data-parallel-size`）取自合并后的启动命令：阶段 `simulator_command_overrides.others` 显式配置时优先（写空串即整体清空共享值），未配置时继承全局 `[vllm.command].others`。两种拼写（`--flag 值` / `--flag=值`）都按启动时的透传语义解析。
+
+绑定阶段的拓扑参数（`--tensor-parallel-size` / `--data-parallel-size`）解析顺序与启动器一致：阶段 `simulator_command_overrides.others` 里的显式配置优先，其次是阶段 `env` 中的 `TP` / `DP` 环境变量；两者都未配置时，启动器缺省（tp=1、dp=机器数）只会起半空集群，预检直接拒绝并提示补全。
+
+阶段绑定的机器组必须同时满足以下拓扑约束：
+
+- `tp × dp == 机器数 × chips_per_node`，搜索单元占满该绑定机器组（`chips_per_node` 为每台机器的 NPU 数，按整机绑定——A2 整机为 8、A3 整机为 16）；
+- 当前阶段的 `prefill_devices_per_instance` / `decode_devices_per_instance` 等于上述乘积；
+- `dp` 必须能被机器数整除，使每台机器承担相同数量的 DP 副本。
+
+绑定契约：集群文件在各阶段首次派发时写入本次运行目录，代表该阶段的机器事实；同一次运行内不再重新预检，`machines` 的变更会在重跑时因内容不一致直接报错（要求换新的 run id）。
+
+下面是一组独立、完整的绑定配置示例，不与上文的单机 16 卡示例叠加。P、D 共用同一套 2 节点、每节点 8 卡的机器，`tp=4`、`dp=4`，每个实例占 16 卡——同构场景把 `machines` 列表在 decode 段复制一份即可；异构场景各阶段内嵌自己的机器，把 host 换成各自机器就行。注意 `total_devices` 是最终部署池的总预算——示例部署为 1 个 P 实例 + 1 个 D 实例，合计 32 卡，不等于单个绑定机器组的 16 卡容量：
+
+```toml
+[pd_disagg]
+total_devices = 32
+prefill_devices_per_instance = 16
+decode_devices_per_instance = 16
+
+[pd_disagg.prefill]
+engine = "multihost_infer"
+chips_per_node = 8
+
+[[pd_disagg.prefill.machines]]
+host = "192.0.2.10"
+ssh_user = "optix"
+nic_name = "enp194s0f0"
+
+[[pd_disagg.prefill.machines]]
+host = "192.0.2.11"
+ssh_user = "optix"
+
+[pd_disagg.prefill.simulator_command_overrides]
+port = "8001"
+others = "--tensor-parallel-size 4 --data-parallel-size 4"
+# 绑定集群后压测自动打到本阶段服务的首节点与端口，无需再配 benchmark 地址；
+# 如需显式指定，取消注释（显式配置优先于自动绑定）：
+# [pd_disagg.prefill.benchmark_command_overrides]
+# host = "192.0.2.10"
+# port = "8001"
+
+[pd_disagg.decode]
+engine = "multihost_infer"
+chips_per_node = 8
+
+[[pd_disagg.decode.machines]]
+host = "192.0.2.10"
+ssh_user = "optix"
+nic_name = "enp194s0f0"
+
+[[pd_disagg.decode.machines]]
+host = "192.0.2.11"
+ssh_user = "optix"
+
+[pd_disagg.decode.simulator_command_overrides]
+port = "8002"
+others = "--tensor-parallel-size 4 --data-parallel-size 4"
+# 压测自动跟随本阶段服务的首节点与端口；如需显式指定，写法与 prefill 一致：
+# [pd_disagg.decode.benchmark_command_overrides]
+# host = "192.0.2.10"
+# port = "8002"
+```
+
+替换为实际地址和非 root SSH 用户即可，全程只需这一个配置文件：每个绑定阶段派发前，工具会把该阶段绑定的机器自动生成为启动器配置写入本次运行目录（`cluster_prefill.toml` / `cluster_decode.toml`），无需手工维护集群文件，运行目录同时留档了本次搜索实际使用的机器。压测目标同样自动对齐：绑定集群的阶段，压测会打到该阶段服务的首节点与端口（来自阶段 `simulator_command_overrides` 覆盖后的端口），`benchmark_command_overrides` 里显式配置的 `host` / `port` 优先。`machines` 第一台机器作为主节点，其余作为工作节点；`nic_name` 可缺省，缺省时由 launcher 在寻优开始前自动探测；`ssh_port` 默认 `22`，容器化节点可填 `docker_container_id`。绑定的机器仅用于单侧搜索：完整服务阶段的部署仍使用 `[vllm_pd]` 配置中手写的节点池（`[[vllm_pd.nodes]]`），与单机模式一致。
 
 `others` 的阶段覆盖会替换整个字符串。如果公共配置中还有量化等必要启动参数，应在两个阶段的 `others` 中一并保留。
 

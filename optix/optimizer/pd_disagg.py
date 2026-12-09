@@ -24,7 +24,8 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
+from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -39,6 +40,12 @@ from ..config.config import (
 from ..io_utils import open_file
 from .errors import PdDisaggError
 from .outcome import OptimizationResult
+from .pd_cluster import (
+    build_cluster_binding_record,
+    ensure_cluster_file_matches,
+    prepare_cluster_file,
+    validate_cluster_topology,
+)
 from .pd_common import DECODE_PHASE, PHASES, PREFILL_PHASE, PhaseResult, benchmark_load_field_names, write_json
 from .pd_results import load_search_results, phase_search_context, search_run_directory
 
@@ -62,6 +69,8 @@ class PhaseRunner(Protocol):
         phase_name: str,
         phase_config: PdDisaggPhaseConfig,
         phase_output_dir: Path,
+        *,
+        cluster_file: Path | None = None,
     ) -> tuple[OptimizationResult, Path]: ...
 
 
@@ -470,6 +479,87 @@ class OptixPhaseRunner:
         )
 
     @staticmethod
+    def _bind_benchmark_endpoint(
+        benchmark: Any, simulator: Any, phase_config: PdDisaggPhaseConfig
+    ) -> Callable[[], None] | None:
+        """Aim the benchmark at the simulator's endpoint, returning the undo action for the caller's finally block or None."""
+        raw_url = str(getattr(simulator, "base_url", "") or "")
+        node = getattr(getattr(getattr(simulator, "remote_executor", None), "config", None), "node", None)
+        node_host = getattr(node, "host", None)
+        if node_host and ":" in node_host and not node_host.startswith("["):
+            raw_url = raw_url.replace(f"http://{node_host}:", f"http://[{node_host}]:", 1)
+        try:
+            parsed = urlparse(raw_url)
+            port = parsed.port
+        except ValueError as error:
+            raise PdDisaggError(f"PD benchmark bind cannot parse endpoint {raw_url!r}: {error}") from error
+        if not parsed.hostname:
+            return None
+        bind = getattr(benchmark, "bind_service_endpoint", None)
+        if callable(bind):
+            # Plugins that own their endpoint config (aisbench_auto rewrites its tool script)
+            # bind through this hook instead of command host/port fields. Explicit
+            # benchmark_command_overrides do not apply here: such plugins have no host/port
+            # fields to receive them, so skipping the bind would leave the target undefined.
+            restore = getattr(benchmark, "restore_service_endpoint", None)
+            if restore is None:
+                raise PdDisaggError(
+                    f"benchmark plugin {type(benchmark).__name__} implements bind_service_endpoint "
+                    "without restore_service_endpoint, so a bound phase could not put the original "
+                    "endpoint config back after the search"
+                )
+            command = getattr(getattr(simulator, "config", None), "command", None)
+            model = getattr(command, "served_model_name", "") or getattr(command, "model", "")
+            bind(host=parsed.hostname, port=port, model=model)
+            return restore
+        command = getattr(getattr(benchmark, "config", None), "command", None)
+        if command is None or not hasattr(command, "host") or not hasattr(command, "port"):
+            raise PdDisaggError(
+                f"benchmark plugin {type(benchmark).__name__} has neither command host/port fields nor "
+                "bind_service_endpoint support, so its target endpoint would silently stay on whatever "
+                "service the plugin was previously configured with"
+            )
+        overrides = phase_config.benchmark_command_overrides
+        if "host" in overrides and "port" in overrides:
+            return None
+        # The benchmark may still share the global Settings object when the user set no
+        # benchmark_command_overrides; copy before writing so one phase cannot alter the next.
+        original = benchmark.config
+        benchmark.config = deepcopy(original)
+        command = benchmark.config.command
+        if "host" not in overrides and parsed.hostname:
+            command.host = parsed.hostname
+        if "port" not in overrides and port:
+            command.port = str(port)
+        # The plugin caches the rendered argv at construction time; re-render it, the same
+        # way _apply_command_overrides does, so the binding actually reaches the run.
+        update_command = getattr(benchmark, "update_command", None)
+        if callable(update_command):
+            update_command()
+
+        def put_back() -> None:
+            benchmark.config = original
+            if callable(update_command):
+                update_command()
+
+        return put_back
+
+    @staticmethod
+    def _restore_benchmark_endpoint(restore: Callable[[], None] | None, phase_name: str) -> None:
+        """Run the bind's undo action exactly once, logging instead of raising so it cannot mask the search error."""
+        if restore is None:
+            return
+        try:
+            restore()
+        except Exception as error:
+            logger.warning(
+                "PD phase '{}': failed to restore the benchmark endpoint config: {}: {}",
+                phase_name,
+                type(error).__name__,
+                error,
+            )
+
+    @staticmethod
     def _set_data_fields(plugin: Any, fields: tuple[Any, ...]) -> None:
         config = getattr(plugin, "config", None)
         configured_fields = getattr(config, "target_field", None)
@@ -526,6 +616,8 @@ class OptixPhaseRunner:
         phase_name: str,
         phase_config: PdDisaggPhaseConfig,
         phase_output_dir: Path,
+        *,
+        cluster_file: Path | None = None,
     ) -> tuple[OptimizationResult, Path]:
         if not self.settings.manage_simulator_lifecycle:
             raise PdDisaggError(
@@ -534,10 +626,13 @@ class OptixPhaseRunner:
         from .experience_fine_tunning import FineTune
 
         simulator_cls, benchmark_cls = self._resolve_and_validate_plugins(phase_name, phase_config)
+        # None keeps the plugin default (single-machine local launch).
         simulator = simulator_cls(
             bak_path=self.bak_path,
             runtime_ctx=self.runtime_ctx,
             deploy_env=self.deploy_env,
+            config=None,
+            **({"cluster_config_path": str(cluster_file)} if cluster_file else {}),
         )
         benchmark = benchmark_cls(
             bak_path=self.bak_path,
@@ -547,16 +642,27 @@ class OptixPhaseRunner:
         self._apply_simulator_command_overrides(simulator, phase_name, phase_config)
         self._configure_phase_hook(simulator, phase_name, phase_config)
         self._apply_benchmark_command_overrides(benchmark, phase_name, phase_config)
-        self._configure_phase_hook(benchmark, phase_name, phase_config)
-        target_fields = self._resolve_target_fields(simulator, benchmark, phase_config)
-        if not target_fields:
-            raise PdDisaggError(f"PD phase '{phase_name}' has no optimization fields")
-        if self.top_k > 0 and phase_config.fine_tune_mode == "pd_disaggregation":
-            try:
-                FineTune.validate_pd_disaggregation_fields(target_fields)
-            except ValueError as error:
-                raise PdDisaggError(f"PD phase '{phase_name}' has invalid fine-tune fields: {error}") from error
-        return self.optimize_phase(phase_config, phase_output_dir, simulator, benchmark, target_fields)
+        restore_endpoint: Callable[[], None] | None = None
+        try:
+            if cluster_file:
+                # The service endpoint lives on the bound fleet's first node; keep the
+                # benchmark aimed at it unless the user pinned host/port explicitly.
+                restore_endpoint = self._bind_benchmark_endpoint(benchmark, simulator, phase_config)
+            self._configure_phase_hook(benchmark, phase_name, phase_config)
+            target_fields = self._resolve_target_fields(simulator, benchmark, phase_config)
+            if not target_fields:
+                raise PdDisaggError(f"PD phase '{phase_name}' has no optimization fields")
+            if self.top_k > 0 and phase_config.fine_tune_mode == "pd_disaggregation":
+                try:
+                    FineTune.validate_pd_disaggregation_fields(target_fields)
+                except ValueError as error:
+                    raise PdDisaggError(f"PD phase '{phase_name}' has invalid fine-tune fields: {error}") from error
+            return self.optimize_phase(phase_config, phase_output_dir, simulator, benchmark, target_fields)
+        finally:
+            # Plugins that rewrite their own endpoint config get the original bytes back
+            # no matter how the search ended — including validation failures before the
+            # search starts — mirroring pd_full_service's cleanup.
+            self._restore_benchmark_endpoint(restore_endpoint, phase_name)
 
     def optimize_phase(
         self,
@@ -678,6 +784,39 @@ class PdDisaggOrchestrator:
         summary["best_params"] = result.best_params
         return summary
 
+    def _collect_cluster_bindings(self) -> dict[str, dict[str, Any]]:
+        """Validate each bound phase's cluster topology and assemble its provenance record.
+
+        Orchestrator-level preflight for cluster bindings: business iteration and per-instance
+        dispatch stay here, so :mod:`pd_cluster` remains a single-phase, business-agnostic domain
+        library. Runs on the orchestrator's direct call path, so bindings are always validated
+        before they are recorded, regardless of whether the phase runner exposes ``preflight``.
+        """
+        shared_others = self.settings.vllm.command.others
+        bindings: dict[str, dict[str, Any]] = {}
+        for phase_name in PHASES:
+            phase = getattr(self.config, phase_name)
+            if not phase.machines:
+                continue
+            per_instance = (
+                self.config.prefill_devices_per_instance
+                if phase_name == PREFILL_PHASE
+                else self.config.decode_devices_per_instance
+            )
+            topology = validate_cluster_topology(phase_name, phase, per_instance, shared_others)
+            bindings[phase_name] = build_cluster_binding_record(phase_name, phase, self.run_dir)
+            logger.info(
+                "PD phase '{}' bound to {} node(s) x {} chips, tp={}, dp={}, dp-size-local={}, per-instance devices={}",
+                phase_name,
+                phase.node_count,
+                phase.chips_per_node,
+                topology.tp,
+                topology.dp,
+                topology.dp_size_local,
+                per_instance or phase.capacity,
+            )
+        return bindings
+
     def _run_phase(self, phase_name: str) -> PhaseResult:
         phase_dir = self.run_dir.joinpath(phase_name)
         phase_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
@@ -685,7 +824,9 @@ class PdDisaggOrchestrator:
             phase_name,
             self._phase_config(phase_name),
             phase_dir,
+            cluster_file=prepare_cluster_file(self.config, self.run_dir, phase_name),
         )
+        ensure_cluster_file_matches(self.config, phase_name, self.run_dir)
         qps, qps_source = calculate_phase_qps(
             phase_name,
             self._phase_config(phase_name),
@@ -769,6 +910,8 @@ class PdDisaggOrchestrator:
                 preflight = getattr(self.phase_runner, "preflight", None)
                 if callable(preflight):
                     preflight(self.config)
+                summary["cluster_bindings"] = self._collect_cluster_bindings()
+                write_json(self.summary_path, summary)
                 for phase_name in (PREFILL_PHASE, DECODE_PHASE):
                     current_phase = phase_name
                     summary[phase_name] = {"status": "running"}

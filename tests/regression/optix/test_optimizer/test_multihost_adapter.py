@@ -239,6 +239,15 @@ nic_name="eth0"
             os.close(sim.run_log_fp)
 
 
+def test_simulator_base_url_brackets_ipv6_hosts(monkeypatch):
+    plugin = _load_plugin(monkeypatch, "simulator.py")
+    simulator = plugin.MultiHostSimulator.__new__(plugin.MultiHostSimulator)
+    simulator.config = SimpleNamespace(command=SimpleNamespace(port=8001))
+    simulator.remote_executor = SimpleNamespace(config=SimpleNamespace(node=SimpleNamespace(host="2001:db8::10")))
+
+    assert simulator.base_url == "http://[2001:db8::10]:8001/health"
+
+
 def test_multihost_env_service_field_remains_unsupported():
     from types import SimpleNamespace
     from optix.optimizer.multihost_adapter import prepare_multihost_fields
@@ -249,3 +258,89 @@ def test_multihost_env_service_field_remains_unsupported():
     env_field = field("GPU_MEMORY_UTILIZATION", 0.9, "env")
     with pytest.raises(ValueError, match="config_position=run"):
         prepare_multihost_fields(simulator, [env_field])
+
+
+def test_extract_param_value_reads_both_flag_spellings(monkeypatch):
+    builder = _load_plugin(monkeypatch, "build_shell_scripts.py")
+    extract = builder.extract_param_value
+    # The launcher resolves '--flag value' and '--flag=value' alike, mirroring vLLM's
+    # argparse and the optimizer's topology preflight, so one args string yields the
+    # same topology on both sides.
+    assert extract("--seed 1 --tensor-parallel-size 4", "--tensor-parallel-size") == "4"
+    assert extract("--data-parallel-size 2", "--data-parallel-size") == "2"
+    assert extract("--tensor-parallel-size=4 --seed 1", "--tensor-parallel-size") == "4"
+    assert extract("--data-parallel-size=2", "--data-parallel-size") == "2"
+    assert extract("--seed 1", "--tensor-parallel-size") is None
+    assert extract("--tensor-parallel-size", "--tensor-parallel-size") is None
+    assert extract("--tensor-parallel-size=", "--tensor-parallel-size") is None
+    # A longer flag sharing the prefix must not be mistaken for the shorter one.
+    assert extract("--data-parallel-size-local 2", "--data-parallel-size") is None
+    assert extract("--data-parallel-size-local=2", "--data-parallel-size") is None
+
+
+def test_launcher_and_preflight_resolve_topology_flags_alike(monkeypatch):
+    builder = _load_plugin(monkeypatch, "build_shell_scripts.py")
+    extract = builder.extract_param_value
+    from optix.optimizer.pd_cluster import _extract_flag_value
+
+    samples = (
+        "--tensor-parallel-size 4 --data-parallel-size 8",
+        "--tensor-parallel-size=4 --data-parallel-size=8",
+        "--seed 1 --tensor-parallel-size 4 --data-parallel-size=8 --seed 2",
+        "--tensor-parallel-size= --data-parallel-size 8",
+    )
+    for others in samples:
+        for flag in ("--tensor-parallel-size", "--data-parallel-size"):
+            assert extract(others, flag) == _extract_flag_value(others, flag), (others, flag)
+
+
+def test_cluster_rendering_round_trips_through_the_plugin_loader(tmp_path, monkeypatch):
+    plugin = _load_plugin(monkeypatch, "cluster_config.py")
+    import tomllib
+    from dataclasses import fields as dataclass_fields
+
+    from optix.config.config import ClusterMachine, PdDisaggPhaseConfig
+    from optix.optimizer.pd_cluster import write_cluster_file
+
+    cluster = PdDisaggPhaseConfig(
+        engine="multihost_infer",
+        chips_per_node=8,
+        machines=[
+            ClusterMachine(host="192.0.2.10", ssh_user="optix", nic_name="enp194s0f0"),
+            ClusterMachine(host="192.0.2.11", ssh_user="optix", ssh_port=2222, docker_container_id="npu-0"),
+        ],
+        env={"HCCL_WHITELIST_FILE": "/etc/hccld.json"},
+    )
+
+    path = write_cluster_file(cluster, "prefill", tmp_path)
+    parsed = plugin.Config.from_file(str(path))
+
+    assert parsed.node.host == "192.0.2.10" and parsed.node.nic_name == "enp194s0f0" and parsed.node.ssh_port == 22
+    assert [worker.host for worker in parsed.workers] == ["192.0.2.11"]
+    assert parsed.workers[0].ssh_port == 2222 and parsed.workers[0].docker_container_id == "npu-0"
+    assert parsed.chips_per_node == 8 and parsed.env == {"HCCL_WHITELIST_FILE": "/etc/hccld.json"}
+
+    # Degenerate single-machine cluster: node only; the plugin must parse and launch it like any topology.
+    solo = PdDisaggPhaseConfig(
+        engine="multihost_infer",
+        chips_per_node=16,
+        machines=[ClusterMachine(host="192.0.2.20", ssh_user="optix")],
+    )
+    solo_parsed = plugin.Config.from_file(str(write_cluster_file(solo, "decode", tmp_path)))
+
+    assert solo_parsed.node.host == "192.0.2.20" and solo_parsed.node.nic_name is None and solo_parsed.workers == []
+    assert solo_parsed.chips_per_node == 16
+
+    # Schema-drift locks: a renamed/added plugin node field fails here until ClusterMachine
+    # mirrors it; the renderer never emits a key the plugin dataclasses do not know.
+    node_fields = {field.name for field in dataclass_fields(plugin.NodeConfig)}
+    assert node_fields <= set(ClusterMachine.model_fields)
+    rendered = tomllib.loads(path.read_text(encoding="utf-8"))
+    machine_keys = {
+        key for machine in [*rendered["vllm_mix"]["node"], *rendered["vllm_mix"]["workers"]] for key in machine
+    }
+    assert machine_keys <= node_fields
+    config_fields = {field.name for field in dataclass_fields(plugin.Config)}
+    assert set(rendered["vllm_mix"]) <= config_fields
+    # 'vllm_mix' itself is hardcoded in Config.from_file, not a dataclass field.
+    assert set(rendered) <= config_fields | {"vllm_mix"}

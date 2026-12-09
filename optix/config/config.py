@@ -17,6 +17,7 @@
 import bisect
 import json
 import os
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from enum import Enum
@@ -50,6 +51,7 @@ from .base_config import (
     ServiceType,
     ms_serviceparam_optimizer_config_path,
 )
+from .constant import MULTIHOST_INFER_ENGINE
 
 CUSTOM_OUTPUT = base_config.CUSTOM_OUTPUT
 MODEL_EVAL_STATE_CONFIG_PATH = base_config.MODEL_EVAL_STATE_CONFIG_PATH
@@ -1049,6 +1051,36 @@ class DeployConfig(BaseModel):
     path_prefix: Optional[str] = None
 
 
+_NODE_TOKEN = re.compile(r"[A-Za-z0-9._:/-]+")
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class ClusterMachine(BaseModel):
+    """One machine of a search cluster, mirroring the multihost launcher's node fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: str
+    ssh_user: str
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    docker_container_id: Optional[str] = Field(default=None)
+    nic_name: Optional[str] = Field(default=None)
+
+    @field_validator("host", "ssh_user", "docker_container_id", "nic_name")
+    @classmethod
+    def validate_node_tokens(cls, value: Optional[str]) -> Optional[str]:
+        """These values are rendered into the launcher's shell scripts (inside double quotes,
+        where ``$`` and backticks would still expand) and into TOML, so anything outside the
+        host/container/nic-safe charset is rejected outright.
+        """
+        if value is None:
+            return value
+        value = value.strip()
+        if not value or not _NODE_TOKEN.fullmatch(value):
+            raise ValueError("node fields must be plain host/user/container/nic tokens ([A-Za-z0-9._:/-])")
+        return value
+
+
 class PdDisaggPhaseConfig(BaseModel):
     """Configuration shared by one PD disaggregation tuning phase.
 
@@ -1074,6 +1106,49 @@ class PdDisaggPhaseConfig(BaseModel):
     fine_tune_mode: Literal["pd_mixed", "pd_disaggregation"] = "pd_mixed"
     concurrency_field: str = "CONCURRENCY"
     benchmark_run_count: int = Field(default=1, ge=1)
+    machines: list[ClusterMachine] = Field(default_factory=list)
+    chips_per_node: Optional[int] = Field(default=None, ge=1)
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("env")
+    @classmethod
+    def validate_cluster_env(cls, value: dict[str, str]) -> dict[str, str]:
+        """Launcher renders keys into unquoted ``export`` names, so keys must be shell identifiers."""
+        for key, env_value in value.items():
+            if not _ENV_KEY.fullmatch(key):
+                raise ValueError(
+                    f"env key {key!r} must be a shell identifier [A-Za-z_][A-Za-z0-9_]*; "
+                    "it is rendered into an unquoted export name"
+                )
+            if "\n" in env_value or "\r" in env_value:
+                raise ValueError(f"env value {key!r} must not contain line breaks")
+        return value
+
+    @property
+    def node_count(self) -> int:
+        """Number of bound machines; the launcher sees exactly this many nodes."""
+        return len(self.machines)
+
+    @property
+    def capacity(self) -> int:
+        """Total chips of the bound machines (node_count x chips_per_node)."""
+        return len(self.machines) * (self.chips_per_node or 0)
+
+    @model_validator(mode="after")
+    def validate_cluster_engine_pairing(self):
+        # Either half alone is silently broken (machines without the multihost engine are ignored;
+        # the engine without machines cannot launch), so constructing this config either way fails
+        # at load time. Bound machines also require an explicit chips_per_node.
+        bound = bool(self.machines)
+        if bound != (self.engine == MULTIHOST_INFER_ENGINE):
+            if bound:
+                detail = f"machines pair only with engine='{MULTIHOST_INFER_ENGINE}'"
+            else:
+                detail = f"engine='{MULTIHOST_INFER_ENGINE}' requires machines"
+            raise ValueError(f"PD phase machines and engine must be configured together: {detail}")
+        if bound and self.chips_per_node is None:
+            raise ValueError("PD phase bound machines require chips_per_node")
+        return self
 
     @field_validator("engine", "benchmark_policy", "concurrency_field")
     @classmethod
@@ -1143,6 +1218,13 @@ class PdFullServiceConfig(PdDisaggPhaseConfig):
     decode_additional_config: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
+    def validate_cluster_engine_pairing(self):
+        # full_service deploys the [vllm_pd] node pool; its engine is Literal["vllm_pd"], so no override applies.
+        if self.machines:
+            raise ValueError("full_service deploys from the [vllm_pd] nodes and does not bind search machines")
+        return self
+
+    @model_validator(mode="after")
     def validate_load_fields(self):
         if not self.enabled:
             return self
@@ -1208,8 +1290,13 @@ class PdDisaggConfig(BaseModel):
             )
         if self.full_service is not None and self.full_service.enabled and not all(device_fields):
             raise ValueError("full_service requires total_devices and both devices_per_instance values")
-        if self.prefill.engine != "vllm" or self.decode.engine != "vllm":
-            raise ValueError("built-in pd_disagg supports only the 'vllm' engine for prefill and decode")
+        # A phase may run on its own bound machines (engine='multihost_infer') instead of the control machine.
+        allowed_engines = {"vllm", MULTIHOST_INFER_ENGINE}
+        for role, phase in (("prefill", self.prefill), ("decode", self.decode)):
+            if phase.engine not in allowed_engines:
+                raise ValueError(
+                    f"PD phase '{role}': engine must be one of {sorted(allowed_engines)}, got '{phase.engine}'"
+                )
         return self
 
 

@@ -212,10 +212,28 @@ def write_final_report(run_dir: Path, summary: dict, config) -> Path:
         "",
         "单侧指标用于选参和计算配比，与完整服务实测分别展示。",
         "",
-        "硬件一致性：未采集单侧搜索与部署节点的卡型号，未自动核对硬件一致性。"
-        "部署节点型号、显存或带宽与单侧搜索环境不同时，需另行验证参数适用性。",
-        "",
     ]
+    # Provenance comes from the run summary (what the searches actually ran on). A missing key
+    # means imported results — their hardware belongs to the source run, which this run says nothing about.
+    bindings = summary.get("cluster_bindings")
+    if bindings is not None:
+        for role in ("prefill", "decode"):
+            binding = bindings.get(role) or {}
+            if not binding:
+                continue
+            # Bindings are recorded before the search starts; only a successful phase
+            # turns the plan into measured provenance.
+            ran = (summary.get(role) or {}).get("status") == "success"
+            status_text = "搜索成功运行" if ran else "搜索未成功运行，指标未测量"
+            lines += [
+                f"{role}：绑定 {binding.get('node_count')} 台机器×{binding.get('chips_per_node')} 卡，{status_text}",
+                "",
+            ]
+        lines += [
+            "硬件一致性：未采集单侧搜索与部署节点的卡型号，未自动核对硬件一致性。"
+            "部署节点型号、显存或带宽与单侧搜索环境不同时，需另行验证参数适用性。",
+            "",
+        ]
     imported = summary.get("search_results_import")
     if imported:
         lines += [

@@ -187,12 +187,15 @@ def pick_dp_rpc_port(configured_port=None):
 def extract_param_value(params_str, param_name):
     """Extract the value of a given parameter from a vllm parameter string.
 
+    Accepts both ``--flag value`` and ``--flag=value`` spellings, mirroring what
+    vLLM's argparse accepts and what the optimizer's topology preflight parses,
+    so one args string resolves to the same topology on both sides.
     For example extract_param_value("--seed 1024 --tensor-parallel-size 8", "--tensor-parallel-size") → "8"
     Returns None when not found.
     """
     if not params_str:
         return None
-    pattern = re.escape(param_name) + r'\s+(\S+)'
+    pattern = re.escape(param_name) + r'(?:\s+|=)(\S+)'
     match = re.search(pattern, params_str)
     return match.group(1) if match else None
 

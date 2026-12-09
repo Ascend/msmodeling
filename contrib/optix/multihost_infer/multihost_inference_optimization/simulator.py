@@ -76,7 +76,9 @@ class MultihostCommand:
 class MultiHostSimulator(SimulatorInterface):
     """Simulator (launcher) for the multi-node vLLM distributed inference service"""
 
-    def __init__(self, config=None, *args, **kwargs):
+    cluster_config_path: Optional[str] = None
+
+    def __init__(self, config=None, cluster_config_path: Optional[str] = None, *args, **kwargs):
         settings = get_settings()
         # This simulator depends on settings.vllm (a base Settings field) rather than on
         # any particular plugin's custom Settings subclass. When several plugins that
@@ -89,7 +91,12 @@ class MultiHostSimulator(SimulatorInterface):
         super().__init__(*args, process_name=self.config.process_name, **kwargs)
 
         self.command = MultihostCommand(self.config.command).command
-        self.remote_executor = VLLMWorkerManager()
+        # The worker manager must see the SAME cluster the phase is bound to: the
+        # per-phase cluster binding (explicit constructor parameter from the PD
+        # orchestrator) wins over the CLUSTER_CONFIG_PATH env and the plugin
+        # default config.toml. None falls back to those two lower levels.
+        self.cluster_config_path = cluster_config_path
+        self.remote_executor = VLLMWorkerManager(config_path=self.cluster_config_path)
         # Per-node NIC names {host: nic_name}: detected once before optimization starts
         # and reused in later cycles
         self._nic_names: Optional[dict] = None
@@ -118,6 +125,8 @@ class MultiHostSimulator(SimulatorInterface):
         """
         node = self.remote_executor.config.node
         host = node.host if node is not None else "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         return f"http://{host}:{self.config.command.port}/health"
 
     # Remote tail line count for the readiness check: the ready line ("Application
@@ -325,11 +334,15 @@ class MultiHostSimulator(SimulatorInterface):
         plugin_dir = Path(__file__).resolve().parent
         builder = plugin_dir / "build_shell_scripts.py"
         template_file = plugin_dir / "template.sh"
-        config_file = (
-            Path(os.environ.get("CLUSTER_CONFIG_PATH"))
-            if os.environ.get("CLUSTER_CONFIG_PATH")
-            else plugin_dir / "config.toml"
-        )
+        # Cluster config precedence: per-phase cluster binding (explicit constructor
+        # parameter) > CLUSTER_CONFIG_PATH env > plugin default config.toml.
+        env_cluster_path = os.environ.get("CLUSTER_CONFIG_PATH")
+        if self.cluster_config_path:
+            config_file = Path(self.cluster_config_path)
+        elif env_cluster_path:
+            config_file = Path(env_cluster_path)
+        else:
+            config_file = plugin_dir / "config.toml"
 
         output_dir = self._get_output_dir()
         self.remote_executor.set_build_scripts_dir(output_dir)

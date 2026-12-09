@@ -27,6 +27,7 @@ import pytest
 from pydantic import ValidationError
 
 from optix.config.config import (
+    ClusterMachine,
     OptimizerConfigField,
     PdDisaggConfig,
     PdDisaggPhaseConfig,
@@ -44,6 +45,10 @@ from optix.optimizer.pd_disagg import (
     calculate_pd_ratio,
     calculate_phase_qps,
 )
+
+
+def _machines(count: int = 2) -> list[ClusterMachine]:
+    return [ClusterMachine(host=f"192.0.2.{10 + index}", ssh_user="worker") for index in range(count)]
 
 
 def _optimization_result(
@@ -71,7 +76,7 @@ class _FakePhaseRunner:
         self.fail_phase = fail_phase
         self.calls = []
 
-    def run(self, phase_name, phase_config, phase_output_dir):
+    def run(self, phase_name, phase_config, phase_output_dir, *, cluster_file=None):
         self.calls.append(phase_name)
         if phase_name == self.fail_phase:
             raise RuntimeError(f"{phase_name} failed")
@@ -164,8 +169,51 @@ class TestPdDisaggConfig:
             PdDisaggConfig(total_devices=16, prefill_devices_per_instance=4)
 
     def test_non_vllm_phase_engine_is_rejected(self):
-        with pytest.raises(ValidationError, match="supports only the 'vllm' engine"):
+        with pytest.raises(ValidationError, match="engine must be one of"):
             PdDisaggConfig(prefill=PdDisaggPhaseConfig(engine="mindie"))
+
+    def test_cluster_engine_pairing_is_bidirectional(self):
+        PdDisaggPhaseConfig(engine="multihost_infer", machines=_machines(), chips_per_node=8)  # accepted pairing
+        with pytest.raises(ValidationError, match="machines pair only with engine='multihost_infer'"):
+            PdDisaggPhaseConfig(engine="vllm", machines=_machines(), chips_per_node=8)
+        with pytest.raises(ValidationError, match="engine='multihost_infer' requires machines"):
+            PdDisaggPhaseConfig(engine="multihost_infer")
+
+    def test_bound_machines_require_chips_per_node(self):
+        with pytest.raises(ValidationError, match="bound machines require chips_per_node"):
+            PdDisaggPhaseConfig(engine="multihost_infer", machines=_machines())
+
+    def test_cluster_machine_and_shape_validation(self):
+        with pytest.raises(ValidationError, match="plain host/user/container/nic tokens"):
+            ClusterMachine(host="192.0.2.1", ssh_user=" ")
+        with pytest.raises(ValidationError, match="greater than or equal to 1"):
+            PdDisaggPhaseConfig(engine="multihost_infer", chips_per_node=0, machines=_machines())
+
+    def test_cluster_machine_rejects_shell_metacharacters(self):
+        """Values reach the launcher's shell scripts inside double quotes — $(...) and backticks
+        would still expand there, so the charset is closed outright, not whitespace-only.
+        """
+        for bad in ("192.0.2.1$(touch /tmp/x)", "host`id`", "a;b", "a|b", "$HOST", "a b"):
+            with pytest.raises(ValidationError, match="plain host/user/container/nic tokens"):
+                ClusterMachine(host=bad, ssh_user="optix")
+        ClusterMachine(host="host-1.example", ssh_user="optix")  # legal hostname
+        ClusterMachine(host="abc", ssh_user="optix", docker_container_id="prefill/worker-0")  # container names allow /
+
+    def test_cluster_env_keys_are_safe_shell_identifiers(self):
+        PdDisaggPhaseConfig(env={"OMP_NUM_THREADS": "1"})
+        for bad_key in ("OMP_NUM_THREADS;touch /tmp/x", "KEY$X", "KEY`id`", "KEY X", "1KEY"):
+            with pytest.raises(ValidationError, match="must be a shell identifier"):
+                PdDisaggPhaseConfig(env={bad_key: "1"})
+        with pytest.raises(ValidationError, match="must not contain line breaks"):
+            PdDisaggPhaseConfig(env={"KEY": "1\nid"})
+
+    def test_full_service_rejects_cluster_binding_and_engine_override(self):
+        from optix.config.config import PdFullServiceConfig
+
+        with pytest.raises(ValidationError, match="full_service deploys from the \\[vllm_pd\\] nodes"):
+            PdFullServiceConfig(enabled=True, machines=_machines(), chips_per_node=8)
+        with pytest.raises(ValidationError, match="Input should be 'vllm_pd'"):
+            PdFullServiceConfig(enabled=True, engine="multihost_infer")  # Literal locks the deployment engine
 
     @pytest.mark.parametrize(
         ("field_name", "value"),
@@ -278,6 +326,730 @@ class TestInstanceAllocation:
         assert candidates[0].balanced_qps == 1.125
 
 
+class TestPhaseHardwareBinding:
+    """The runner only forwards the materialized path; pairing is config-construction work."""
+
+    def _runner(self, tmp_path: Path) -> OptixPhaseRunner:
+        runner = OptixPhaseRunner.__new__(OptixPhaseRunner)
+        runner.settings = Settings(output=tmp_path, pd_disagg=PdDisaggConfig())
+        runner.runtime_ctx = MagicMock()
+        runner.deploy_env = {}
+        runner.bak_path = None
+        runner.load_breakpoint = False
+        runner.top_k = 0
+        return runner
+
+    def _run_with_recording_simulator(self, tmp_path: Path, cluster_file: Path | None):
+        captured: dict[str, object] = {}
+
+        class _RecordingSimulator:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        runner = self._runner(tmp_path)
+        target_fields = (OptimizerConfigField(name="CONCURRENCY", min=1, max=8, dtype="int", value=4),)
+        with (
+            patch.object(runner, "_resolve_and_validate_plugins", return_value=(_RecordingSimulator, MagicMock)),
+            patch.object(runner, "_apply_simulator_command_overrides"),
+            patch.object(runner, "_configure_phase_hook"),
+            patch.object(runner, "_resolve_target_fields", return_value=target_fields),
+            patch.object(
+                runner,
+                "optimize_phase",
+                return_value=(_optimization_result(concurrency=4, throughput=10), tmp_path / "recorded.csv"),
+            ),
+        ):
+            runner.run("prefill", PdDisaggPhaseConfig(), tmp_path / "phase_out", cluster_file=cluster_file)
+        return captured
+
+    @pytest.mark.parametrize("bind_cluster", [True, False])
+    def test_run_forwards_cluster_file_to_simulator(self, tmp_path, bind_cluster):
+        cluster_file = None
+        if bind_cluster:
+            cluster_file = tmp_path / "cluster_prefill.toml"
+            cluster_file.write_text("[vllm_mix]\nchips_per_node = 8\n", encoding="utf-8")
+
+        captured = self._run_with_recording_simulator(tmp_path, cluster_file)
+
+        if bind_cluster:
+            assert captured["cluster_config_path"] == str(cluster_file)
+        else:
+            assert "cluster_config_path" not in captured
+
+    def _run_with_binding_benchmark(self, tmp_path: Path, optimize_raises: bool):
+        benchmark_instance = MagicMock()
+
+        class _EndpointSimulator:
+            base_url = "http://192.0.2.10:8001/health"
+
+            def __init__(self, **kwargs):
+                pass
+
+        runner = self._runner(tmp_path)
+        target_fields = (OptimizerConfigField(name="CONCURRENCY", min=1, max=8, dtype="int", value=4),)
+        optimize = (
+            MagicMock(side_effect=PdDisaggError("boom"))
+            if optimize_raises
+            else MagicMock(return_value=(_optimization_result(concurrency=4, throughput=10), tmp_path / "recorded.csv"))
+        )
+        cluster_file = tmp_path / "cluster_prefill.toml"
+        cluster_file.write_text("[vllm_mix]\nchips_per_node = 8\n", encoding="utf-8")
+        with (
+            patch.object(
+                runner,
+                "_resolve_and_validate_plugins",
+                return_value=(_EndpointSimulator, MagicMock(return_value=benchmark_instance)),
+            ),
+            patch.object(runner, "_apply_simulator_command_overrides"),
+            patch.object(runner, "_configure_phase_hook"),
+            patch.object(runner, "_resolve_target_fields", return_value=target_fields),
+            patch.object(runner, "optimize_phase", optimize),
+        ):
+            if optimize_raises:
+                with pytest.raises(PdDisaggError, match="boom"):
+                    runner.run("prefill", PdDisaggPhaseConfig(), tmp_path / "phase_out", cluster_file=cluster_file)
+            else:
+                runner.run("prefill", PdDisaggPhaseConfig(), tmp_path / "phase_out", cluster_file=cluster_file)
+        return benchmark_instance
+
+    @pytest.mark.parametrize("optimize_raises", [False, True])
+    def test_run_restores_self_binding_benchmark_after_the_search(self, tmp_path, optimize_raises):
+        benchmark_instance = self._run_with_binding_benchmark(tmp_path, optimize_raises)
+
+        benchmark_instance.bind_service_endpoint.assert_called_once_with(host="192.0.2.10", port=8001, model="")
+        benchmark_instance.restore_service_endpoint.assert_called_once()
+
+    def test_run_restores_self_binding_benchmark_when_field_validation_fails(self, tmp_path):
+        """The bind must be undone even when the run aborts before the search starts."""
+
+        class _EndpointSimulator:
+            base_url = "http://192.0.2.10:8001/health"
+
+            def __init__(self, **kwargs):
+                pass
+
+        runner = self._runner(tmp_path)
+        cluster_file = tmp_path / "cluster_prefill.toml"
+        cluster_file.write_text("[vllm_mix]\nchips_per_node = 8\n", encoding="utf-8")
+        benchmark_instance = MagicMock()
+        with (
+            patch.object(
+                runner,
+                "_resolve_and_validate_plugins",
+                return_value=(_EndpointSimulator, MagicMock(return_value=benchmark_instance)),
+            ),
+            patch.object(runner, "_apply_simulator_command_overrides"),
+            patch.object(runner, "_configure_phase_hook"),
+            patch.object(runner, "_resolve_target_fields", return_value=()),
+        ):
+            with pytest.raises(PdDisaggError, match="has no optimization fields"):
+                runner.run("prefill", PdDisaggPhaseConfig(), tmp_path / "phase_out", cluster_file=cluster_file)
+
+        benchmark_instance.bind_service_endpoint.assert_called_once_with(host="192.0.2.10", port=8001, model="")
+        benchmark_instance.restore_service_endpoint.assert_called_once()
+
+
+class TestBenchmarkEndpointBinding:
+    """Cluster-bound phases aim the benchmark at their own fleet's first node, down to the rendered argv cache."""
+
+    @staticmethod
+    def _benchmark(config):
+        class _Benchmark:
+            def __init__(self, config):
+                self.config = config
+                self.env = {}
+                self.work_path = Path(".")
+
+            def update_command(self):
+                from optix.config.custom_command import VllmBenchmarkCommand
+
+                self.command = VllmBenchmarkCommand(self.config.command).command
+
+        return _Benchmark(config)
+
+    @staticmethod
+    def _argv_value(command_list, flag):
+        return command_list[command_list.index(flag) + 1]
+
+    def test_bind_points_the_benchmark_at_the_fleet_first_node(self):
+        from types import SimpleNamespace
+
+        from optix.config.custom_command import VllmBenchmarkCommandConfig
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        benchmark = self._benchmark(SimpleNamespace(command=VllmBenchmarkCommandConfig(host="127.0.0.1", port="8000")))
+        simulator = SimpleNamespace(base_url="http://192.0.2.10:8001/health")
+
+        OptixPhaseRunner._bind_benchmark_endpoint(benchmark, simulator, PdDisaggPhaseConfig())
+
+        assert benchmark.config.command.host == "192.0.2.10"
+        assert benchmark.config.command.port == "8001"
+        assert self._argv_value(benchmark.command, "--host") == "192.0.2.10"
+        assert self._argv_value(benchmark.command, "--port") == "8001"
+
+    def test_bind_wraps_an_unbracketed_ipv6_host(self):
+        from types import SimpleNamespace
+
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        class _SelfBindingBenchmark:
+            def __init__(self):
+                self.bound = None
+
+            def bind_service_endpoint(self, **kwargs):
+                self.bound = kwargs
+
+            def restore_service_endpoint(self):
+                pass
+
+        node = SimpleNamespace(host="2001:db8::10")
+        simulator = SimpleNamespace(
+            base_url="http://2001:db8::10:8001/health",
+            remote_executor=SimpleNamespace(config=SimpleNamespace(node=node)),
+        )
+        benchmark = _SelfBindingBenchmark()
+
+        OptixPhaseRunner._bind_benchmark_endpoint(benchmark, simulator, PdDisaggPhaseConfig())
+
+        assert benchmark.bound == {"host": "2001:db8::10", "port": 8001, "model": ""}
+
+    def test_bind_wraps_endpoint_parse_failures(self):
+        from types import SimpleNamespace
+
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        simulator = SimpleNamespace(base_url="http://[bad:8000/health")
+
+        with pytest.raises(PdDisaggError, match="cannot parse endpoint"):
+            OptixPhaseRunner._bind_benchmark_endpoint(simulator, simulator, PdDisaggPhaseConfig())
+
+    def test_explicit_host_override_wins_while_port_binds(self):
+        from types import SimpleNamespace
+
+        from optix.config.custom_command import VllmBenchmarkCommandConfig
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        benchmark = self._benchmark(SimpleNamespace(command=VllmBenchmarkCommandConfig(host="127.0.0.1", port="8000")))
+        simulator = SimpleNamespace(base_url="http://192.0.2.10:8001/health")
+        phase = PdDisaggPhaseConfig(benchmark_command_overrides={"host": "10.9.9.9"})
+
+        OptixPhaseRunner._apply_benchmark_command_overrides(benchmark, "prefill", phase)
+        OptixPhaseRunner._bind_benchmark_endpoint(benchmark, simulator, phase)
+
+        assert benchmark.config.command.host == "10.9.9.9"
+        assert benchmark.config.command.port == "8001"
+        assert self._argv_value(benchmark.command, "--host") == "10.9.9.9"
+
+    def test_heterogeneous_fleets_bind_independently_without_leaking(self):
+        from types import SimpleNamespace
+
+        from optix.config.custom_command import VllmBenchmarkCommandConfig
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        shared = SimpleNamespace(command=VllmBenchmarkCommandConfig(host="127.0.0.1", port="8000"))
+        prefill = self._benchmark(shared)
+        decode = self._benchmark(shared)
+
+        OptixPhaseRunner._bind_benchmark_endpoint(
+            prefill, SimpleNamespace(base_url="http://192.0.2.10:8001/health"), PdDisaggPhaseConfig()
+        )
+        OptixPhaseRunner._bind_benchmark_endpoint(
+            decode, SimpleNamespace(base_url="http://192.0.2.20:8002/health"), PdDisaggPhaseConfig()
+        )
+
+        assert prefill.config.command.host == "192.0.2.10"
+        assert decode.config.command.host == "192.0.2.20"
+        assert prefill.config.command is not shared.command and decode.config.command is not shared.command
+        assert shared.command.host == "127.0.0.1"
+        assert self._argv_value(prefill.command, "--host") == "192.0.2.10"
+        assert self._argv_value(decode.command, "--host") == "192.0.2.20"
+
+    def test_benchmarks_without_binding_capability_fail_closed(self):
+        from types import SimpleNamespace
+
+        import pytest
+
+        from optix.config.custom_command import AisBenchCommandConfig
+        from optix.optimizer.errors import PdDisaggError
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        config = SimpleNamespace(command=AisBenchCommandConfig(models="m"))
+        benchmark = self._benchmark(config)
+        simulator = SimpleNamespace(base_url="http://192.0.2.10:8001/health")
+
+        with pytest.raises(PdDisaggError, match="neither command host/port fields nor bind_service_endpoint"):
+            OptixPhaseRunner._bind_benchmark_endpoint(benchmark, simulator, PdDisaggPhaseConfig())
+
+        assert benchmark.config is config
+        assert not hasattr(benchmark, "command")
+
+    def test_plugins_with_bind_service_endpoint_are_bound_and_reported(self):
+        from types import SimpleNamespace
+
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        class _SelfBindingBenchmark:
+            def __init__(self):
+                self.bound = None
+                self.restored = False
+
+            def bind_service_endpoint(self, **kwargs):
+                self.bound = kwargs
+
+            def restore_service_endpoint(self):
+                self.restored = True
+
+        prefill = _SelfBindingBenchmark()
+        decode = _SelfBindingBenchmark()
+
+        restore = OptixPhaseRunner._bind_benchmark_endpoint(
+            prefill,
+            SimpleNamespace(
+                base_url="http://192.0.2.10:8001/health",
+                config=SimpleNamespace(command=SimpleNamespace(served_model_name="served-model", model="raw")),
+            ),
+            PdDisaggPhaseConfig(),
+        )
+
+        assert callable(restore)
+        assert prefill.bound == {"host": "192.0.2.10", "port": 8001, "model": "served-model"}
+        assert not prefill.restored  # the undo action runs in the caller's finally block
+
+        # Heterogeneous fleets: prefill and decode each bind to their own first node.
+        assert callable(
+            OptixPhaseRunner._bind_benchmark_endpoint(
+                decode,
+                SimpleNamespace(
+                    base_url="http://192.0.2.20:8002/health",
+                    config=SimpleNamespace(command=SimpleNamespace(served_model_name="", model="raw-model")),
+                ),
+                PdDisaggPhaseConfig(),
+            )
+        )
+        assert decode.bound == {"host": "192.0.2.20", "port": 8002, "model": "raw-model"}
+
+    def test_bind_undo_puts_the_original_config_back(self):
+        from types import SimpleNamespace
+
+        from optix.config.custom_command import VllmBenchmarkCommandConfig
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        config = SimpleNamespace(command=VllmBenchmarkCommandConfig(host="127.0.0.1", port="8000"))
+        benchmark = self._benchmark(config)
+        simulator = SimpleNamespace(base_url="http://192.0.2.10:8001/health")
+
+        restore = OptixPhaseRunner._bind_benchmark_endpoint(benchmark, simulator, PdDisaggPhaseConfig())
+
+        assert restore is not None
+        assert benchmark.config is not config
+        assert benchmark.config.command.host == "192.0.2.10"
+
+        restore()
+
+        assert benchmark.config is config
+        assert benchmark.config.command.host == "127.0.0.1"
+        assert benchmark.config.command.port == "8000"
+        assert self._argv_value(benchmark.command, "--host") == "127.0.0.1"
+
+    def test_plugins_that_bind_without_restore_fail_closed(self):
+        from types import SimpleNamespace
+
+        import pytest
+
+        from optix.optimizer.errors import PdDisaggError
+        from optix.optimizer.pd_disagg import OptixPhaseRunner
+
+        class _BindOnlyBenchmark:
+            def bind_service_endpoint(self, **kwargs):
+                self.bound = kwargs
+
+        benchmark = _BindOnlyBenchmark()
+        simulator = SimpleNamespace(base_url="http://192.0.2.10:8001/health")
+
+        with pytest.raises(PdDisaggError, match="without restore_service_endpoint"):
+            OptixPhaseRunner._bind_benchmark_endpoint(benchmark, simulator, PdDisaggPhaseConfig())
+
+        assert not hasattr(benchmark, "bound")  # nothing bound before the failure
+
+
+class TestClusterBindingValidation:
+    def _orchestrator(self, tmp_path: Path, **phase_overrides) -> PdDisaggOrchestrator:
+        settings = Settings(
+            output=tmp_path,
+            pd_disagg=PdDisaggConfig(
+                total_devices=16,
+                prefill_devices_per_instance=16,
+                decode_devices_per_instance=16,
+                prefill=PdDisaggPhaseConfig(**phase_overrides),
+                decode=PdDisaggPhaseConfig(**phase_overrides),
+            ),
+        )
+        orchestrator = PdDisaggOrchestrator.__new__(PdDisaggOrchestrator)
+        orchestrator.settings = settings
+        orchestrator.config = settings.pd_disagg
+        orchestrator.run_dir = tmp_path
+        return orchestrator
+
+    def _binding_overrides(self, others: str, machines: int = 2, chips: int = 8) -> dict[str, object]:
+        return {
+            "engine": "multihost_infer",
+            "machines": _machines(machines),
+            "chips_per_node": chips,
+            "simulator_command_overrides": {"others": others},
+        }
+
+    def _bound_phase(self, others: str, machines: int = 2, chips: int = 8) -> PdDisaggPhaseConfig:
+        return PdDisaggPhaseConfig(
+            engine="multihost_infer",
+            machines=_machines(machines),
+            chips_per_node=chips,
+            simulator_command_overrides={"others": others},
+        )
+
+    @pytest.mark.parametrize(
+        ("machines", "chips", "tp", "dp", "per_instance"),
+        ((2, 8, 8, 2, None), (2, 8, 4, 4, None), (2, 4, 4, 2, 8), (1, 16, 16, 1, None)),
+    )
+    def test_binding_passes_when_unit_fills_cluster(self, tmp_path, machines, chips, tp, dp, per_instance):
+        orchestrator = self._orchestrator(
+            tmp_path,
+            **self._binding_overrides(
+                f"--tensor-parallel-size {tp} --data-parallel-size {dp} --trust-remote-code",
+                machines=machines,
+                chips=chips,
+            ),
+        )
+        if per_instance is not None:
+            orchestrator.config.prefill_devices_per_instance = per_instance
+            orchestrator.config.decode_devices_per_instance = per_instance
+
+        from optix.optimizer.pd_cluster import build_cluster_binding_record, validate_cluster_topology
+
+        # unit = machines x chips == per-instance; per-instance dispatch mirrors the orchestrator's
+        bindings = {}
+        for role in (PREFILL_PHASE, DECODE_PHASE):
+            phase = getattr(orchestrator.config, role)
+            validate_cluster_topology(role, phase, per_instance, shared_others="")
+            bindings[role] = build_cluster_binding_record(role, phase, orchestrator.run_dir)
+
+        assert set(bindings) == {"prefill", "decode"}
+        assert bindings["prefill"]["node_count"] == machines
+        assert bindings["prefill"]["chips_per_node"] == chips
+        assert bindings["prefill"]["file"] == str((tmp_path / "cluster_prefill.toml").resolve())
+        # validation and record assembly are read-only: launcher files are written at dispatch time
+        assert not (tmp_path / "cluster_prefill.toml").exists()
+        assert not (tmp_path / "cluster_decode.toml").exists()
+
+    def test_preflight_defers_files_to_dispatch(self, tmp_path):
+        """Binding records hold planned paths only; each phase's launcher file appears at its first dispatch."""
+        orchestrator = self._orchestrator(
+            tmp_path,
+            **self._binding_overrides(
+                "--tensor-parallel-size 8 --data-parallel-size 2 --trust-remote-code", machines=2, chips=8
+            ),
+        )
+
+        from optix.optimizer.pd_cluster import (
+            build_cluster_binding_record,
+            prepare_cluster_file,
+            validate_cluster_topology,
+        )
+
+        # mirror the orchestrator: validate first, then assemble the records
+        per_instance = orchestrator.config.prefill_devices_per_instance
+        for role in (PREFILL_PHASE, DECODE_PHASE):
+            validate_cluster_topology(role, getattr(orchestrator.config, role), per_instance, shared_others="")
+        bindings = {
+            role: build_cluster_binding_record(role, getattr(orchestrator.config, role), orchestrator.run_dir)
+            for role in (PREFILL_PHASE, DECODE_PHASE)
+        }
+
+        prefill_file = tmp_path / "cluster_prefill.toml"
+        decode_file = tmp_path / "cluster_decode.toml"
+        assert not prefill_file.exists()
+        assert not decode_file.exists()
+        assert bindings["prefill"]["file"] == str(prefill_file.resolve())
+        assert bindings["decode"]["file"] == str(decode_file.resolve())
+
+        assert prepare_cluster_file(orchestrator.config, orchestrator.run_dir, PREFILL_PHASE) == prefill_file.resolve()
+        assert prefill_file.is_file()
+        assert not decode_file.exists()
+
+        assert prepare_cluster_file(orchestrator.config, orchestrator.run_dir, DECODE_PHASE) == decode_file.resolve()
+        assert decode_file.is_file()
+
+    @pytest.mark.parametrize(
+        ("machines", "chips", "tp", "dp", "per_instance", "reason"),
+        (
+            (2, 8, 8, 2, 8, "must equal the bound capacity"),
+            (3, 8, 3, 8, 3, "distribute evenly"),
+            (2, 8, 4, 2, 4, "must equal the bound capacity"),
+        ),
+    )
+    def test_binding_fails_on_topology_mismatch(self, tmp_path, machines, chips, tp, dp, per_instance, reason):
+        orchestrator = self._orchestrator(
+            tmp_path,
+            **self._binding_overrides(
+                f"--tensor-parallel-size {tp} --data-parallel-size {dp}", machines=machines, chips=chips
+            ),
+        )
+        orchestrator.config.prefill_devices_per_instance = per_instance
+        orchestrator.config.decode_devices_per_instance = per_instance
+
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        with pytest.raises(PdDisaggError, match=reason):
+            for role in (PREFILL_PHASE, DECODE_PHASE):
+                validate_cluster_topology(
+                    role,
+                    getattr(orchestrator.config, role),
+                    orchestrator.config.prefill_devices_per_instance if role == PREFILL_PHASE else None,
+                    shared_others="",
+                )
+
+    def test_unit_topology_defaults_dp_to_node_count_like_the_launcher(self):
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        topology = validate_cluster_topology("prefill", self._bound_phase("--tensor-parallel-size 8"), None)
+
+        assert (topology.tp, topology.dp, topology.dp_size_local) == (8, 2, 1)
+
+    def test_unit_topology_rejects_placeholder_values_with_dedicated_error(self):
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        with pytest.raises(PdDisaggError, match="literal integer"):
+            validate_cluster_topology(
+                "prefill", self._bound_phase("--tensor-parallel-size $TP --trust-remote-code"), None
+            )
+
+    def test_unit_topology_accepts_equals_spelling_like_the_launcher(self):
+        """The launcher passes --flag=value tokens through to vLLM, so the preflight must parse them too."""
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        topology = validate_cluster_topology(
+            "prefill", self._bound_phase("--tensor-parallel-size=4 --data-parallel-size=4"), None
+        )
+
+        assert (topology.tp, topology.dp, topology.dp_size_local) == (4, 4, 2)
+
+    def test_unit_topology_accepts_integral_float_strings_like_the_launcher(self):
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        topology = validate_cluster_topology(
+            "prefill", self._bound_phase("--tensor-parallel-size 8.0 --data-parallel-size 2"), None
+        )
+
+        assert (topology.tp, topology.dp, topology.dp_size_local) == (8, 2, 1)
+
+    def test_unit_topology_rejects_non_integral_float_strings(self):
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        with pytest.raises(PdDisaggError, match="must be an integral number"):
+            validate_cluster_topology(
+                "prefill", self._bound_phase("--tensor-parallel-size 8.9 --data-parallel-size 2"), None
+            )
+
+    def test_extract_flag_value_wraps_shlex_errors_with_phase_context(self):
+        from optix.optimizer.pd_cluster import _extract_flag_value
+
+        with pytest.raises(PdDisaggError, match="PD phase 'prefill'"):
+            _extract_flag_value("--tp 'unclosed", "--tensor-parallel-size", role="prefill")
+
+    def test_extract_flag_value_rejects_conflicting_duplicate_flags(self):
+        from optix.optimizer.pd_cluster import _extract_flag_value
+
+        with pytest.raises(PdDisaggError, match="conflicting values"):
+            _extract_flag_value(
+                "--tensor-parallel-size 8 --data-parallel-size 2 --tensor-parallel-size 4",
+                "--tensor-parallel-size",
+                role="prefill",
+            )
+
+    def test_unit_topology_equals_placeholder_hits_the_dedicated_error(self):
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        with pytest.raises(PdDisaggError, match="literal integer"):
+            validate_cluster_topology("prefill", self._bound_phase("--tensor-parallel-size=$TP"), None)
+
+    def test_unit_topology_equals_empty_value_falls_back_to_the_default(self):
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        topology = validate_cluster_topology(
+            "prefill", self._bound_phase("--tensor-parallel-size 8 --data-parallel-size="), None
+        )
+
+        assert (topology.tp, topology.dp, topology.dp_size_local) == (8, 2, 1)
+
+    def test_binding_resolves_topology_from_tp_dp_env_vars(self):
+        """The launcher falls back to the TP/DP env vars when others omits the flags; the
+        preflight must resolve the same values or it rejects configs the launcher runs fine.
+        """
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        phase = self._bound_phase("--data-parallel-size 2 --trust-remote-code")
+        phase.env = {"TP": "8"}  # launcher: tp from TP env (8) x dp 2 = 16 = capacity
+
+        topology = validate_cluster_topology("prefill", phase, 16, shared_others="")
+
+        assert (topology.tp, topology.dp, topology.dp_size_local) == (8, 2, 1)
+
+    def test_binding_rejects_fully_default_topology_with_guidance(self):
+        """No tp/dp in others or env: launcher defaults would start tp=1, dp=node_count — a
+        half-empty fleet. Rejected up front with repair guidance instead of a cryptic mismatch.
+        """
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        phase = self._bound_phase("--trust-remote-code")
+
+        with pytest.raises(PdDisaggError, match="half-empty fleet"):
+            validate_cluster_topology("prefill", phase, 16, shared_others="")
+
+    def test_binding_error_reports_topology_source(self):
+        """A capacity mismatch names where each value came from, so a tp=1 resolved from the
+        launcher default is not mistaken for the user's own configuration.
+        """
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        phase = self._bound_phase("--data-parallel-size 2")  # no TP anywhere → tp = launcher default 1
+
+        with pytest.raises(PdDisaggError, match=r"tp from launcher default, dp from --data-parallel-size flag"):
+            validate_cluster_topology("prefill", phase, 16, shared_others="")
+
+    def test_unit_topology_ignores_dict_override_keys(self):
+        """The simulator whitelist accepts no topology keys, so dict keys never reach a running phase
+        — the topology ends up unconfigured and the dedicated default-topology error fires.
+        """
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        phase = PdDisaggPhaseConfig(
+            engine="multihost_infer",
+            machines=_machines(),
+            chips_per_node=8,
+            simulator_command_overrides={"tensor_parallel_size": "8"},
+        )
+        with pytest.raises(PdDisaggError, match="neither others nor env vars configure the topology"):
+            validate_cluster_topology("prefill", phase, None)
+
+    def test_topology_falls_back_to_shared_others_when_the_phase_does_not_override(self, tmp_path):
+        """A port-only override must inherit the shared [vllm.command].others topology."""
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        orchestrator = self._orchestrator(
+            tmp_path,
+            **{
+                "engine": "multihost_infer",
+                "machines": _machines(),
+                "chips_per_node": 8,
+                "simulator_command_overrides": {"port": "8001"},
+            },
+        )
+
+        # the phase overrides only the port, so topology must come from shared_others (TP4xDP4 = 16 = capacity)
+        for role in (PREFILL_PHASE, DECODE_PHASE):
+            topology = validate_cluster_topology(
+                role,
+                getattr(orchestrator.config, role),
+                orchestrator.config.prefill_devices_per_instance,
+                shared_others="--tensor-parallel-size 4 --data-parallel-size 4",
+            )
+            assert (topology.tp, topology.dp) == (4, 4)
+
+    def test_explicit_empty_others_replaces_the_shared_value(self):
+        """An empty phase-local others is a wholesale replacement: the shared topology flags are
+        wiped too, so the topology ends up unconfigured and the dedicated error fires.
+        """
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        phase = self._bound_phase("")
+
+        with pytest.raises(PdDisaggError, match="neither others nor env vars configure the topology"):
+            validate_cluster_topology(
+                "prefill", phase, None, shared_others="--tensor-parallel-size 4 --data-parallel-size 4"
+            )
+
+    def test_phase_others_win_over_the_shared_value(self):
+        """The phase-local others replaces the shared one even when both carry topology flags."""
+        from optix.optimizer.pd_cluster import validate_cluster_topology
+
+        phase = self._bound_phase("--tensor-parallel-size 2 --data-parallel-size 8")
+
+        topology = validate_cluster_topology(
+            "prefill", phase, None, shared_others="--tensor-parallel-size 3 --data-parallel-size 5"
+        )
+
+        assert (topology.tp, topology.dp) == (2, 8)
+
+
+class TestClusterRendering:
+    """The rendered launcher file is the multihost plugin's [vllm_mix] contract."""
+
+    def _rendered(self, phase: PdDisaggPhaseConfig) -> dict:
+        import tomllib
+
+        from optix.optimizer.pd_cluster import render_launcher_toml
+
+        return tomllib.loads(render_launcher_toml(phase))
+
+    def test_render_orders_machines_and_round_trips_optional_fields(self):
+        phase = PdDisaggPhaseConfig(
+            engine="multihost_infer",
+            chips_per_node=8,
+            machines=[
+                ClusterMachine(host="192.0.2.10", ssh_user="worker", nic_name="enp194s0f0"),
+                ClusterMachine(host="192.0.2.11", ssh_user="worker", ssh_port=2222, docker_container_id="npu-0"),
+            ],
+            env={"HCCL_WHITELIST_FILE": "/etc/hccld.json", "RUN_LABEL": "🚀"},
+        )
+
+        mix = self._rendered(phase)["vllm_mix"]
+
+        assert mix["node"] == [{"host": "192.0.2.10", "ssh_user": "worker", "nic_name": "enp194s0f0"}]
+        assert mix["workers"][0]["host"] == "192.0.2.11"
+        assert mix["workers"][0]["ssh_port"] == 2222
+        assert mix["workers"][0]["docker_container_id"] == "npu-0"
+        assert "nic_name" not in mix["workers"][0]
+        assert mix["chips_per_node"] == 8
+        assert mix["env"] == {"HCCL_WHITELIST_FILE": "/etc/hccld.json", "RUN_LABEL": "🚀"}
+
+    def test_write_cluster_file_writes_once_and_archives_the_definition(self, tmp_path):
+        from optix.optimizer.pd_cluster import write_cluster_file, render_launcher_toml
+
+        phase = self._rendered_phase()
+
+        first = write_cluster_file(phase, "prefill", tmp_path)
+        second = write_cluster_file(phase, "prefill", tmp_path)
+
+        assert first == second == tmp_path / "cluster_prefill.toml"
+        assert first.read_text(encoding="utf-8") == render_launcher_toml(phase)
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_write_cluster_file_rejects_a_redefined_cluster(self, tmp_path):
+        from optix.optimizer.pd_cluster import write_cluster_file
+
+        write_cluster_file(self._rendered_phase(), "prefill", tmp_path)
+
+        with pytest.raises(PdDisaggError, match="different content"):
+            write_cluster_file(self._rendered_phase(machines=3), "prefill", tmp_path)
+
+    def test_write_cluster_file_error_identifies_a_possible_truncated_file(self, tmp_path):
+        from optix.optimizer.pd_cluster import write_cluster_file
+
+        path = tmp_path / "cluster_prefill.toml"
+        path.write_text("[vllm_mix]\nchips_per_node =", encoding="utf-8")
+
+        with pytest.raises(PdDisaggError, match="truncated from a crashed write"):
+            write_cluster_file(self._rendered_phase(), "prefill", tmp_path)
+
+    @staticmethod
+    def _rendered_phase(machines: int = 2) -> PdDisaggPhaseConfig:
+        return PdDisaggPhaseConfig(
+            engine="multihost_infer",
+            chips_per_node=8,
+            machines=_machines(machines),
+            simulator_command_overrides={"others": "--tensor-parallel-size 8 --data-parallel-size 2"},
+        )
+
+
 class TestPdDisaggOrchestrator:
     def _settings(self, tmp_path: Path) -> Settings:
         return Settings(
@@ -295,8 +1067,8 @@ class TestPdDisaggOrchestrator:
         if with_units:
             original_run = runner.run
 
-            def run_with_units(*args):
-                result, csv_path = original_run(*args)
+            def run_with_units(*args, **kwargs):
+                result, csv_path = original_run(*args, **kwargs)
                 contents = csv_path.read_text(encoding="utf-8")
                 contents = contents.replace(
                     "fitness,throughput,time_to_first_token,time_per_output_token",
@@ -321,8 +1093,69 @@ class TestPdDisaggOrchestrator:
         summary_path = tmp_path / "pd_disagg" / "run123" / "pd_disagg_summary.json"
         assert json.loads(summary_path.read_text(encoding="utf-8"))["status"] == "service_search_completed"
         assert (summary_path.parent / "pd_ratio_candidates.csv").is_file()
-        candidate_lines = (summary_path.parent / "pd_ratio_candidates.csv").read_text(encoding="utf-8").splitlines()
+        # Raw bytes keep the csv \r\r\n quirk on Windows; splitlines surfaces blanks, DictReader parses both.
+        candidate_lines = [
+            line
+            for line in (summary_path.parent / "pd_ratio_candidates.csv").read_text(encoding="utf-8").splitlines()
+            if line
+        ]
         assert len(candidate_lines) == 5  # header plus two P x two D combinations
+
+    def test_phase_run_rejects_machines_redefined_during_the_search(self, tmp_path):
+        """The cluster file is re-checked after the phase finishes: machines redefined while the
+        search ran invalidate the result instead of being archived.
+        """
+        runner = _FakePhaseRunner()
+        original_run = runner.run
+
+        def run_with_redefined_machines(*args, **kwargs):
+            args[1].machines = _machines(1)
+            return original_run(*args, **kwargs)
+
+        runner.run = run_with_redefined_machines
+        bound = PdDisaggPhaseConfig(
+            engine="multihost_infer",
+            chips_per_node=8,
+            machines=_machines(2),
+            simulator_command_overrides={"others": "--tensor-parallel-size 8 --data-parallel-size 2"},
+        )
+        settings = Settings(
+            output=tmp_path,
+            pd_disagg=PdDisaggConfig(
+                total_devices=16,
+                prefill_devices_per_instance=16,
+                decode_devices_per_instance=16,
+                prefill=bound,
+                decode=bound,
+            ),
+        )
+        orchestrator = PdDisaggOrchestrator(settings, "run123", runner)
+
+        with pytest.raises(PdDisaggError, match="redefined while the phase was running"):
+            orchestrator._run_phase(PREFILL_PHASE)
+
+    def test_orchestrator_feeds_the_shared_others_into_the_cluster_preflight(self, tmp_path):
+        """The orchestrator's binding preflight must hand [vllm.command].others to validate_cluster_topology."""
+        settings = self._settings(tmp_path)
+        settings.vllm.command.others = "--tensor-parallel-size 2 --data-parallel-size 8"
+        settings.pd_disagg.prefill_devices_per_instance = 16
+        settings.pd_disagg.decode_devices_per_instance = 16
+        bound = PdDisaggPhaseConfig(
+            engine="multihost_infer",
+            machines=_machines(),
+            chips_per_node=8,
+            simulator_command_overrides={"port": "8001"},
+        )
+        settings.pd_disagg.prefill = bound
+        settings.pd_disagg.decode = bound.model_copy(deep=True)
+
+        orchestrator = PdDisaggOrchestrator(settings, "run123", _FakePhaseRunner())
+
+        summary = orchestrator.run()
+
+        # Without the wiring the preflight reads an empty shared value and rejects the binding.
+        assert summary["cluster_bindings"]["prefill"]["node_count"] == 2
+        assert summary["cluster_bindings"]["decode"]["node_count"] == 2
 
     def test_top_k_zero_still_outputs_selected_ratio_and_instance_recommendation(self, tmp_path):
         settings = self._settings(tmp_path)
@@ -334,7 +1167,8 @@ class TestPdDisaggOrchestrator:
         assert summary["status"] == "service_search_completed"
         assert summary["instances"] is not None
         candidates_path = tmp_path / "pd_disagg" / "run123" / "pd_ratio_candidates.csv"
-        assert len(candidates_path.read_text(encoding="utf-8").splitlines()) == 2
+        candidate_lines = [line for line in candidates_path.read_text(encoding="utf-8").splitlines() if line]
+        assert len(candidate_lines) == 2
 
     def test_phase_artifact_separates_service_and_benchmark_params(self, tmp_path):
         phase_runner = MagicMock()

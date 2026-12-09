@@ -57,7 +57,7 @@ def make_settings(output):
 def source_run(tmp_path):
     settings = make_settings(tmp_path / "source")
 
-    def search(role, _config, output):
+    def search(role, _config, output, *, cluster_file=None):
         return OptimizationResult(
             fitness=1,
             params={"MAX_NUM_SEQS": 16 if role == "prefill" else 32, "CONCURRENCY": 4},

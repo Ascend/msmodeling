@@ -1411,6 +1411,26 @@ class TestSchedulerRunEvaluation(unittest.TestCase):
         self.assertEqual(self.scheduler.last_outcome.status, RunStatus.FAILED)
         self.assertIsInstance(result, PerformanceIndex)
 
+    def test_optimizer_error_survives_cleanup_failure(self):
+        from optix.optimizer.errors import BenchmarkResultError
+
+        original = BenchmarkResultError("original evaluation failure")
+        self.scheduler.run_target_server = MagicMock(side_effect=original)
+        self.scheduler.stop_target_server = MagicMock(side_effect=RuntimeError("cleanup failed"))
+
+        with self.assertRaises(BenchmarkResultError) as caught:
+            self.scheduler.run(np.array([10.0]), self.params_field)
+
+        self.assertIs(caught.exception, original)
+
+    def test_benchmark_cleanup_runs_after_simulator_cleanup_failure(self):
+        self.simulator.stop.side_effect = RuntimeError("simulator cleanup failed")
+
+        with self.assertRaisesRegex(RuntimeError, "simulator cleanup failed"):
+            self.scheduler.stop_target_server(False)
+
+        self.benchmark.stop.assert_called_once_with(False)
+
 
 class TestSchedulerRerunBenchmarkOnly(unittest.TestCase):
     """Tests for rerun_benchmark_only: reuse the running simulator, rerun only the benchmark."""

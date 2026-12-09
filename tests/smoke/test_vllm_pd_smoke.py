@@ -1229,6 +1229,48 @@ class TestPdRemoteDir(unittest.TestCase):
 
 
 class TestPdCleanupScripts(unittest.TestCase):
+    def _run_stop_with_fake_check(self, check_body):
+        script = ROOT / "contrib/optix/vllm_pd_simulator/vllm_pd_simulator/scripts/pd/stop_pd_process.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_dir = Path(directory)
+            stop = tmp_dir / "stop_pd_process.sh"
+            stop.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+            (tmp_dir / "check_pd_process.sh").write_text(check_body, encoding="utf-8")
+            (tmp_dir / "pgrep").write_text(
+                "#!/bin/sh\nprintf 'called\\n' >> \"$PGREP_LOG\"\nprintf '4242\\n'\n", encoding="utf-8"
+            )
+            (tmp_dir / "ps").write_text("#!/bin/sh\nprintf 'vllm serve other\\n'\n", encoding="utf-8")
+            (tmp_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            for name in ("check_pd_process.sh", "pgrep", "ps", "sleep"):
+                (tmp_dir / name).chmod(0o755)
+            kill_log = tmp_dir / "kill.log"
+            pgrep_log = tmp_dir / "pgrep.log"
+            env = os.environ.copy()
+            env.update(
+                PATH=f"{tmp_dir}:{env['PATH']}",
+                KILL_LOG=str(kill_log),
+                PGREP_LOG=str(pgrep_log),
+                CHECK_STATE=str(tmp_dir / "check-state"),
+            )
+            driver = 'kill() { printf "%s\\n" "$*" >> "$KILL_LOG"; }; export -f kill; bash "$1" --port 48126'
+            result = subprocess.run(
+                ["bash", "-c", driver, "bash", str(stop)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            killed = kill_log.read_text(encoding="utf-8") if kill_log.exists() else ""
+            pattern_swept = pgrep_log.exists()
+        return result, killed, pattern_swept
+
+    def test_unresolved_port_never_pattern_kills_other_services(self):
+        result, killed, pattern_swept = self._run_stop_with_fake_check("#!/bin/bash\nexit 1\n")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(killed, "")
+        self.assertFalse(pattern_swept)
+
     def test_check_ignores_npu_smi_pid_outside_container_namespace(self):
         script = (ROOT / "contrib/optix/vllm_pd_simulator/vllm_pd_simulator/scripts/pd/check_pd_process.sh").read_text(
             encoding="utf-8"

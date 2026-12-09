@@ -727,8 +727,20 @@ class Scheduler:
         raise ValueError(f"Failed in run_target_server after {self.retry_number} attempts")
 
     def stop_target_server(self, del_log: bool = False):
-        self.simulator.stop(del_log)
-        self.benchmark.stop(del_log)
+        cleanup_error = None
+        try:
+            self.simulator.stop(del_log)
+        except Exception as error:
+            cleanup_error = error
+        try:
+            self.benchmark.stop(del_log)
+        except Exception as error:
+            if cleanup_error is None:
+                cleanup_error = error
+            else:
+                logger.error("Benchmark cleanup also failed: {}", error)
+        if cleanup_error is not None:
+            raise cleanup_error
         if self.engine == "vllm_pd" and getattr(self, "pd_agent_context", None) is not None:
             import json
             from .pd_adapter import verify_saved_shutdown
@@ -984,7 +996,18 @@ class Scheduler:
                 self.del_log = False
                 self.performance_index = e.decision.performance
                 self.stop_target_server(False)
-            except OptimizerError:
+            except OptimizerError as error:
+                # The trial lifecycle owner cleans up: an optimizer error escaping mid-trial would leave
+                # the simulator (and its ASCEND HBM) behind, polluting later trials. Cleanup failures
+                # must not replace the original error (mirrors the FatalError/RetryableError handling).
+                try:
+                    self.stop_target_server(False)
+                except Exception as cleanup_error:
+                    logger.error(
+                        "Cleanup after optimizer error failed; preserving {}: {}",
+                        type(error).__name__,
+                        cleanup_error,
+                    )
                 raise
             except Exception as e:
                 self._error_info = e

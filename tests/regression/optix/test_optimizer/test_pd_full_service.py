@@ -41,6 +41,7 @@ from optix.config.config import (
 from optix.optimizer.aisbench_endpoint import bind_endpoint
 from optix.optimizer.errors import PdDisaggError
 from optix.optimizer.outcome import OptimizationResult
+from optix.optimizer.pd_report import write_final_report
 from optix.optimizer.pd_disagg import (
     OptixPhaseRunner,
     PdDisaggOrchestrator,
@@ -380,6 +381,7 @@ def test_pool_allocation_splits_cards_offsets_ports_and_preserves_input(pd_plugi
     allocated = pd_plugin.pipeline.allocate_resource_pool(
         pool, {"prefill": 1, "decode": 2, "prefill_devices": 4, "decode_devices": 8}
     )
+    # Greedy (upstream semantics): one pass consumes a node's cards up to the demand in one block.
     p, d = allocated.nodes
     assert p.gpu_ids == [0, 1, 2, 3]
     assert d.gpu_ids == list(range(4, 12))
@@ -387,6 +389,27 @@ def test_pool_allocation_splits_cards_offsets_ports_and_preserves_input(pd_plugi
     assert d.ascend_base_port == p.ascend_base_port + 4
     assert len(pool.nodes) == 1 and pool.nodes[0].role == "auto"
     assert allocated.prefill_instances == 1 and allocated.decode_instances == 2
+
+
+def test_pool_allocation_packs_whole_machine_per_role(pd_plugin):
+    pool = cluster(pd_plugin)
+    pool.nodes = [
+        pd_plugin.config.ClusterNodeConfig(ssh_ip=f"192.0.2.{10 + index}", gpu_ids=list(range(8)), role="auto")
+        for index in range(2)
+    ]
+
+    allocated = pd_plugin.pipeline.allocate_resource_pool(
+        pool,
+        {"prefill": 2, "decode": 2, "prefill_devices": 8, "decode_devices": 8},
+        {"prefill": {"tp": 4}, "decode": {"tp": 4}},
+    )
+
+    # Greedy (upstream semantics): prefill fills the first machine whole before touching the second.
+    assert [(node.role, node.ssh_ip, node.gpu_ids) for node in allocated.nodes] == [
+        ("prefill", "192.0.2.10", [0, 1, 2, 3, 4, 5, 6, 7]),
+        ("decode", "192.0.2.11", [0, 1, 2, 3, 4, 5, 6, 7]),
+    ]
+    assert [node.gpu_ids for node in pool.nodes] == [list(range(8)), list(range(8))]
 
 
 def test_pool_rejects_overlap_and_honors_pinned_roles(pd_plugin):
@@ -690,7 +713,7 @@ def test_cleanup_diagnostics_reach_summary_and_final_report(tmp_path, pd_plugin,
     primary = ValueError("original benchmark failure")
     results = phase_results()
 
-    def run_phase(name, *args):
+    def run_phase(name, *args, **kwargs):
         result = results[name]
         return OptimizationResult(
             fitness=1,
@@ -750,7 +773,7 @@ def test_orchestrator_runs_full_service_after_search_and_preserves_failure(tmp_p
     results = phase_results()
     phase_runner = MagicMock()
 
-    def run_phase(name, *args):
+    def run_phase(name, *args, **kwargs):
         result = results[name]
         return OptimizationResult(
             fitness=1,
@@ -1398,8 +1421,6 @@ def test_enabling_full_service_revalidates_retained_config(tmp_path):
 def test_final_report_contains_selected_results_and_complete_deployment(
     tmp_path, slo_met, pd_plugin, rounds, ttft_slo, fine_tune_mode
 ):
-    from optix.optimizer.pd_report import write_final_report
-
     runner = make_runner(tmp_path, pd_plugin)
     config = runner.settings.pd_disagg
     config.decode.benchmark_run_count = 3
@@ -1466,6 +1487,89 @@ def test_final_report_contains_selected_results_and_complete_deployment(
     assert json.dumps(deployment, ensure_ascii=False, indent=2) in text
     assert "此部署记录未保存原始设备池总量，无法确定池内闲置卡数" in text
     assert "理论 P:D = 0.5:1" in text
+
+
+@pytest.mark.parametrize("bound_roles", [("prefill", "decode"), ("prefill",)])
+def test_final_report_phrases_actual_phase_bindings(tmp_path, pd_plugin, bound_roles):
+    runner = make_runner(tmp_path, pd_plugin)
+    config = runner.settings.pd_disagg
+    cluster_bindings = {
+        role: {
+            "node_count": 2,
+            "chips_per_node": 8,
+            "file": str(tmp_path / f"cluster_{role}.toml"),
+        }
+        for role in bound_roles
+    }
+    summary = {
+        "run_id": "bindings",
+        "status": "completed",
+        "artifacts": {},
+        "cluster_bindings": cluster_bindings,
+        **{role: {"status": "success"} for role in bound_roles},
+    }
+
+    path = write_final_report(tmp_path, summary, config)
+    text = path.read_text(encoding="utf-8")
+
+    if len(bound_roles) == 2:
+        for role in ("prefill", "decode"):
+            assert f"{role}：绑定 2 台机器×8 卡，搜索成功运行" in text
+        return
+    assert "prefill：绑定 2 台机器×8 卡，搜索成功运行" in text
+    assert "decode：绑定" not in text
+    assert "未自动核对硬件一致性" in text
+
+
+@pytest.mark.parametrize(
+    "phase_statuses, mixed",
+    [
+        ({"prefill": {"status": "success"}, "decode": {"status": "failed"}}, True),
+        ({}, False),
+    ],
+)
+def test_final_report_marks_unsuccessful_bound_phases_as_planned(tmp_path, pd_plugin, phase_statuses, mixed):
+    runner = make_runner(tmp_path, pd_plugin)
+    config = runner.settings.pd_disagg
+    summary = {
+        "run_id": "planned",
+        "status": "failed",
+        "artifacts": {},
+        "cluster_bindings": {
+            "prefill": {"node_count": 2, "chips_per_node": 8, "file": str(tmp_path / "cluster_prefill.toml")},
+            "decode": {"node_count": 2, "chips_per_node": 8, "file": str(tmp_path / "cluster_decode.toml")},
+        },
+        **phase_statuses,
+    }
+
+    path = write_final_report(tmp_path, summary, config)
+    text = path.read_text(encoding="utf-8")
+
+    if mixed:
+        assert "prefill：绑定 2 台机器×8 卡，搜索成功运行" in text
+        assert "decode：绑定 2 台机器×8 卡，搜索未成功运行，指标未测量" in text
+    else:
+        assert "prefill：绑定 2 台机器×8 卡，搜索未成功运行，指标未测量" in text
+        assert "decode：绑定 2 台机器×8 卡，搜索未成功运行，指标未测量" in text
+
+
+@pytest.mark.parametrize("record_bindings", [True, False])
+def test_final_report_hardware_section_follows_binding_provenance(tmp_path, pd_plugin, record_bindings):
+    runner = make_runner(tmp_path, pd_plugin)
+    config = runner.settings.pd_disagg
+    summary = {"run_id": "bindings", "status": "completed", "artifacts": {}}
+    if record_bindings:
+        summary["cluster_bindings"] = {}  # search flow without bindings; absent key means imported results
+
+    path = write_final_report(tmp_path, summary, config)
+    text = path.read_text(encoding="utf-8")
+
+    if record_bindings:
+        assert "硬件一致性：未采集单侧搜索与部署节点的卡型号" in text
+        assert "硬件绑定：" not in text
+    else:
+        assert "硬件绑定" not in text
+        assert "硬件一致性" not in text
 
 
 def test_preflight_failure_still_outputs_one_report(tmp_path):
