@@ -68,6 +68,13 @@ except ModuleNotFoundError:
         MLA_PREPROCESS_RUNTIME_COLUMNS,
     )
 
+try:
+    from ..perf_utils import render_progress
+except ImportError:
+    from perf_utils import render_progress
+
+_render_progress = render_progress
+
 INPUT_SHAPES = "Input Shapes"
 INPUT_DTYPES = "Input Data Types"
 INPUT_FORMATS = "Input Formats"
@@ -215,14 +222,6 @@ class FiaRuntimeMetadata:
     attn_state: str
     kv_cache_mode: str
     metadata_completeness: str
-
-
-def _render_progress(current: int, total: int, width: int = 30) -> str:
-    if total <= 0:
-        return f"[{'-' * width}]"
-    ratio = min(max(current / total, 0.0), 1.0)
-    filled = min(width, int(ratio * width))
-    return f"[{'#' * filled}{'-' * (width - filled)}]"
 
 
 def print_progress(*, stage: str, current: int, total: int, detail: str = "") -> None:

@@ -66,7 +66,10 @@ from tensor_cast.performance_model.profiling_database.interpolating_data_source 
 from tensor_cast.performance_model.profiling_database.profiling_data_source import (
     ProfilingDataSource,
 )
+from tools.perf_data_collection.perf_utils import sha256_file
 from tools.perf_data_collection.signature_utils import get_sig
+
+_sha256 = sha256_file
 
 
 # The audit intentionally reuses production interpolation internals instead of
@@ -280,14 +283,6 @@ def build_strict_row_signature(
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _validated_database_file(path: Path, database_path: Path) -> Path:

@@ -30,12 +30,17 @@ import tempfile
 from typing import TYPE_CHECKING
 
 try:
-    from signature_utils import canonicalize_shape_columns
+    from signature_utils import canonicalize_shape_columns, normalize_op_name as normalize_op_name
 except ModuleNotFoundError:
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from signature_utils import canonicalize_shape_columns
+    from signature_utils import canonicalize_shape_columns, normalize_op_name as normalize_op_name
+
+try:
+    from ..perf_utils import VERSION_DIR_PATTERN
+except ImportError:
+    from perf_utils import VERSION_DIR_PATTERN
 
 if TYPE_CHECKING:
     import torch
@@ -56,7 +61,6 @@ SUPPORTED_DEVICES = [
 ]
 DEFAULT_DEVICE = "ATLAS_800_A3_752T_128G_DIE"
 DEFAULT_REPLAY_REPEAT_COUNT = 30
-VERSION_DIR_PATTERN = re.compile(r"^vllm.+_torch.+_cann.+$")
 DEFAULT_UPDATE_MODE = "all"
 SUPPORTED_UPDATE_MODES = ("all", "missing-only")
 MICROBENCH_DURATION = "Average Duration(us)"
@@ -341,17 +345,6 @@ def resolve_version_dir_name(
         torch_version=resolved_torch,
         cann_version=resolved_cann,
     )
-
-
-def normalize_op_name(name: str) -> str:
-    normalized = name.strip()
-    if normalized.endswith("_run.py"):
-        normalized = normalized.removesuffix("_run.py")
-    elif normalized.endswith("_run"):
-        normalized = normalized.removesuffix("_run")
-    elif normalized.endswith(".csv"):
-        normalized = normalized.removesuffix(".csv")
-    return normalized
 
 
 def resolve_device_type(runtime_torch) -> str:

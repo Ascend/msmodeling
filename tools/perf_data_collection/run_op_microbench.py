@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import importlib.util
 import json
 import math
@@ -57,6 +56,13 @@ except ImportError:
         describe_adapter,
         get_adapter,
     )
+
+try:
+    from .perf_utils import VERSION_DIR_CAPTURE_PATTERN, sha256_file
+except ImportError:
+    from perf_utils import VERSION_DIR_CAPTURE_PATTERN, sha256_file
+
+_sha256 = sha256_file
 
 
 SCHEMA_VERSION = 1
@@ -97,7 +103,7 @@ PROFILING_STD_DURATION = "Profiling Std Duration(us)"
 PROFILING_AVERAGE_PREFIX = "Profiling Average "
 
 KERNEL_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-VERSION_DIR_PATTERN = re.compile(r"^vllm(?P<vllm>[^_]+)_torch(?P<torch>[^_]+)_cann(?P<cann>.+)$")
+VERSION_DIR_PATTERN = VERSION_DIR_CAPTURE_PATTERN
 REPLAY_REQUIRED_COLUMNS = {
     "Input Shapes",
     "Input Data Types",
@@ -473,14 +479,6 @@ def _finite_float(value: Any) -> float | None:
 def _positive_float(value: Any) -> float | None:
     parsed = _finite_float(value)
     return parsed if parsed is not None and parsed > 0 else None
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def resolve_database_csv(source: Path, kernel_type: str) -> Path:

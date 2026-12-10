@@ -39,6 +39,13 @@ except ImportError:
         get_sig,
     )
 
+try:
+    from ..perf_utils import render_progress
+except ImportError:
+    from perf_utils import render_progress
+
+_render_progress = render_progress
+
 
 KEEP_COLUMNS = {
     "OP State",
@@ -53,14 +60,6 @@ OUTPUT_SHAPES_COLUMN = "Output Shapes"
 ZERO_VALUE = "0"
 LATENCY_HEADER_KEYWORDS = ("duration", "latency", "time", "cycles", "ratio", "miss", "utilization")
 MISSING_SHAPE_TOKENS = {"", "N/A", "NA", "NULL", "NONE", "UNDEFINED"}
-
-
-def _render_progress(current: int, total: int, width: int = 30) -> str:
-    if total <= 0:
-        return f"[{'-' * width}]"
-    ratio = min(max(current / total, 0.0), 1.0)
-    filled = min(width, int(ratio * width))
-    return f"[{'#' * filled}{'-' * (width - filled)}]"
 
 
 def print_progress(

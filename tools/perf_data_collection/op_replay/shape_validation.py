@@ -28,6 +28,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    from ..perf_utils import split_slots
+except ImportError:
+    from perf_utils import split_slots
+
+_split_slots = split_slots
+
 
 ABSENT_DTYPES = {"", "DT_UNDEFINED", "UNDEFINED", "NULL", "NONE"}
 ABSENT_FORMATS = {"", "NULL", "NONE", "UNDEFINED"}
@@ -49,13 +56,6 @@ def replay_script_path(kernel_type: str, replay_dir: Path | None = None) -> Path
 
 def has_replay_script(kernel_type: str, replay_dir: Path | None = None) -> bool:
     return replay_script_path(kernel_type, replay_dir).is_file()
-
-
-def _split_slots(value: str) -> list[str]:
-    text = str(value or "").strip().strip('"')
-    if not text:
-        return []
-    return [slot.strip().strip('"') for slot in text.split(";")]
 
 
 def _parse_shape_slots(value: str) -> tuple[list[tuple[int, ...] | None], list[str]]:

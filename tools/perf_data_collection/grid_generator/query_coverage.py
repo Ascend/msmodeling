@@ -44,6 +44,13 @@ from .utils import (
     profile_dedupe_key,
 )
 
+try:
+    from ..perf_utils import split_slots
+except ImportError:
+    from perf_utils import split_slots
+
+_split_slots = split_slots
+
 
 _MATMUL_KERNELS = {
     "MatMulV2",
@@ -104,13 +111,6 @@ _DTYPE_ALIASES = {
     "DT_FLOAT": "FLOAT",
     "DT_BOOL": "BOOL",
 }
-
-
-def _split_slots(value: str) -> list[str]:
-    raw = str(value or "").strip().strip('"')
-    if not raw:
-        return []
-    return [part.strip().strip('"') for part in raw.split(";")]
 
 
 def _dtype_key(value: str, *, preserve_fp16: bool = False) -> str:
