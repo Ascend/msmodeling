@@ -435,6 +435,39 @@ def test_scenario_command_forwards_actual_optimizer_flags(tmp_path: Path) -> Non
     assert len(identities) == 4
 
 
+def test_pcp_axis_is_consistent_between_identity_command_and_expansion(tmp_path: Path):
+    """Review (h7star): the workload id, the command and the expansion must agree on PCP."""
+    from tools.perf_data_collection.grid_generator.query_workloads import _expand_parallel_combinations
+
+    base = dict(
+        model_id="example/model",
+        device="TEST_DEVICE",
+        num_devices=8,
+        input_length=1024,
+        output_length=128,
+        max_batched_tokens=None,
+        tp_sizes=(1,),
+        ep_sizes=(1,),
+        moe_dp_sizes=(1,),
+        dcp_sizes=(1,),
+        mtp_tokens=(),
+    )
+    default = WorkloadScenario(**base)
+    pcp_one = WorkloadScenario(**base, pcp_sizes=(1,))
+    # A different PCP degree must never reuse another workload's command line.
+    assert default.workload_id != pcp_one.workload_id
+    assert default.command(tmp_path) != pcp_one.command(tmp_path)
+
+    searched = WorkloadScenario(**(base | {"tp_sizes": (1, 2)}), pcp_sizes=(1, 2, 4, 8))
+    # The declared Cartesian size counts the PCP axis and matches what runs.
+    assert searched.parallel_combinations == 8
+    expanded = _expand_parallel_combinations([searched])
+    # tp=2 with pcp=8 exceeds the 8 devices, so that pair is dropped as illegal.
+    assert len(expanded) == 7
+    assert len({scenario.workload_id for scenario in expanded}) == len(expanded)
+    assert all(scenario.pcp_sizes and ("--pcp-sizes" in scenario.command(tmp_path)) for scenario in expanded)
+
+
 @pytest.mark.parametrize("value", (0, -1, True, "4"))
 def test_scenario_command_rejects_invalid_local_tp_sizes(tmp_path: Path, value) -> None:
     scenario = _scenario()

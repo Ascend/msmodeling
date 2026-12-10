@@ -543,6 +543,7 @@ UI: dict[str, UIFieldProps] = {
         hidden=True,
         default=1,
     ),
+    "pcp-size": UIFieldProps(hidden=True, default=1),
     "dp-size": UIFieldProps(
         label=I18nText("数据并行", "Data Parallel Size"),
         tooltip=I18nText(

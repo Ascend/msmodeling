@@ -92,6 +92,7 @@ SPEC_FIELDS = {
     "ep_sizes",
     "moe_dp_sizes",
     "dcp_sizes",
+    "pcp_sizes",
     "num_mtp_tokens",
     "mtp_acceptance_rates",
     "quantize_linear_action",
@@ -372,6 +373,8 @@ def _build_source_scenario(scenario_label: str, config: dict[str, Any]) -> Workl
     )
     dcp_raw = config.get("dcp_sizes")
     dcp_sizes = None if dcp_raw is None else _size_list(scenario_label, "dcp_sizes", dcp_raw, num_devices)
+    pcp_raw = config.get("pcp_sizes")
+    pcp_sizes = None if pcp_raw is None else _size_list(scenario_label, "pcp_sizes", pcp_raw, num_devices)
     if tp_raw is None and ep_raw is None and moe_dp_raw is None:
         # Backward-compatible CLI default: search TP with the default range.
         tp_sizes = []
@@ -457,6 +460,7 @@ def _build_source_scenario(scenario_label: str, config: dict[str, Any]) -> Workl
         num_devices,
     )
     dcp_candidates = resolve_search_sizes(dcp_sizes, num_devices, 1)
+    pcp_candidates = resolve_search_sizes(pcp_sizes, num_devices, 1)
     if mtp_candidates:
         mtp_resolved = list(mtp_candidates)
     if tp_candidates is None or not tp_candidates:
@@ -473,6 +477,7 @@ def _build_source_scenario(scenario_label: str, config: dict[str, Any]) -> Workl
         ep_sizes=tuple(ep_candidates),
         moe_dp_sizes=tuple(moe_dp_candidates),
         dcp_sizes=tuple(dcp_candidates),
+        pcp_sizes=tuple(pcp_candidates),
         mtp_tokens=tuple(mtp_resolved),
         pp_sizes=pp_sizes,
         pp_layer_partitions=pp_layer_partitions,
@@ -615,6 +620,11 @@ def _expand_with_optimizer_candidates(
                 if source_scenario.pp_sizes
                 else list(source_scenario.dcp_sizes)
             ),
+            pcp_sizes=(
+                _configured_size_values(config, "pcp_sizes")
+                if source_scenario.pp_sizes
+                else list(source_scenario.pcp_sizes)
+            ),
             # EP token-domain enforcement (issue #456) applies only when the
             # scenario runs the SP / dispatch_ffn_combine model path; moe_tp > 1
             # with EP stays a formal contract elsewhere.
@@ -639,6 +649,7 @@ def _expand_with_optimizer_candidates(
             ep_sizes=(candidate.ep_size,),
             moe_dp_sizes=(candidate.moe_dp_size,),
             dcp_sizes=(candidate.dcp_size,),
+            pcp_sizes=(candidate.pcp_size,),
             mtp_tokens=(candidate.num_mtp_tokens,),
             pp_layer_partitions=((candidate.layer_partition,) if candidate.layer_partition is not None else ()),
         )

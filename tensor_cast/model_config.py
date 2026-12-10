@@ -308,6 +308,13 @@ class ParallelConfig:
     it only layers sequence-sharding semantics onto the TP partitioning. The KV
     cache is sliced along the sequence dimension so per-device per-sequence KV
     occupancy drops to ``1 / decode_context_parallel_size``."""
+    prefill_context_parallel_size: int = 1
+    """Prefill Context Parallel (PCP) size. Unlike DCP, PCP expands world_size:
+    ``world = PCP × TP × DP × PP``. Each PCP rank holds a full TP/EP weight
+    shard; KV cache is replicated (not sliced) across PCP ranks. Token dimension
+    is split via head-tail (DualChunkSwap) so each rank processes ~L/PCP tokens
+    during prefill. PCP is mutually exclusive with ``enable_sequence_parallel``
+    in P0."""
     shared_expert_global_tp: bool = False
 
     def has_attn_tp(self) -> bool:
@@ -315,6 +322,9 @@ class ParallelConfig:
 
     def has_dcp(self) -> bool:
         return self.decode_context_parallel_size > 1
+
+    def has_pcp(self) -> bool:
+        return self.prefill_context_parallel_size > 1
 
     def has_o_proj_tp(self) -> bool:
         return self.o_proj_tensor_parallel_size > 1
@@ -330,6 +340,26 @@ class ParallelConfig:
 
     def has_vision_tp(self) -> bool:
         return self.vision_tensor_parallel_size > 1
+
+    def _resolve_parallel_domain(self, tensor_size, data_size, domain_name):
+        """Resolve one TP/DP domain under world = TP × DP × PP × PCP."""
+        if tensor_size is None:
+            tensor_size = self.tensor_parallel_size
+        if data_size is None:
+            data_size = (
+                self.world_size // tensor_size // self.pipeline_parallel_size // self.prefill_context_parallel_size
+            )
+        if (
+            tensor_size * data_size * self.pipeline_parallel_size * self.prefill_context_parallel_size
+            != self.world_size
+        ):
+            raise ValueError(
+                f"{domain_name}: tensor_size ({tensor_size}) * data_size ({data_size}) * "
+                f"pipeline_parallel_size ({self.pipeline_parallel_size}) * "
+                f"prefill_context_parallel_size ({self.prefill_context_parallel_size}) "
+                f"must equal world_size ({self.world_size})"
+            )
+        return tensor_size, data_size
 
     def __post_init__(self) -> None:
         if self.vision_tensor_parallel_size < 1:
@@ -352,17 +382,35 @@ class ParallelConfig:
                 f"world_size ({self.world_size}) must be divisible by "
                 f"pipeline_parallel_size ({self.pipeline_parallel_size})"
             )
-        if self.data_parallel_size is None:
-            self.data_parallel_size = self.world_size // self.tensor_parallel_size // self.pipeline_parallel_size
 
-        if self.tensor_parallel_size * self.data_parallel_size * self.pipeline_parallel_size != self.world_size:
+        # PCP expands world_size: world = PCP × TP × DP × PP.
+        # Validate divisibility before deriving dp_size.
+        if self.prefill_context_parallel_size < 1:
+            raise ValueError(f"prefill_context_parallel_size ({self.prefill_context_parallel_size}) must be >= 1")
+        if (
+            self.world_size
+            % (self.tensor_parallel_size * self.pipeline_parallel_size * self.prefill_context_parallel_size)
+            != 0
+        ):
             raise ValueError(
+                f"world_size ({self.world_size}) must be divisible by "
                 f"tensor_parallel_size ({self.tensor_parallel_size}) * "
-                f"data_parallel_size ({self.data_parallel_size}) * "
-                f"pipeline_parallel_size ({self.pipeline_parallel_size}) "
-                f"must equal world_size ({self.world_size})"
+                f"pipeline_parallel_size ({self.pipeline_parallel_size}) * "
+                f"prefill_context_parallel_size ({self.prefill_context_parallel_size})"
             )
 
+        self.tensor_parallel_size, self.data_parallel_size = self._resolve_parallel_domain(
+            self.tensor_parallel_size,
+            self.data_parallel_size,
+            "attention",
+        )
+
+        # Local TP (shared expert / KDA projections) keeps the attention token
+        # domain global, so it requires TP = PP = PCP = DCP = 1 and a DP size
+        # that each local TP size divides.
+        # MoE EP/MC2 spans DP × PCP × TP on vllm-ascend. PCP therefore
+        # remains inside the stage-local MoE token domain; only ordinary DP
+        # is divided out when deriving data_parallel_size above.
         for name in ("shared_expert_tp_size", "qkv_iproj_tp_size", "gproj_tp_size"):
             size = getattr(self, name)
             if type(size) is not int or size < 1:
@@ -374,11 +422,11 @@ class ParallelConfig:
                     self.tensor_parallel_size != 1
                     or self.source_pipeline_parallel_size != 1
                     or self.pipeline_parallel_size != 1
+                    or self.prefill_context_parallel_size != 1
                     or self.ulysses_size != 1
                     or self.decode_context_parallel_size != 1
                 ):
                     raise InvalidLocalTPError(f"{name} > 1 requires global TP, PP, PCP and DCP sizes of 1")
-
         moe_world_size = self.world_size // self.pipeline_parallel_size
 
         # DCP reuses the TP communication domain, so its group is a contiguous
@@ -404,68 +452,29 @@ class ParallelConfig:
                 f"must equal pipeline stage world_size ({moe_world_size}) "
                 f"derived from world_size ({self.world_size}) / pipeline_parallel_size ({self.pipeline_parallel_size})"
             )
-        if self.o_proj_tensor_parallel_size is None:
-            self.o_proj_tensor_parallel_size = self.tensor_parallel_size
-        if self.o_proj_data_parallel_size is None:
-            self.o_proj_data_parallel_size = (
-                self.world_size // self.o_proj_tensor_parallel_size // self.pipeline_parallel_size
-            )
-        if (
-            self.o_proj_tensor_parallel_size * self.o_proj_data_parallel_size * self.pipeline_parallel_size
-            != self.world_size
-        ):
-            raise ValueError(
-                f"o_proj_tensor_parallel_size ({self.o_proj_tensor_parallel_size}) * "
-                f"o_proj_data_parallel_size ({self.o_proj_data_parallel_size}) * "
-                f"pipeline_parallel_size ({self.pipeline_parallel_size}) "
-                f"must equal world_size ({self.world_size})"
-            )
+        self.o_proj_tensor_parallel_size, self.o_proj_data_parallel_size = self._resolve_parallel_domain(
+            self.o_proj_tensor_parallel_size,
+            self.o_proj_data_parallel_size,
+            "o_proj",
+        )
 
-        if self.mlp_tensor_parallel_size is None:
-            self.mlp_tensor_parallel_size = self.tensor_parallel_size
-        if self.mlp_data_parallel_size is None:
-            self.mlp_data_parallel_size = (
-                self.world_size // self.mlp_tensor_parallel_size // self.pipeline_parallel_size
-            )
-        if self.mlp_tensor_parallel_size * self.mlp_data_parallel_size * self.pipeline_parallel_size != self.world_size:
-            raise ValueError(
-                f"mlp_tensor_parallel_size ({self.mlp_tensor_parallel_size}) * "
-                f"mlp_data_parallel_size ({self.mlp_data_parallel_size}) * "
-                f"pipeline_parallel_size ({self.pipeline_parallel_size}) "
-                f"must equal world_size ({self.world_size})"
-            )
+        self.mlp_tensor_parallel_size, self.mlp_data_parallel_size = self._resolve_parallel_domain(
+            self.mlp_tensor_parallel_size,
+            self.mlp_data_parallel_size,
+            "mlp",
+        )
 
-        if self.lmhead_tensor_parallel_size is None:
-            self.lmhead_tensor_parallel_size = self.tensor_parallel_size
-        if self.lmhead_data_parallel_size is None:
-            self.lmhead_data_parallel_size = (
-                self.world_size // self.lmhead_tensor_parallel_size // self.pipeline_parallel_size
-            )
-        if (
-            self.lmhead_tensor_parallel_size * self.lmhead_data_parallel_size * self.pipeline_parallel_size
-            != self.world_size
-        ):
-            raise ValueError(
-                f"lmhead_tensor_parallel_size ({self.lmhead_tensor_parallel_size}) * "
-                f"lmhead_data_parallel_size ({self.lmhead_data_parallel_size}) * "
-                f"pipeline_parallel_size ({self.pipeline_parallel_size}) "
-                f"must equal world_size ({self.world_size})"
-            )
+        self.lmhead_tensor_parallel_size, self.lmhead_data_parallel_size = self._resolve_parallel_domain(
+            self.lmhead_tensor_parallel_size,
+            self.lmhead_data_parallel_size,
+            "lmhead",
+        )
 
-        if self.vision_data_parallel_size is None:
-            self.vision_data_parallel_size = (
-                self.world_size // self.vision_tensor_parallel_size // self.pipeline_parallel_size
-            )
-        if (
-            self.vision_tensor_parallel_size * self.vision_data_parallel_size * self.pipeline_parallel_size
-            != self.world_size
-        ):
-            raise ValueError(
-                f"vision_tensor_parallel_size ({self.vision_tensor_parallel_size}) * "
-                f"vision_data_parallel_size ({self.vision_data_parallel_size}) * "
-                f"pipeline_parallel_size ({self.pipeline_parallel_size}) "
-                f"must equal world_size ({self.world_size})"
-            )
+        self.vision_tensor_parallel_size, self.vision_data_parallel_size = self._resolve_parallel_domain(
+            self.vision_tensor_parallel_size,
+            self.vision_data_parallel_size,
+            "vision",
+        )
 
     def _normalize_embedding_parallel(self) -> None:
         if self.embedding_parallel is None or self.embedding_parallel == "":

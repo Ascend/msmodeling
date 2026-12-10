@@ -36,7 +36,12 @@ from tensor_cast.model_config import ParallelConfig, QuantConfig
 
 
 def _make_resolver(
-    ep_size: int = 1, tp_size: int = 2, dp_size: int = 2, moe_dp_size: int = 1, sp_or_dfc: bool = False
+    ep_size: int = 1,
+    tp_size: int = 2,
+    dp_size: int = 2,
+    moe_dp_size: int = 1,
+    sp_or_dfc: bool = False,
+    pcp_size: int = 1,
 ) -> ConfigResolver:
     """Build a ConfigResolver with mocked internals, no network needed.
 
@@ -54,6 +59,7 @@ def _make_resolver(
     parallel_config.tensor_parallel_size = tp_size
     parallel_config.data_parallel_size = dp_size
     parallel_config.moe_data_parallel_size = moe_dp_size
+    parallel_config.prefill_context_parallel_size = pcp_size
     model_config = MagicMock()
     model_config.parallel_config = parallel_config
     resolver.model_config = model_config
@@ -165,6 +171,27 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
         self.assertIn("EP (4) x MOE-DP (1)", str(ctx.exception))
         self.assertIn("TP (2) x DP (4)", str(ctx.exception))
         self.assertIn("--moe-tp-size", str(ctx.exception))
+
+    def test_ep_domain_includes_the_pcp_token_slice(self):
+        """8 cards, TP1/PCP8/EP8/MOE-DP1: EP spans TP x DP x PCP, so it passes."""
+        resolver = _make_resolver(ep_size=8, tp_size=1, dp_size=1, moe_dp_size=1, sp_or_dfc=True, pcp_size=8)
+        moe_config = MagicMock()
+        moe_config.enable_shared_expert_tp = False
+        moe_config.host_external_shared_experts = False
+        resolver.model_config.moe_config = moe_config
+        resolver.validate_moe_parallel_config()  # should not raise
+
+    def test_ep_domain_mismatch_reports_pcp(self):
+        """EP x MOE-DP must still cover the PCP slice when PCP > 1."""
+        resolver = _make_resolver(ep_size=4, tp_size=1, dp_size=1, moe_dp_size=1, sp_or_dfc=True, pcp_size=2)
+        moe_config = MagicMock()
+        moe_config.enable_shared_expert_tp = False
+        moe_config.host_external_shared_experts = False
+        resolver.model_config.moe_config = moe_config
+        with self.assertRaises(ValueError) as ctx:
+            resolver.validate_moe_parallel_config()
+        self.assertIn("EP (4) x MOE-DP (1)", str(ctx.exception))
+        self.assertIn("TP (1) x DP (1) x PCP (2)", str(ctx.exception))
 
     def test_ep_domain_mismatch_allowed_without_sp_or_dfc(self):
         """moe_tp > 1 with EP stays a formal contract without SP / dispatch_ffn_combine.

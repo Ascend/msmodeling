@@ -247,6 +247,18 @@ DCP_SIZE = Param(
     cli_help="Decode Context Parallel size. Reuses TP devices and must divide --tp-size.",
 )
 
+PCP_SIZE = Param(
+    name="pcp-size",
+    data_type="integer",
+    default=1,
+    min=1,
+    group="Parallelism",
+    cli_metavar="<N>",
+    cli_help="Prefill Context Parallel size. Expands world_size (world = PCP × TP × DP × PP) "
+    "and splits the token dimension during prefill via head-tail (DualChunkSwap). "
+    "Mutually exclusive with --enable-sequence-parallel in P0.",
+)
+
 MOE_TP_SIZE = Param(
     name="moe-tp-size",
     data_type="integer",
@@ -478,6 +490,7 @@ SPEC = ModuleSpec(
         TP_SIZE,
         PP_SIZE,
         DCP_SIZE,
+        PCP_SIZE,
         DP_SIZE,
         EP_SIZE,
         O_PROJ_TP_SIZE,

@@ -81,12 +81,15 @@ class DsparkMLAAttention(MultiheadLatentAttentionTensorCast):
     def _use_mlapo_fusion(self):
         return not self.config.disable_mlapo
 
-    def _write_unfused_mla_cache(self, kv, rope, cache, slots):
+    def _write_unfused_mla_cache(self, kv, rope, cache, slots, pcp_slots=None, already_global=False):
         if slots is not None and self.dcp_group.world_size > 1:
             slots = torch.ops.tensor_cast.context_parallel_owner_slots(
                 slots, self.dcp_group.world_size, self.dcp_group.rank_in_group
             )
-        return super()._write_unfused_mla_cache(kv, rope, cache, slots)
+        # Keep the base signature: the MLA base gathers PCP KV rows and rewrites
+        # ``pcp_slots``; dropping the argument here silently fell back to the 4
+        # positional form and raised a TypeError on every DSpark draft write.
+        return super()._write_unfused_mla_cache(kv, rope, cache, slots, pcp_slots, already_global=already_global)
 
     def _setup_kv_b_decomposition(self, tp_group):
         # kv_b_proj is physically sharded by this draft's TP plan. Never shard it twice.

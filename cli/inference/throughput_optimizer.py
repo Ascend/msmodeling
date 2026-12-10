@@ -168,6 +168,7 @@ def arg_parse():
     # DCP reuses TP devices, so its candidates are bounded by TP (hence num_devices), not
     # by a separate device budget; the per-combination tp % dcp == 0 check happens below.
     args.dcp_sizes = _normalize_and_validate(args.dcp_sizes, "dcp-sizes", args.num_devices)
+    args.pcp_sizes = _normalize_and_validate(args.pcp_sizes, "pcp-sizes", args.num_devices)
 
     # Parse pp_layer_partitions from JSON string to list[list[int]]
     if args.pp_layer_partitions is not None:
@@ -202,22 +203,29 @@ def arg_parse():
             ),
         )
         dcp_candidates = resolve_search_sizes(args.dcp_sizes, args.num_devices, 1)
-        total_combinations = count_search_combinations(
-            tp_candidates,
-            ep_candidates,
-            moe_dp_candidates,
-            mtp_candidates,
-        ) * len(dcp_candidates)
+        pcp_candidates = resolve_search_sizes(args.pcp_sizes, args.num_devices, 1)
+        total_combinations = (
+            count_search_combinations(
+                tp_candidates,
+                ep_candidates,
+                moe_dp_candidates,
+                mtp_candidates,
+            )
+            * len(dcp_candidates)
+            * len(pcp_candidates)
+        )
 
         has_valid_combination = any(
             args.num_devices % tp == 0
             and args.num_devices % ep == 0
             and args.num_devices % (ep * moe_dp) == 0
             and tp % dcp == 0
+            and args.num_devices % (tp * pcp) == 0
             for tp in tp_candidates
             for ep in ep_candidates
             for moe_dp in moe_dp_candidates
             for dcp in dcp_candidates
+            for pcp in pcp_candidates
         )
         if not has_valid_combination:
             parser.error(
@@ -233,10 +241,10 @@ def arg_parse():
             args.search_combination_warning = (
                 "Large number of parallel search combinations "
                 f"({total_combinations} = TP:{len(tp_candidates)} x EP:{len(ep_candidates)} "
-                f"x MOE-DP:{len(moe_dp_candidates)} x {spec_label}:{len(mtp_candidates)} x DCP:{len(dcp_candidates)}). "
+                f"x MOE-DP:{len(moe_dp_candidates)} x {spec_label}:{len(mtp_candidates)} x DCP:{len(dcp_candidates)} x PCP:{len(pcp_candidates)}). "
                 "Optimization may take a long time. Consider narrowing --tp-sizes, --ep-sizes, "
-                "--moe-dp-sizes, --num-mtp-tokens/--num-speculative-tokens, or --dcp-sizes; "
-                "or increase --max-search-combinations."
+                "--moe-dp-sizes, --num-mtp-tokens/--num-speculative-tokens, --dcp-sizes, or --pcp-sizes; "
+                "or increase --max-search-combinations.",
             )
 
     return args

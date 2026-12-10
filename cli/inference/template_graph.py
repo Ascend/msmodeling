@@ -44,6 +44,7 @@ def legacy_capture_argv(argv):
         '--ep': '--ep-size',
         '--moe-dp': '--moe-dp-size',
         '--dcp': '--dcp-size',
+        '--pcp': '--pcp-size',
         '--quant-linear': '--quantize-linear-action',
         '--quant-attention': '--quantize-attention-action',
         '--layers': '--num-hidden-layers-override',
@@ -211,12 +212,22 @@ def main(argv=None):
         if action == 'build':
             return _build(args, args.num_hidden_layers_override)
         config = config_from_args(args)
-        world = max(args.tp_size, args.ep_size, args.dcp_size) * args.moe_dp_size
+        world = max(args.tp_size, args.ep_size, args.dcp_size) * args.moe_dp_size * args.pcp_size
         if args.num_devices is not None and args.num_devices != world:
-            raise ValueError('This template layout requires num-devices = max(TP,EP,DCP)*MOE-DP')
+            raise ValueError('This template layout requires num-devices = max(TP,EP,DCP)*MOE-DP*PCP')
         if action == 'capture':
             if args.device != 'TEST_DEVICE':
                 raise ValueError('Template corpus capture currently requires --device TEST_DEVICE')
+            if args.pcp_size != 1:
+                # The capture identity (cache key, served signature, single-model
+                # loader) does not encode PCP yet, so a PCP>1 capture would be
+                # silently reused for / produced as the PCP=1 graph. Refuse
+                # instead of emitting a capture that lies about its layout.
+                raise ValueError(
+                    'Template corpus capture does not support --pcp-size > 1 yet: the capture '
+                    'identity does not encode the PCP degree, so the artifact would be indistinguishable '
+                    'from a PCP=1 capture. Run PCP simulation through text_generate / throughput_optimizer.'
+                )
             return write_capture(
                 argparse.Namespace(
                     B=config['B'],
@@ -225,6 +236,7 @@ def main(argv=None):
                     ep=args.ep_size,
                     moe_dp=args.moe_dp_size,
                     dcp=args.dcp_size,
+                    pcp=args.pcp_size,
                     decode=args.decode,
                     compile=args.compile,
                     num_mtp_tokens=args.num_mtp_tokens,

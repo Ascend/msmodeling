@@ -127,6 +127,51 @@ class AttentionMetadataBase:
     compressed_slot_mapping: Optional[torch.Tensor] = None
     """Logical compressed-cache slots for CSA2 source writes."""
 
+    pcp_restore_idx: Optional[torch.Tensor] = None
+    """Row permutation undoing DualChunkSwap after a PCP-group all_gather.
+
+    Layers that need the whole sequence (the KDA recurrent update and the
+    KV/Indexer cache updates) gather their rank slice over the PCP group and
+    apply this index to recover causal token order. ``None`` when PCP is off or
+    the batch has no prefill rows.
+    """
+
+    pcp_output_idx: Optional[torch.Tensor] = None
+    """Row permutation whose chunk ``r`` holds rank ``r``'s own rows.
+
+    Head-sharded layers reduce over the PCP group, so their row-parallel output
+    is reordered with this index before ``reduce_scatter``; chunk ``r`` then
+    lands on rank ``r`` with exactly the tokens that rank owns.
+    """
+
+    pcp_global_query_lens: Optional[torch.Tensor] = None
+    """Padded global query lengths seen by PCP gathered layers.
+
+    ``query_lens`` above is the PCP-local slice; layers that restore the global
+    batch must report the padded global length (``PCP * local``) to their cost
+    model or the per-request breakdown no longer matches the token count.
+    """
+
+    pcp_global_seq_lens: Optional[torch.Tensor] = None
+    """Padded global sequence lengths paired with ``pcp_global_query_lens``."""
+
+    pcp_local_context_lens: Optional[torch.Tensor] = None
+    """Cached prefix (in tokens) of each row; never token-sharded by PCP.
+
+    Prefix-cache hits and an explicit ``--context-length`` count as history, so
+    only the new token block is DualChunkSwap-projected. ``start_pos`` keeps
+    pointing at the end of the prefix; this field carries the per-row prefix so
+    a gathered row can split ``pcp_global_seq_lens`` into prefix and new tokens.
+    """
+
+    pcp_slot_mapping: Optional[torch.Tensor] = None
+    """Paged-cache slots for the PCP-gathered KV rows.
+
+    PCP splits the query sequence but keeps one replicated KV cache per rank, so
+    the paged-cache write covers every rank's rows and needs ``PCP * local``
+    slots instead of the local slice (vllm-ascend ``pcp_slot_mapping``).
+    """
+
     is_dcp_decode: bool = dataclasses.field(init=False, default=False)
     """Whether this batch is a DCP-eligible decode step. Resolved ONCE here on
     the host (``__post_init__``) so the ``torch.compile``-traced attention

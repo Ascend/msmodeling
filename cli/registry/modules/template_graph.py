@@ -48,6 +48,7 @@ REQUEST = [
     T.EP_SIZE,
     T.MOE_DP_SIZE,
     T.DCP_SIZE,
+    T.PCP_SIZE,
     T.NUM_HIDDEN_LAYERS_OVERRIDE,
 ]
 CAPTURE_SPEC = ModuleSpec(

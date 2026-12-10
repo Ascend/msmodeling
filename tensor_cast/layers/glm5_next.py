@@ -29,6 +29,7 @@ from .glm5 import Glm5SparseAttention
 from .kda_projection_tp import project_owner_inputs
 from .mla import tp_plan_nested_module_path
 from . import COLWISE_LINEAR
+from ..core.pcp import pcp_local_rows
 from ..utils import exact_division
 
 
@@ -100,6 +101,32 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
         raise ValueError("GLM5Next KDA requires attention_meta and per-layer recurrent state")
     if attention_mask is not None:
         hidden_states = torch.ops.tensor_cast.linear_attn_apply_padding_mask(hidden_states, attention_mask)
+
+    # Prefill Context Parallel restores the global batch before the recurrent
+    # update (vllm-ascend ``kda_pcp_gather``): the recurrence walks the sequence
+    # in causal order and cannot start from a DualChunkSwap rank slice, so every
+    # PCP rank all-gathers the whole sequence and then advances only its own head
+    # partition (``get_kda_parallel_size`` = TP x PCP). The o_proj partials are
+    # summed over TP and PCP with one all-reduce (vllm-ascend keeps the gathered
+    # rows, it does not reduce-scatter), then this rank selects its own rows back.
+    # Decode rows are never token-sharded, so a batch without the prefill
+    # permutations (mixed prefill/decode) keeps the rank-local path.
+    pcp_group = getattr(self, "tensor_cast_pcp_group", None)
+    restore_idx = getattr(metadata, "pcp_restore_idx", None)
+    restore_pcp_batch = pcp_group is not None and pcp_group.world_size > 1 and restore_idx is not None
+    token_dim = 1 if hidden_states.dim() == 3 else 0
+    if restore_pcp_batch:
+        hidden_states = pcp_group.all_gather(hidden_states, dim=token_dim)
+        hidden_states = torch.index_select(hidden_states, token_dim, restore_idx)
+        # The KDA cost model splits per request and validates that the lengths
+        # add up to the token count, so a gathered batch reports global lengths.
+        query_lens = getattr(metadata, "pcp_global_query_lens", None)
+        seq_lens = getattr(metadata, "pcp_global_seq_lens", None)
+        if query_lens is None or seq_lens is None:
+            query_lens, seq_lens = metadata.query_lens, metadata.seq_lens
+    else:
+        query_lens, seq_lens = metadata.query_lens, metadata.seq_lens
+
     heads = exact_division(self.num_heads, getattr(self, "tensor_cast_tp_size", 1))
     dim = self.head_dim
     rank = getattr(self, "tensor_cast_tp_rank", 0)
@@ -131,13 +158,30 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
         self.forget_gate.dt_bias[start:end],
         self.o_norm.weight,
         caches[self.layer_idx],
-        metadata.query_lens,
-        metadata.seq_lens,
+        query_lens,
+        seq_lens,
         metadata.is_decode_values,
         self.forget_gate.safe_gate_lower_bound,
         self.o_norm.variance_epsilon,
     )
-    return self.o_proj(output.flatten(-2))
+    output = self.o_proj(output.flatten(-2))
+    if restore_pcp_batch:
+        # KDA heads are partitioned over TP x PCP, so the o_proj output is a
+        # partial head sum over both axes. TP ranks hold the same gathered rows:
+        # reduce them first, then let the PCP all-reduce sum the remaining head
+        # partials on the full gathered sequence.
+        tp_group = getattr(self, "tensor_cast_tp_group", None)
+        if tp_group is not None and tp_group.world_size > 1:
+            output = tp_group.all_reduce(output)
+        output = pcp_group.all_reduce(output)
+        local_rows = pcp_local_rows(
+            metadata.query_lens.tolist(),
+            pcp_group.world_size,
+            pcp_group.rank_in_group,
+            device=output.device,
+        )
+        return torch.index_select(output, token_dim, local_rows)
+    return output
 
 
 def glm5_next_mhc_forward(self, hidden_streams):
@@ -177,8 +221,22 @@ def glm5_next_decoder_forward(
     post, comb, collapsed = self.attn_hc(hidden_states)
     collapsed = self.input_layernorm(collapsed)
     topk_indices = None
+    # The MTP block runs on its own PCP token domain: its prefill step already
+    # owns the gathered global rows ("global"), later steps own one replicated
+    # token ("replicated"). Main layers leave this unset and use the rank-local
+    # prefill path.
+    spec_step_idx = kwargs.get("spec_step_idx")
+    pcp_mode = None
+    if spec_step_idx is not None:
+        pcp_mode = "global" if spec_step_idx == 0 else "replicated"
     if self.block_type == "linear_attention":
-        output = self.self_attn(collapsed, cache_params=past_key_values, attention_mask=attention_mask, **kwargs)
+        output = self.self_attn(
+            collapsed,
+            cache_params=past_key_values,
+            attention_mask=attention_mask,
+            pcp_mode=pcp_mode,
+            **kwargs,
+        )
     else:
         if position_embeddings is None:
             position_embeddings = glm5_next_nope_position_embeddings(collapsed)
@@ -190,12 +248,18 @@ def glm5_next_decoder_forward(
             use_cache=use_cache,
             position_embeddings=position_embeddings,
             prev_topk_indices=prev_topk_indices,
+            pcp_mode=pcp_mode,
             **kwargs,
         )
     hidden_states = torch.ops.tensor_cast.hc_post(output, residual, post, comb, self.attn_hc.hc_mult)
     residual = hidden_states
     post, comb, collapsed = self.ffn_hc(hidden_states)
-    output = self.mlp(self.post_attention_layernorm(collapsed))
+    feed_forward_input = self.post_attention_layernorm(collapsed)
+    attention_meta = kwargs.get("attention_meta")
+    if getattr(self.mlp, "pcp_group", None) is not None and (attention_meta is not None or pcp_mode is not None):
+        output = self.mlp(feed_forward_input, attention_meta=attention_meta, pcp_mode=pcp_mode)
+    else:
+        output = self.mlp(feed_forward_input)
     return torch.ops.tensor_cast.hc_post(output, residual, post, comb, self.ffn_hc.hc_mult), topk_indices
 
 

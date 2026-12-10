@@ -324,6 +324,7 @@ class MoELayer(torch.nn.Module):
         tp_size: int = 1,
         tp_rank: int = 0,
         input_ids: Optional[torch.Tensor] = None,
+        return_logits: bool = False,
     ):
         """Compute top-k expert indices and routing weights.
 
@@ -335,8 +336,14 @@ class MoELayer(torch.nn.Module):
                 enabled (e.g., V4 family), the gate uses ``tid2eid[input_ids]``
                 to determine expert indices instead of top-k scoring.
                 Ignored for score-based routing.
+            return_logits: Also return the raw router logits. PCP MoE gathers
+                these over the context-parallel group before the global top-k,
+                which is why the wrapper needs the pre-top-k tensor.
         """
+        router_logits = None
         if self.moe_config.gate_router is not None:
+            if return_logits:
+                raise ValueError("PCP MoE routing requires a gate that exposes raw router logits")
             topk_indices, topk_weights = self.moe_config.gate_router(
                 self.gate,
                 hidden_states,
@@ -380,10 +387,13 @@ class MoELayer(torch.nn.Module):
                 if len(gate_output) == 3:
                     router_logits, topk_weights, topk_indices = gate_output
                 else:
+                    if return_logits:
+                        raise ValueError("PCP MoE routing requires a gate that exposes raw router logits")
                     topk_indices, topk_weights = gate_output[0], gate_output[1]
             elif isinstance(gate_output, torch.Tensor):
                 # Gate returns raw logits only (tensor output)
                 # Used by: DeepSeek3.1
+                router_logits = gate_output
                 top_k = self.top_k
                 topk_weights, topk_indices = torch.topk(gate_output, top_k, dim=-1)
             else:
@@ -392,6 +402,10 @@ class MoELayer(torch.nn.Module):
                 topk_indices = topk_indices.view(*hidden_states.shape[:-1], topk_indices.shape[-1])
                 topk_weights = topk_weights.view(*hidden_states.shape[:-1], topk_weights.shape[-1])
 
+        if return_logits:
+            if router_logits is None:
+                raise ValueError("PCP MoE routing requires a gate that exposes raw router logits")
+            return router_logits, topk_indices, topk_weights
         return topk_indices, topk_weights
 
     def forward(
@@ -432,11 +446,13 @@ class ParallelMoELayer(ModelWrapperBase):
         ep_group: ParallelGroup,
         num_external_shared_experts: int,
         num_redundant_experts: int,
+        pcp_group: Optional[ParallelGroup] = None,
         *,
         shared_expert_local_tp: bool = False,
     ):
         super().__init__(module)
         self.ep_group = ep_group
+        self.pcp_group = pcp_group if pcp_group is not None else _DEFAULT_PG
         self.has_ep = self.ep_group.world_size > 1
         self.num_external_shared_experts = num_external_shared_experts
         self.num_redundant_experts = num_redundant_experts
@@ -593,11 +609,71 @@ class ParallelMoELayer(ModelWrapperBase):
             torch.tensor_split(topk_weights, tp_size, dim=0)[tp_rank],
         )
 
+    def _forward_pcp(
+        self, hidden_states: torch.Tensor, input_ids: Optional[torch.Tensor], attention_meta
+    ) -> torch.Tensor:
+        """MoE for the PCP prefill domain: gather tokens, run experts, scatter back.
+
+        vllm-ascend replicates the gathered token domain on every PCP rank while
+        expert parallelism still partitions the experts. Routing therefore runs
+        globally (the gate logits are gathered before the top-k, and the MoE
+        layer never performs an all-to-all dispatch), each rank computes only its own
+        experts on the rows routed to them, and one reduce_scatter sums the
+        per-rank partial contributions back onto this rank's token slice.
+        """
+        pcp_group = self.pcp_group
+        shape = hidden_states.shape
+        x = hidden_states.reshape(-1, shape[-1])
+        router_logits, topk_indices, topk_weights = self._inner.route(x, input_ids=input_ids, return_logits=True)
+        fused = self._inner.fused_moe
+        global_lens = getattr(attention_meta, "pcp_global_query_lens", None) if attention_meta is not None else None
+        already_global = global_lens is not None and x.shape[0] == int(global_lens.sum())
+        if not already_global:
+            # The MTP block already owns the gathered rows; every other prefill
+            # layer enters with its rank-local slice. This is the single post-
+            # attention hidden gather of the layer (the attention epilogue must
+            # not gather the same tensor again); the router logits follow so the
+            # global top-k can run before ``init_routing_v2``.
+            local_tokens = x.shape[0]
+            x = pcp_group.all_gather(x.reshape(1, local_tokens, x.shape[-1]), dim=1).reshape(-1, x.shape[-1])
+            pcp_group.all_gather(router_logits.reshape(1, local_tokens, router_logits.shape[-1]), dim=1)
+            pcp_size = pcp_group.world_size
+            topk_indices = torch.cat([topk_indices] * pcp_size, dim=0)
+            topk_weights = torch.cat([topk_weights] * pcp_size, dim=0)
+        routed = fused(x, topk_indices, topk_weights, skip_shared_experts=True, pcp_replicated=True)
+        routed = routed.reshape(1, routed.shape[0], routed.shape[-1])
+        output = pcp_group.reduce_scatter(routed, dim=1)
+        if already_global:
+            # The MTP prefill block keeps its gathered residual stream, so after
+            # the scatter sums the expert partials the local rows are repeated
+            # back to the global row count for the residual add.
+            output = output.repeat(1, pcp_group.world_size, 1)
+        output = output.reshape(-1, output.shape[-1])
+        if fused.shared_experts is not None and self.num_external_shared_experts == 0:
+            # The shared expert (not EP-sharded) runs on the same token domain as
+            # the routed branch: the rank slice for a normal PCP layer, or the
+            # gathered rows for the MTP prefill block.
+            local_hidden = hidden_states.reshape(-1, shape[-1])
+            output = output + self._run_shared_experts(local_hidden)
+        return output.reshape(shape)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         input_ids: Optional[torch.Tensor] = None,
+        attention_meta=None,
+        pcp_mode=None,
     ):
+        pcp_group = getattr(self, "pcp_group", None)
+        if (
+            pcp_group is not None
+            and pcp_group.world_size > 1
+            and (
+                pcp_mode is not None
+                or (attention_meta is not None and getattr(attention_meta, "pcp_restore_idx", None) is not None)
+            )
+        ):
+            return self._forward_pcp(hidden_states, input_ids, attention_meta)
         if getattr(self, "sequence_parallel_input", False):
             return self._forward_sequence_parallel(hidden_states, input_ids)
         if self.shared_expert_local_tp and self.shared_expert_tp_enabled:
@@ -1025,7 +1101,10 @@ class FusedMoETensorCast(FusedMoEBase):
         topk_indices: torch.Tensor,  # [bsz, seq, topk]
         topk_weights: torch.Tensor,
         skip_shared_experts: bool = False,
+        pcp_replicated: bool = False,
     ) -> torch.Tensor:
+        if pcp_replicated:
+            return self._forward_pcp_replicated(hidden_states, topk_indices, topk_weights)
         original_shape = hidden_states.shape  # e.g., (2, 100, 4096)
         num_tokens = topk_indices.numel()
         threshold = int(getattr(config.moe_comm, "allgather_token_threshold", 0) or 0)
@@ -1117,6 +1196,39 @@ class FusedMoETensorCast(FusedMoEBase):
             final_hidden_states = final_hidden_states + self._run_shared_experts(hidden_states)
 
         return final_hidden_states.to(hidden_states.dtype)
+
+    def _forward_pcp_replicated(self, hidden_states, expert_indices, expert_weights):
+        """Run this rank's experts on the replicated PCP token domain.
+
+        Every PCP rank holds all routed pairs, but only the experts assigned to
+        it by EP actually compute. ``get_split_sizes`` gives the same expected
+        per-expert load it gives the all-to-all path, so the per-expert GMM
+        shapes stay comparable; the difference is purely the missing dispatch
+        collective. The local expert outputs are packed back into the global
+        routed-row layout (the untaken rows are zeros) so ``unpermute_tokens``
+        sees the same [tokens x top_k, hidden] contract as the ordinary path.
+        """
+        if self.experts is None:
+            raise ValueError("PCP replicated-token MoE requires local experts")
+        total_routed = expert_indices.numel()
+        split_sizes = self.get_split_sizes(total_routed, self.top_k)
+        local_counts = split_sizes[2][self.expert_idx_start : self.expert_idx_start + self.num_local_experts]
+        local_total = sum(local_counts)
+        routed = torch.ops.tensor_cast.init_routing_v2(hidden_states, expert_indices, self.allow_dispatch_ffn_combine)
+        chunks = routed.narrow(0, 0, local_total).split(local_counts)
+        outs = []
+        for expert_idx, chunk in enumerate(chunks):
+            rows = chunk.shape[0]
+            pad_size = (-rows) % self._global_tp_size
+            if pad_size > 0:
+                chunk = F.pad(chunk, (0, 0, 0, pad_size))
+            out = self.experts.call_expert(expert_idx, chunk, expert_indices, expert_weights)
+            outs.append(out[:rows])
+        local = torch.cat(outs, dim=0)
+        if local.shape[0] < total_routed:
+            local = F.pad(local, (0, 0, 0, total_routed - local.shape[0]))
+        unpermuted = torch.ops.tensor_cast.unpermute_tokens(local, expert_indices)
+        return (unpermuted * expert_weights.unsqueeze(-1)).sum(dim=-2)
 
     def _forward_quantized_ep(self, hidden_states, expert_indices, expert_weights, split_sizes, skip_shared_experts):
         """W8A8 AllToAllv/GMM boundaries; routing split approximation is unchanged."""

@@ -68,6 +68,7 @@ class WorkloadScenario:
     moe_dp_sizes: tuple[int, ...]
     dcp_sizes: tuple[int, ...]
     mtp_tokens: tuple[int, ...]
+    pcp_sizes: tuple[int, ...] = ()
     sweep_name: str = "baseline"
     compilation_config: tuple[str, ...] = ()
     quantize_linear_action: str = "W8A8_DYNAMIC"
@@ -96,6 +97,7 @@ class WorkloadScenario:
         parallel = (
             f"tp={','.join(map(str, self.tp_sizes))};ep={','.join(map(str, self.ep_sizes))};"
             f"moedp={','.join(map(str, self.moe_dp_sizes))};dcp={','.join(map(str, self.dcp_sizes))};"
+            f"pcp={','.join(map(str, self.pcp_sizes)) or 'default'};"
             f"mtp={','.join(map(str, self.mtp_tokens)) or 'default'};"
             f"pp={','.join(map(str, self.pp_sizes)) or 'default'}"
         )
@@ -162,13 +164,21 @@ class WorkloadScenario:
             *(str(value) for value in self.moe_dp_sizes),
             "--dcp-sizes",
             *(str(value) for value in self.dcp_sizes),
-            "--quantize-linear-action",
-            self.quantize_linear_action,
-            "--quantize-non-expert-linear-action",
-            self.quantize_non_expert_linear_action,
-            "--quantize-attention-action",
-            self.quantize_attention_action,
         ]
+        if self.pcp_sizes:
+            # The workload id already carries the PCP axis; the command has to
+            # launch the same axis or two ids would run the identical workload.
+            command.extend(["--pcp-sizes", *(str(value) for value in self.pcp_sizes)])
+        command.extend(
+            [
+                "--quantize-linear-action",
+                self.quantize_linear_action,
+                "--quantize-non-expert-linear-action",
+                self.quantize_non_expert_linear_action,
+                "--quantize-attention-action",
+                self.quantize_attention_action,
+            ]
+        )
         if self.mtp_tokens:
             command.extend(["--num-mtp-tokens", *(str(value) for value in self.mtp_tokens)])
         if self.mtp_acceptance_rates:
@@ -219,6 +229,7 @@ class WorkloadScenario:
             * len(self.ep_sizes)
             * len(self.moe_dp_sizes)
             * len(self.dcp_sizes)
+            * max(1, len(self.pcp_sizes))
             * max(1, len(self.mtp_tokens))
         )
 
@@ -373,18 +384,20 @@ def parallel_combination_is_legal(
     ep: int,
     moe_dp: int,
     dcp: int,
+    pcp: int = 1,
 ) -> bool:
     """Mirror the optimizer's PP-aware parallel divisibility constraints.
 
-    ``dp = num_devices / (tp * pp)`` and ``moe_tp = (num_devices / pp) /
+    ``dp = num_devices / (tp * pp * pcp)`` and ``moe_tp = (num_devices / pp) /
     (ep * moe_dp)`` must both be integral, ``pp`` must divide ``num_devices``,
-    and DCP reuses TP devices (``tp % dcp == 0``). ``pp == 1`` reduces exactly
-    to the legacy TP/EP/MOE-DP/DCP rules.
+    DCP reuses TP devices (``tp % dcp == 0``) and PCP is an independent axis
+    outside TP (``num_devices % (tp * pp * pcp) == 0``). ``pp == pcp == 1``
+    reduces exactly to the legacy TP/EP/MOE-DP/DCP rules.
     """
     if pp > num_devices or num_devices % pp:
         return False
     stage_devices = num_devices // pp
-    if num_devices % (tp * pp):
+    if num_devices % (tp * pp * pcp):
         return False
     if tp % dcp:
         return False
@@ -397,12 +410,16 @@ def _expand_parallel_combinations(scenarios: Iterable[WorkloadScenario]) -> list
     for scenario in scenarios:
         pp_values: tuple[int | None, ...] = scenario.pp_sizes or (None,)
         mtp_values: tuple[int | None, ...] = scenario.mtp_tokens or (None,)
-        for pp_size, tp_size, ep_size, moe_dp_size, dcp_size, mtp_token in product(
+        # ``parallel_combinations`` counts the PCP axis, so the expansion has to
+        # walk it too; an empty tuple means "not searched" (a single default).
+        pcp_values: tuple[int | None, ...] = scenario.pcp_sizes or (None,)
+        for pp_size, tp_size, ep_size, moe_dp_size, dcp_size, pcp_size, mtp_token in product(
             pp_values,
             scenario.tp_sizes,
             scenario.ep_sizes,
             scenario.moe_dp_sizes,
             scenario.dcp_sizes,
+            pcp_values,
             mtp_values,
         ):
             if pp_size is not None and pp_size > 1 and (mtp_token or 0) != 0:
@@ -427,6 +444,7 @@ def _expand_parallel_combinations(scenarios: Iterable[WorkloadScenario]) -> list
                 ep=ep_size,
                 moe_dp=moe_dp_size,
                 dcp=dcp_size,
+                pcp=1 if pcp_size is None else pcp_size,
             ):
                 continue
             expanded.append(
@@ -437,6 +455,7 @@ def _expand_parallel_combinations(scenarios: Iterable[WorkloadScenario]) -> list
                     ep_sizes=(ep_size,),
                     moe_dp_sizes=(moe_dp_size,),
                     dcp_sizes=(dcp_size,),
+                    pcp_sizes=() if pcp_size is None else (pcp_size,),
                     mtp_tokens=() if mtp_token is None else (mtp_token,),
                 )
             )

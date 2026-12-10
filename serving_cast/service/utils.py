@@ -800,23 +800,26 @@ def resolve_search_sizes(values: list[int] | None, target_devices: int, default_
 def is_valid_ep_domain(ep: int, moe_dp: int, tp: int, dp: int, token_domain: int | None = None) -> bool:
     """Check EP token-domain consistency (issue #456).
 
-    With expert parallelism enabled, vLLM derives ``EP = TP x DP``: the EP
-    group must span the whole attention token world so every token slice is
-    visible to exactly one expert-partition member. This simulator generalizes
-    that to token-domain conservation ``EP x MOE-DP == TP x DP`` (MOE-DP > 1
+    With expert parallelism enabled, vLLM derives ``EP = TP x DP`` (plus the
+    PCP token slice when prefill context parallelism is on): the EP group must
+    span the whole attention token world so every token slice is visible to
+    exactly one expert-partition member. This simulator generalizes that to
+    token-domain conservation ``EP x MOE-DP == TP x DP x PCP`` (MOE-DP > 1
     replicates experts across DP sub-groups, each still covering its replicas'
     tokens completely, which forces ``moe_tp == 1``). Combinations such as
     ``TP=2 x DP=4 x EP=4`` leave half of the token slices outside every EP
     group, so the MoE DP-domain transform in ``tensor_cast/layers/moe_layer.py``
     becomes inconsistent and SP prefill fails with a residual broadcast error
-    in ``torch.compile``.
+    in ``torch.compile``. ``tensor_cast.core.config_resolver`` enforces the
+    same invariant when the model is built.
 
     Args:
         ep: Expert parallel size; ``ep <= 1`` disables expert parallelism and
             skips the constraint.
         moe_dp: MoE data parallel size.
         tp: Attention tensor parallel size.
-        dp: Attention data parallel size.
+        dp: Stage-local attention data-parallel domain (``DP x PCP``), i.e. the
+            token world that is not TP or PP.
         token_domain: Optional precomputed ``tp * dp`` so candidate loops can
             hoist the invariant product out of inner iterations (review note
             on PR #894); computed from ``tp * dp`` when omitted.
@@ -914,6 +917,9 @@ def format_parallel_label(
     # Only surface DCP when it is actually enabled, so non-DCP runs keep their label.
     if getattr(parallel_config, "decode_context_parallel_size", 1) > 1:
         parts.append(f"DCP={parallel_config.decode_context_parallel_size}")
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    if isinstance(pcp_size, int) and pcp_size > 1:
+        parts.append(f"PCP={pcp_size}")
     dspark_block = dspark_block_size or 0
     if dspark_block >= 2:
         accept = _clamp_accept_label(dspark_acceptance_length, dspark_block)
@@ -949,6 +955,7 @@ class ParallelSearchCandidate:
     num_mtp_tokens: int
     layer_partition: Optional[tuple[int, ...]]
     dcp_size: int = 1
+    pcp_size: int = 1
     schedule: str = "forward"
 
 
@@ -1039,15 +1046,16 @@ def build_pp_search_candidates(
     num_mtp_tokens: int = 0,
     pp_layer_partitions: list[list[int] | str] | None = None,
     dcp_sizes: list[int] | None = None,
+    pcp_sizes: list[int] | None = None,
     enforce_ep_domain: bool = False,
     collapse_dcp_to_largest: bool = False,
     local_tp_sizes: tuple[int, ...] = (),
 ) -> list[ParallelSearchCandidate]:
     """Enumerate PP-aware parallel search candidates with stage-local arithmetic.
 
-    Uses ``dp = num_devices // (tp * pp)`` and
+    Uses ``dp = num_devices // (tp * pp * pcp)`` and
     ``moe_tp = (num_devices // pp) // (ep * moe_dp)`` so EP stays in the
-    stage-local MoE sub-world. Returns candidates that satisfy all divisibility
+    stage-local MoE sub-world (DP × PCP × TP). Returns candidates that satisfy all divisibility
     and partition constraints. Combinations that violate stage-local
     divisibility or exceed ``num_hidden_layers`` are filtered; malformed PP
     sizes and partitions raise ``ValueError``.
@@ -1067,8 +1075,9 @@ def build_pp_search_candidates(
     accounting, see ``is_dcp_decode_batch``).
 
     ``enforce_ep_domain`` (issue #456): when True, EP-enabled candidates must
-    additionally satisfy EP token-domain conservation (``ep * moe_dp == tp * dp``,
-    see :func:`is_valid_ep_domain`), so vLLM-style ``EP = TP x DP`` is enforced
+    additionally satisfy EP token-domain conservation
+    (``ep * moe_dp == tp * dp * pcp``, see :func:`is_valid_ep_domain`), so the
+    vLLM-style ``EP = TP x DP x PCP`` invariant is enforced
     and domain-broken combos such as ``TP=2 x DP=4 x EP=4`` never reach
     evaluation. Keep it False for callers that do not run the SP /
     dispatch_ffn_combine model path: ``moe_tp > 1`` with EP remains a formal
@@ -1132,6 +1141,9 @@ def build_pp_search_candidates(
         dcp_list_pp = resolve_search_sizes(dcp_sizes, stage_devices, 1)
         if active_local_tp_sizes:
             dcp_list_pp = [dcp for dcp in dcp_list_pp if dcp == 1]
+        # PCP expands world_size (world = PCP × TP × DP × PP), decoded later in
+        # the inner loop.  Default is [1] (PCP disabled).
+        pcp_list_pp = resolve_search_sizes(pcp_sizes, stage_devices, 1)
 
         # MTP is compatible with PP>1: the model builder places MTP proposal
         # layers on the last pipeline stage (pipeline_parallel.py:348), and the
@@ -1160,60 +1172,62 @@ def build_pp_search_candidates(
         if active_local_tp_sizes and pp != 1:
             continue
         for tp in tp_list_pp:
-            if num_devices % (tp * pp) != 0:
-                continue
-            dp = num_devices // (tp * pp)
-            if any(dp % size for size in active_local_tp_sizes):
-                continue
-            # Invariant product for the EP-domain check, hoisted out of the
-            # ep/moe_dp inner loops (review note on PR #894).
-            token_domain = tp * dp
-            # Tightest-capacity DCP collapse, per tp (PR !984 review
-            # round 2): a tp that cannot divide the global max(dcp) must
-            # keep its candidates (fall back to 1) instead of being
-            # silently dropped by the ``tp % dcp`` filter below.
-            if collapse_dcp_to_largest:
-                valid_dcps = [d for d in dcp_list_pp if tp % d == 0]
-                dcp_iter = [max(valid_dcps)] if valid_dcps else [1]
-            else:
-                dcp_iter = dcp_list_pp
-            for dcp in dcp_iter:
-                if tp % dcp != 0:
+            for pcp in pcp_list_pp:
+                if num_devices % (tp * pp * pcp) != 0:
                     continue
-                for ep in ep_list_pp:
-                    for moe_dp in moe_dp_list:
-                        if stage_devices % (ep * moe_dp) != 0:
-                            continue
-                        # EP token-domain conservation (issue #456): with EP
-                        # enabled the expert-parallel group must span the whole
-                        # attention token world (tp * dp == stage_devices), so
-                        # EP * MOE-DP != TP * DP combos are rejected here before
-                        # they can reach torch.compile and fail with a residual
-                        # broadcast error (e.g. TP=2 x DP=4 x EP=4). Only
-                        # enforced for the SP / dispatch_ffn_combine model path
-                        # (enforce_ep_domain=True); moe_tp > 1 with EP remains a
-                        # formal contract elsewhere.
-                        if enforce_ep_domain and not is_valid_ep_domain(ep, moe_dp, tp, dp, token_domain):
-                            continue
-                        moe_tp = stage_devices // (ep * moe_dp)
-                        # Base combination (TP/EP/MoE-DP) is valid for this pp_size.
-                        pp_had_valid_base = True
-                        for num_mtp in effective_mtp_list:
-                            for partition in partition_options:
-                                candidates.append(
-                                    ParallelSearchCandidate(
-                                        tp_size=tp,
-                                        pp_size=pp,
-                                        ep_size=ep,
-                                        moe_dp_size=moe_dp,
-                                        moe_tp_size=moe_tp,
-                                        dp_size=dp,
-                                        num_mtp_tokens=num_mtp,
-                                        layer_partition=partition,
-                                        dcp_size=dcp,
+                dp = num_devices // (tp * pp * pcp)
+                if any(dp % size for size in active_local_tp_sizes):
+                    continue
+                # Invariant product for the EP-domain check, hoisted out of the
+                # ep/moe_dp inner loops (review note on PR #894).
+                token_domain = tp * dp * pcp
+                # Tightest-capacity DCP collapse, per tp (PR !984 review
+                # round 2): a tp that cannot divide the global max(dcp) must
+                # keep its candidates (fall back to 1) instead of being
+                # silently dropped by the ``tp % dcp`` filter below.
+                if collapse_dcp_to_largest:
+                    valid_dcps = [d for d in dcp_list_pp if tp % d == 0]
+                    dcp_iter = [max(valid_dcps)] if valid_dcps else [1]
+                else:
+                    dcp_iter = dcp_list_pp
+                for dcp in dcp_iter:
+                    if tp % dcp != 0:
+                        continue
+                    for ep in ep_list_pp:
+                        for moe_dp in moe_dp_list:
+                            if stage_devices % (ep * moe_dp) != 0:
+                                continue
+                            # EP token-domain conservation (issue #456): with EP
+                            # enabled the expert-parallel group must span the whole
+                            # attention token world (tp * dp * pcp == stage_devices), so
+                            # EP * MOE-DP != TP * DP * PCP combos are rejected here before
+                            # they can reach torch.compile and fail with a residual
+                            # broadcast error (e.g. TP=2 x DP=4 x EP=4). Only
+                            # enforced for the SP / dispatch_ffn_combine model path
+                            # (enforce_ep_domain=True); moe_tp > 1 with EP remains a
+                            # formal contract elsewhere.
+                            if enforce_ep_domain and not is_valid_ep_domain(ep, moe_dp, tp, dp * pcp, token_domain):
+                                continue
+                            moe_tp = stage_devices // (ep * moe_dp)
+                            # Base combination (TP/EP/MoE-DP) is valid for this pp_size.
+                            pp_had_valid_base = True
+                            for num_mtp in effective_mtp_list:
+                                for partition in partition_options:
+                                    candidates.append(
+                                        ParallelSearchCandidate(
+                                            tp_size=tp,
+                                            pp_size=pp,
+                                            ep_size=ep,
+                                            moe_dp_size=moe_dp,
+                                            moe_tp_size=moe_tp,
+                                            dp_size=dp,
+                                            num_mtp_tokens=num_mtp,
+                                            layer_partition=partition,
+                                            dcp_size=dcp,
+                                            pcp_size=pcp,
+                                        )
                                     )
-                                )
-                                candidates_added_this_pp = True
+                                    candidates_added_this_pp = True
         # Classify this pp_size's emptiness cause for the final warning.
         if not candidates_added_this_pp:
             if not pp_had_valid_base:
@@ -1226,10 +1240,10 @@ def build_pp_search_candidates(
             "No valid PP parallel combination found for the given "
             "--tp-sizes/--pp-sizes/--ep-sizes/--moe-dp-sizes under "
             "--num-devices=%d. Check stage-local divisibility "
-            "(dp = num_devices / (tp * pp), "
+            "(dp = num_devices / (tp * pp * pcp), "
             "moe_tp = (num_devices / pp) / (ep * moe_dp)) and EP token-domain "
-            "consistency (EP * MOE-DP == TP * DP when EP > 1, i.e. vLLM-style "
-            "EP = TP * DP).",
+            "consistency (EP * MOE-DP == TP * DP * PCP when EP > 1, i.e. vLLM-style "
+            "EP = TP * DP * PCP).",
             num_devices,
         )
     return candidates

@@ -618,7 +618,15 @@ class ConfigResolver:
                 raise ValueError("gproj_tp_size must divide the KDA head count")
 
     def validate_moe_parallel_config(self):
-        """Validate MoE token-domain constraints."""
+        """Validate MoE token-domain constraints.
+
+        Raises:
+            ValueError: If EP > 1 and EP * MOE-DP != TP * DP * PCP while sequence
+                parallel or dispatch_ffn_combine is enabled (EP token-domain
+                conservation, issue #456; moe_tp > 1 with EP stays legal on
+                other model paths). PCP adds its own token slice to the stage
+                domain, matching ``serving_cast``'s candidate search.
+        """
         moe_config = self.model_config.moe_config
         if moe_config is None:
             return
@@ -642,7 +650,11 @@ class ConfigResolver:
         )
         if expert_parallel_size > 1 and ep_domain_enforced:
             parallel_config = self.model_config.parallel_config
-            token_world = parallel_config.tensor_parallel_size * parallel_config.data_parallel_size
+            pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+            # PCP ranks produce distinct prefill tokens, so the stage token
+            # domain is TP x DP x PCP (same invariant as serving_cast's
+            # is_valid_ep_domain call).
+            token_world = parallel_config.tensor_parallel_size * parallel_config.data_parallel_size * pcp_size
             ep_token_world = expert_parallel_size * parallel_config.moe_data_parallel_size
             if ep_token_world != token_world:
                 raise ValueError(
@@ -651,8 +663,9 @@ class ConfigResolver:
                     f"({expert_parallel_size}) x MOE-DP ({parallel_config.moe_data_parallel_size}) "
                     "must equal TP "
                     f"({parallel_config.tensor_parallel_size}) x DP ({parallel_config.data_parallel_size}) "
-                    f"when EP > 1 (vLLM semantics: EP = TP x DP). Got EP x MOE-DP = {ep_token_world} "
-                    f"vs TP x DP = {token_world}. Set --moe-tp-size 1 (the default when --moe-tp-size is "
-                    "omitted) or scale --ep-sizes/--moe-dp-sizes together so that EP x MOE-DP = TP x DP; "
+                    f"x PCP ({pcp_size}) when EP > 1 (vLLM semantics: EP = TP x DP x PCP). "
+                    f"Got EP x MOE-DP = {ep_token_world} "
+                    f"vs TP x DP x PCP = {token_world}. Set --moe-tp-size 1 (the default when --moe-tp-size is "
+                    "omitted) or scale --ep-sizes/--moe-dp-sizes together so that EP x MOE-DP = TP x DP x PCP; "
                     "e.g. with TP=2 and DP=4, use EP=8 with MOE-DP=1, or EP=4 with MOE-DP=2."
                 )

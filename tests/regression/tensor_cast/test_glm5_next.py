@@ -140,6 +140,152 @@ def test_glm5_next_kda_patch_preserves_state_head_layout(tp_size, projection_tp_
         assert sum(collective in str(info.func) for info in events) == (projection_tp_size > 1)
 
 
+@pytest.mark.parametrize("pcp_size", [2, 4])
+def test_glm5_next_kda_pcp_gathers_tokens_and_shards_heads(pcp_size):
+    """PCP: all-gather the token slice, keep H/PCP heads, all-reduce, take local rows."""
+    modeling_glm5_next = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+    from tensor_cast.core.input_generator import glm5_next_kda_state_shape
+    from tensor_cast.core.pcp import build_pcp_batch_metadata
+    from tensor_cast.layers.glm5_next import glm5_next_kda_forward
+    from tensor_cast.layers.parallel_linear import ColumnParallelLinear, RowParallelLinear
+    from tensor_cast.parallel_group import ParallelGroup
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
+    from tensor_cast.runtime import Runtime
+
+    local_tokens = 4
+    global_tokens = local_tokens * pcp_size
+    cfg = Glm5NextTextConfig(hidden_size=32, linear_num_heads=4, linear_head_dim=8)
+    pcp_group = ParallelGroup(0, [list(range(pcp_size))], pcp_size)
+    with torch.device("meta"):
+        module = modeling_glm5_next.Glm5NextTextLinearAttention(cfg, 0).to(torch.bfloat16)
+    # TP is disabled, so the PCP group doubles as the head-parallel group.
+    module.tensor_cast_tp_size = pcp_size
+    module.tensor_cast_tp_rank = 0
+    module.tensor_cast_pcp_group = pcp_group
+    for parent, name in [(module, n) for n in ("q_proj", "k_proj", "v_proj", "b_proj", "g_b_proj")] + [
+        (module.forget_gate, "f_b_proj")
+    ]:
+        setattr(parent, name, ColumnParallelLinear(getattr(parent, name), pcp_group, pcp_group, head_num=4))
+    module.o_proj = RowParallelLinear(module.o_proj, pcp_group, pcp_group, head_num=4, reduce_output=False)
+    metadata = SimpleNamespace(
+        query_lens=torch.tensor([local_tokens]),
+        seq_lens=torch.tensor([global_tokens]),
+        is_decode_values=[False],
+        **build_pcp_batch_metadata([local_tokens], [global_tokens], pcp_size),
+    )
+    state = torch.empty(
+        glm5_next_kda_state_shape(cfg, torch.bfloat16, 1, 1, pcp_size=pcp_size),
+        device="meta",
+        dtype=torch.uint8,
+    )
+    hidden = torch.empty((1, local_tokens, 32), device="meta", dtype=torch.bfloat16)
+    with torch.no_grad(), Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+        output = glm5_next_kda_forward(module, hidden, attention_meta=metadata, kv_cache_by_layers={0: state})
+    # The rank keeps its own token slice; heads are the only sharded dimension.
+    assert output.shape == hidden.shape
+    events = [e.op_invoke_info for e in runtime.event_list]
+    core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda.default)
+    assert core.args[0].shape == (1, global_tokens, 4 // pcp_size, 8)
+    assert core.args[4].shape == (1, global_tokens, 4 // pcp_size)
+    assert core.args[11].tolist() == [global_tokens]
+    assert core.args[12].tolist() == [global_tokens]
+    gather = next(info for info in events if info.func == torch.ops.tensor_cast.all_gather.default)
+    assert gather.args[0].shape == (1, local_tokens, 32)
+    assert gather.args[1] == 1  # token dimension
+    assert gather.args[3] == list(range(pcp_size))
+    reduce = next(info for info in events if info.func == torch.ops.tensor_cast.all_reduce.default)
+    assert reduce.args[0].shape == (1, global_tokens, 32)
+    assert reduce.args[2] == list(range(pcp_size))
+    # PCP keeps the gathered rows; the layer selects its own chunk afterwards.
+    assert not any(info.func == torch.ops.tensor_cast.reduce_scatter.default for info in events)
+
+
+def test_glm5_next_patch_uses_the_tp_pcp_head_group():
+    """The KDA head grid is TP x PCP even when TP is enabled."""
+    modeling_glm5_next = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    from types import SimpleNamespace
+
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+    from tensor_cast.model_config import ParallelConfig
+    from tensor_cast.parallel_group import ParallelGroupManager
+    from tensor_cast.transformers.builtin_model.glm5_next import patch_method_for_glm5_next
+
+    cfg = Glm5NextTextConfig(hidden_size=32, linear_num_heads=4, linear_head_dim=8)
+    with torch.device("meta"):
+        linear_attn = modeling_glm5_next.Glm5NextTextLinearAttention(cfg, 0).to(torch.bfloat16)
+    manager = ParallelGroupManager(
+        ParallelConfig(world_size=4, tensor_parallel_size=2, prefill_context_parallel_size=2)
+    )
+    inner = torch.nn.Module()
+    inner.add_module("attn", linear_attn)
+    patch_method_for_glm5_next(SimpleNamespace(_inner=inner, parallel_group_manager=manager))
+
+    # get_kda_parallel_size = TP x PCP: H/(2 x 2) heads per rank.
+    assert linear_attn.tensor_cast_tp_size == 4
+    assert linear_attn.tensor_cast_tp_rank == manager.tp_pcp_group.rank_in_group
+    assert linear_attn.tensor_cast_tp_group is manager.tp_group
+    assert linear_attn.tensor_cast_pcp_group is manager.pcp_group
+
+
+def test_glm5_next_kda_pcp_shards_heads_over_tp_pcp():
+    """TP x PCP heads: TP partials reduce first, then the PCP scatter keeps the rows."""
+    modeling_glm5_next = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+    from tensor_cast.core.input_generator import glm5_next_kda_state_shape
+    from tensor_cast.core.pcp import build_pcp_batch_metadata
+    from tensor_cast.layers.glm5_next import glm5_next_kda_forward
+    from tensor_cast.layers.parallel_linear import ColumnParallelLinear, RowParallelLinear
+    from tensor_cast.parallel_group import ParallelGroup
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
+    from tensor_cast.runtime import Runtime
+
+    tp_size, pcp_size, local_tokens = 2, 2, 4
+    global_tokens = local_tokens * pcp_size
+    cfg = Glm5NextTextConfig(hidden_size=32, linear_num_heads=4, linear_head_dim=8)
+    tp_group = ParallelGroup(0, [[0, 1], [2, 3]], tp_size * pcp_size)
+    pcp_group = ParallelGroup(0, [[0, 2], [1, 3]], tp_size * pcp_size)
+    head_group = ParallelGroup(0, [list(range(tp_size * pcp_size))], tp_size * pcp_size)
+    with torch.device("meta"):
+        module = modeling_glm5_next.Glm5NextTextLinearAttention(cfg, 0).to(torch.bfloat16)
+    module.tensor_cast_tp_size = tp_size * pcp_size
+    module.tensor_cast_tp_rank = 0
+    module.tensor_cast_tp_group = tp_group
+    module.tensor_cast_pcp_group = pcp_group
+    for parent, name in [(module, n) for n in ("q_proj", "k_proj", "v_proj", "b_proj", "g_b_proj")] + [
+        (module.forget_gate, "f_b_proj")
+    ]:
+        setattr(parent, name, ColumnParallelLinear(getattr(parent, name), head_group, head_group, head_num=4))
+    module.o_proj = RowParallelLinear(module.o_proj, head_group, head_group, head_num=4, reduce_output=False)
+    metadata = SimpleNamespace(
+        query_lens=torch.tensor([local_tokens]),
+        seq_lens=torch.tensor([global_tokens]),
+        is_decode_values=[False],
+        **build_pcp_batch_metadata([local_tokens], [global_tokens], pcp_size),
+    )
+    state = torch.empty(
+        glm5_next_kda_state_shape(cfg, torch.bfloat16, tp_size, 1, pcp_size=pcp_size),
+        device="meta",
+        dtype=torch.uint8,
+    )
+    hidden = torch.empty((1, local_tokens, 32), device="meta", dtype=torch.bfloat16)
+    with torch.no_grad(), Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+        output = glm5_next_kda_forward(module, hidden, attention_meta=metadata, kv_cache_by_layers={0: state})
+    assert output.shape == hidden.shape
+    events = [e.op_invoke_info for e in runtime.event_list]
+    core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda.default)
+    # heads = H / (TP x PCP) = 1 for the gathered global token batch.
+    assert core.args[0].shape == (1, global_tokens, 1, 8)
+    reduces = [info for info in events if info.func == torch.ops.tensor_cast.all_reduce.default]
+    # TP partial heads are summed first, then the PCP head partials on the
+    # gathered rows; both keep the global token shape.
+    assert [info.args[2] for info in reduces] == [[0, 1], [0, 2]]
+    assert all(info.args[0].shape == (1, global_tokens, 32) for info in reduces)
+    assert not any(info.func == torch.ops.tensor_cast.reduce_scatter.default for info in events)
+
+
 @pytest.mark.parametrize("decode", [False, True])
 def test_kda_single_token_phase_and_state_io(decode):
     from tensor_cast.performance_model import OpInvokeInfo
@@ -439,3 +585,66 @@ def test_glm5_next_visual_tp_compile(tiny_glm5_next_path):
     result = runner.run_inference(generate_inputs_func=generate_inputs)
     event_names = {event["name"] for event in result.runtime_event_list}
     assert "tensor_cast.all_reduce.default" in event_names
+
+
+@pytest.mark.parametrize(
+    "block_type, spec_step_idx",
+    [("linear_attention", None), ("deepseek_sparse_attention", 0)],
+)
+def test_glm5_next_decoder_forwards_pcp_context_to_the_moe(block_type, spec_step_idx):
+    """The decoder hands PCP metadata/mode to the MoE and attention wrappers."""
+    from types import SimpleNamespace
+
+    from tensor_cast.layers.glm5_next import glm5_next_decoder_forward
+
+    seen = {}
+
+    class _Hc(torch.nn.Module):
+        hc_mult = 1
+
+        def forward(self, streams):
+            return None, None, streams[..., 0, :]
+
+    class _Norm(torch.nn.Module):
+        def forward(self, hidden):
+            return hidden
+
+    class _Attn(torch.nn.Module):
+        def forward(self, hidden=None, hidden_states=None, **kwargs):
+            values = hidden if hidden is not None else hidden_states
+            seen["pcp_mode"] = kwargs.get("pcp_mode")
+            if block_type == "linear_attention":
+                return values
+            return values, None, None
+
+    class _Mlp(torch.nn.Module):
+        pcp_group = object()
+
+        def forward(self, hidden, attention_meta=None, pcp_mode=None):
+            seen["meta"] = attention_meta
+            seen["mlp_mode"] = pcp_mode
+            return hidden
+
+    layer = SimpleNamespace(
+        attn_hc=_Hc(),
+        ffn_hc=_Hc(),
+        input_layernorm=_Norm(),
+        post_attention_layernorm=_Norm(),
+        self_attn=_Attn(),
+        mlp=_Mlp(),
+        block_type=block_type,
+        hc_mult=1,
+    )
+    hidden = torch.zeros(1, 4, 1, 32, device="meta")
+    meta = SimpleNamespace(pcp_restore_idx=torch.zeros(8, dtype=torch.long))
+    output, topk_indices = glm5_next_decoder_forward(
+        layer,
+        hidden,
+        attention_meta=meta,
+        spec_step_idx=spec_step_idx if spec_step_idx is not None else None,
+    )
+    assert tuple(output.shape) == (1, 4, 1, 32)
+    assert topk_indices is None
+    assert seen["meta"] is meta
+    assert seen["mlp_mode"] == ("global" if spec_step_idx == 0 else None)
+    assert seen["pcp_mode"] == ("global" if spec_step_idx == 0 else None)

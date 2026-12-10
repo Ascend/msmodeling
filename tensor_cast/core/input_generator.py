@@ -45,6 +45,7 @@ from ..model_config import config_has_draft_spec
 from ..performance_model import bytes_of_tensor
 from ..transformers.utils import get_attention_quant_config, logger
 from ..utils import exact_division
+from .pcp import build_pcp_batch_metadata, project_pcp_prefill_lengths
 from .vision_geometry import VISION_IMAGE_BOUNDARY_TOKEN_COUNT
 
 # Qwen2-VL / Qwen3-VL preprocessor_config.json defaults when no local config is available.
@@ -269,6 +270,29 @@ def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
     parallel_config = model_config.parallel_config
     batch_size = (concurrency + parallel_config.data_parallel_size - 1) // parallel_config.data_parallel_size
 
+    # PCP head-tail (DualChunkSwap): each rank processes ~L/PCP tokens during prefill.
+    # SFA/DSA/MLA Q heads stay TP-local and are replicated across PCP ranks;
+    # only the token dimension is reduced here. KDA head sharding is model-specific.
+    # local_tokens = 2 * ceil(L / (2 * PCP))  -- two chunks (head + tail) per rank.
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    pcp_metadata = {}
+    if pcp_size > 1 and not is_decode:
+        # The cached prefix is history, not new tokens: it stays unsharded and
+        # ``start_pos`` keeps pointing at the end of the prefix, while only the
+        # new token block is DualChunkSwap-projected.
+        query_len, seq_len, context_length = project_pcp_prefill_lengths(
+            query_len,
+            seq_len,
+            context_length,
+            pcp_size,
+        )
+        pcp_metadata = build_pcp_batch_metadata(
+            [query_len] * batch_size,
+            [seq_len] * batch_size,
+            pcp_size,
+            [context_length] * batch_size,
+        )
+
     speculative_tail = max(num_mtp_tokens, dflash_spec_tokens) + 1
     max_context_length = seq_len + speculative_tail
 
@@ -309,6 +333,7 @@ def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
         max_total_seq_len=int(seq_len),
         start_pos=int(context_length),
         compressed_slot_mapping=compressed_slot_mapping,
+        **pcp_metadata,
     )
 
     # The total number of new tokens to be processed in this batch, concatenated.
@@ -1422,9 +1447,14 @@ _DTYPE_BYTE_WIDTHS = {
 }
 
 
-def glm5_next_kda_state_shape(text_config, dtype, tp_size, batch_size) -> tuple[int, int]:
-    """Packed per-request state; capacity is independent of context length."""
-    heads = exact_division(text_config.linear_num_heads, tp_size)
+def glm5_next_kda_state_shape(text_config, dtype, tp_size, batch_size, pcp_size=1) -> tuple[int, int]:
+    """Packed per-request state; capacity is independent of context length.
+
+    KDA head partitioning follows vllm-ascend's ``get_kda_parallel_size`` =
+    ``TP x PCP``: each rank holds ``H / (TP * PCP)`` heads, so the recurrent and
+    short-convolution state scale with the same partition as the projections.
+    """
+    heads = exact_division(text_config.linear_num_heads, tp_size * pcp_size)
     dim = text_config.linear_head_dim
     recurrent_bytes = heads * dim * dim * 4
     # HF keeps kernel_size entries, including the current convolution position.
@@ -1609,8 +1639,17 @@ def _get_kv_cache_info(
         is_draft_layer = draft_enabled and i >= num_target_layers
         layer_num_blocks = num_blocks
 
+        text_layer_count = int(getattr(model.text_config, "num_hidden_layers", 0) or 0)
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        if not isinstance(pcp_size, int):
+            pcp_size = 1
+        # Under PCP the MTP blocks are full-attention layers (the measured MTP
+        # step runs MLA), so they must own paged KV cache rather than the KDA
+        # recurrent state that the final target layer type would imply.
+        pcp_mtp_full_attention = pcp_size > 1 and i >= text_layer_count
         if (
             not is_draft_layer
+            and not pcp_mtp_full_attention
             and getattr(model.text_config, "model_type", None) == "glm5_next_text"
             # MTP appends decoder layers using the final target layer type,
             # while model.text_config still describes only the target layers.
@@ -1618,7 +1657,11 @@ def _get_kv_cache_info(
         ):
             kv_cache_by_layers[i] = torch.empty(
                 glm5_next_kda_state_shape(
-                    model.text_config, model_config.dtype, parallel_config.tensor_parallel_size, batch_size
+                    model.text_config,
+                    model_config.dtype,
+                    parallel_config.tensor_parallel_size,
+                    batch_size,
+                    pcp_size=getattr(parallel_config, "prefill_context_parallel_size", 1),
                 ),
                 dtype=torch.uint8,
                 device="meta",
@@ -2464,6 +2507,36 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
                 _VARLEN_TEXT_ONLY_WARNED_MODELS.add(model_id)
     num_tokens = sum(query_lens)
 
+    # PCP head-tail (DualChunkSwap): each rank processes ~L/PCP tokens during prefill.
+    # SFA/DSA/MLA Q heads stay TP-local and are replicated across PCP ranks;
+    # only the token dimension is reduced here. KDA head sharding is model-specific.
+    # local_tokens = 2 * ceil(L / (2 * PCP))  -- two chunks (head + tail) per rank.
+    parallel_config = model_config.parallel_config
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    pcp_metadata = {}
+    pcp_start_pos = None
+    if pcp_size > 1:
+        projected = [
+            (ql, sl, max(sl - ql, 0)) if is_decode else project_pcp_prefill_lengths(ql, sl, max(sl - ql, 0), pcp_size)
+            for ql, sl, is_decode in zip(query_lens, seq_lens, is_decode_list)
+        ]
+        query_lens = [ql for ql, _, _ in projected]
+        seq_lens = [sl for _, sl, _ in projected]
+        context_lens = [cl for _, _, cl in projected]
+        # ``query_lens`` is the rank-local slice now, so ``seq_len - query_len``
+        # no longer lands on the cached prefix. The prefix is carried verbatim in
+        # ``context_lens``; use it for the absolute start position exactly like
+        # the uniform entry does with ``context_length``.
+        if len(set(context_lens)) == 1:
+            pcp_start_pos = context_lens[0]
+        num_tokens = sum(query_lens)
+        if not any(is_decode_list):
+            # Restored-batch layers (KDA, Indexer/KV cache writes) gather the rank
+            # slices back into causal order, so they need the row permutations and
+            # the padded global lengths for their per-request cost split. Decode
+            # rows are never token-sharded, so mixed batches keep the local path.
+            pcp_metadata = build_pcp_batch_metadata(query_lens, seq_lens, pcp_size, context_lens)
+
     query_start_loc = [0]
     for ql in query_lens:
         query_start_loc.append(query_start_loc[-1] + ql)
@@ -2498,8 +2571,13 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
         block_table_tensor=block_table_tensor,
         slot_mapping=slot_mapping,
         max_total_seq_len=max_total_seq_len,
-        start_pos=(seq_lens[0] - query_lens[0]) if len(set(s - q for s, q in zip(seq_lens, query_lens))) == 1 else None,
+        start_pos=(
+            pcp_start_pos
+            if pcp_size > 1
+            else (seq_lens[0] - query_lens[0] if len(set(s - q for s, q in zip(seq_lens, query_lens))) == 1 else None)
+        ),
         compressed_slot_mapping=compressed_slot_mapping,
+        **pcp_metadata,
     )
 
     input_ids = torch.empty([1, num_tokens], dtype=torch.long, device="meta")

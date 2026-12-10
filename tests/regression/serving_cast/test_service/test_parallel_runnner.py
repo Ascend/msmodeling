@@ -1383,6 +1383,10 @@ def test_runner_without_args_preserves_build_error_policy(pp_size, error_kind, c
 
     runner = object.__new__(ParallelRunner)
     user_input = SimpleNamespace(model_id="example/model", pp_size=pp_size)
+    # The runner logs through ``serving_cast.parallel_runner``; pin that logger
+    # so a suite that lowered the shared ``serving_cast`` logger first cannot
+    # hide the message from ``caplog``.
+    caplog.set_level(logging.INFO, logger="serving_cast.parallel_runner")
     error = (
         UnsupportedPPConfigurationError("unsupported")
         if error_kind == "unsupported_pp"

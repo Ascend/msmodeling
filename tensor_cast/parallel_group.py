@@ -205,6 +205,28 @@ class ParallelGroupManager:
             world_size // dcp_size,
         )
 
+        # Prefill Context Parallel occupies the rank axis immediately outside
+        # TP: vllm-ascend lays the stage out as ``reshape(-1, DP, PP, PCP, TP)``,
+        # so a PCP group is a stride-``tp_size`` slice of ``pcp_size`` ranks.
+        # PCP expands world_size instead of reusing TP devices, so the group is
+        # disjoint from both the TP and the DP domain.
+        pcp_size = self.parallel_config.prefill_context_parallel_size
+        pcp_rank_groups = all_ranks.reshape(-1, pcp_size, tensor_parallel_size).swapaxes(-1, -2).reshape(-1, pcp_size)
+        self.pcp_group = ParallelGroup(
+            rank=rank,
+            rank_groups=[x.tolist() for x in pcp_rank_groups],
+            global_world_size=world_size,
+        )
+        # Linearized TP x PCP grid (PCP innermost). vLLM-Ascend names this axis
+        # for vocabulary-sharded embedding/lm_head weights, where a head-parallel
+        # PCP rank and a TP rank both own a slice of the same weight.
+        tp_pcp_rank_groups = all_ranks.reshape(-1, tensor_parallel_size * pcp_size)
+        self.tp_pcp_group = ParallelGroup(
+            rank=rank,
+            rank_groups=[x.tolist() for x in tp_pcp_rank_groups],
+            global_world_size=world_size,
+        )
+
         self.dp_group = initialize_parallel(
             ParallelGroupType.DATA_PARALLEL,
             tensor_parallel_size,

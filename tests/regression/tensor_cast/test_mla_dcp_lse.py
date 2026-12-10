@@ -132,7 +132,14 @@ def test_legacy_sparse_dcp_merge_keeps_local_heads_and_fp32_exchange():
     group = Group()
     attention = SimpleNamespace(dcp_group=group, _num_heads_per_rank=2)
     output = torch.ones(6, 4, 16, dtype=torch.bfloat16)
-    merged = MultiheadLatentAttentionTensorCast._legacy_sparse_dcp_merge_all_to_all(attention, output, 2, 3)
+    # Pin the default dtype: another module may have left float16 as the global
+    # default, which changes the fp32 exchange buffer this test inspects.
+    original_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        merged = MultiheadLatentAttentionTensorCast._legacy_sparse_dcp_merge_all_to_all(attention, output, 2, 3)
+    finally:
+        torch.set_default_dtype(original_dtype)
     assert group.payload.shape == (4, 6 * 17)
     assert group.payload.dtype == torch.float32
     assert group.splits == ([2, 2], [2, 2])

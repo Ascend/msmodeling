@@ -38,7 +38,7 @@ def log_template_route(inner, requests, status, *, reason='', op_count=None):
     for request in requests or [None]:
         decode = bool(getattr(request, 'is_decode', False))
         logger.info(
-            '[template %s] scope=%s model=%s phase=%s B=%s S=%s TP=%s EP=%s MOE_DP=%s DCP=%s '
+            '[template %s] scope=%s model=%s phase=%s B=%s S=%s TP=%s EP=%s MOE_DP=%s DCP=%s PCP=%s '
             'compile=%s MTP=%s DFC=%s linear=%s attention=%s ops=%s reason=%s',
             status,
             'request' if request is not None else 'runner',
@@ -50,6 +50,7 @@ def log_template_route(inner, requests, status, *, reason='', op_count=None):
             getattr(parallel, 'expert_parallel_size', getattr(user, 'ep_size', None)),
             getattr(parallel, 'moe_data_parallel_size', getattr(user, 'moe_dp_size', None)),
             getattr(parallel, 'decode_context_parallel_size', getattr(user, 'dcp_size', None)),
+            _pcp_size(parallel) if parallel is not None else getattr(user, 'pcp_size', 1),
             getattr(user, 'do_compile', None),
             getattr(user, 'num_mtp_tokens', 0),
             getattr(user, 'enable_dispatch_ffn_combine', False),
@@ -89,6 +90,16 @@ def template_resident_tensors(ops, owner: str) -> List[Any]:
 def template_weight_tensors(ops) -> List[Any]:
     """Distinct graph tensors the capture tagged as model weights."""
     return template_resident_tensors(ops, 'weight')
+
+
+def _pcp_size(parallel) -> int:
+    """Return the PCP degree of ``parallel`` as a positive int.
+
+    The attribute is optional on stub configs and may hold ``None`` when a CLI
+    layer forwards an unset value; everything below compares and multiplies it,
+    so normalise once instead of repeating ``getattr(..., 1) or 1`` at each use.
+    """
+    return int(getattr(parallel, 'prefill_context_parallel_size', 1) or 1)
 
 
 def create_runner(user_input, *, enabled=True, incompatible_reason=''):
@@ -190,6 +201,7 @@ def wrap_registered_runner(runner, *, enabled=True, incompatible_reason=''):
             'EP': parallel.expert_parallel_size,
             'MOE_DP': parallel.moe_data_parallel_size,
             'DCP': parallel.decode_context_parallel_size,
+            'PCP': _pcp_size(parallel),
             'B': 1,
         }
     )
@@ -246,6 +258,7 @@ class TemplateBackedModelRunner:
             "EP": int(parallel.expert_parallel_size),
             "MOE_DP": int(parallel.moe_data_parallel_size),
             "DCP": int(getattr(parallel, "decode_context_parallel_size", 1) or 1),
+            "PCP": _pcp_size(parallel),
             "num_mtp_tokens": int(user_input.num_mtp_tokens or 0),
             "enable_dispatch_ffn_combine": bool(getattr(user_input, "enable_dispatch_ffn_combine", False)),
             "is_decode": is_decode,
@@ -334,6 +347,7 @@ class TemplateBackedModelRunner:
                 ops,
                 input_kwargs['attention_meta'],
                 dcp_size=inner.model.model_config.parallel_config.decode_context_parallel_size,
+                pcp_size=_pcp_size(inner.model.model_config.parallel_config),
             )
 
         metrics = inner.run_inference(

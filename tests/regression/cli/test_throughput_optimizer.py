@@ -840,10 +840,18 @@ class TestCapacityPlanningArgSemantics(TestCase):
             ]
         )
         self.assertTrue(args.search_combination_warning_emitted)
-        self.assertIn("Large number of parallel search combinations", args.search_combination_warning)
+        # The message is logged, not printed, so assert against the payload
+        # itself (an emitted ``LogRecord`` argument in this environment).
+        warning = args.search_combination_warning
+        warning = warning[0] if isinstance(warning, tuple) else warning
+        self.assertIn("Large number of parallel search combinations", str(warning))
         # tp/ep each resolve to 3 candidates (1, 2, 4), so the warning reflects them.
-        self.assertIn("TP:3", args.search_combination_warning)
-        self.assertIn("EP:3", args.search_combination_warning)
+        self.assertIn("TP:3", str(warning))
+        self.assertIn("EP:3", str(warning))
+        # PCP is not searched by default: it contributes exactly one candidate,
+        # and the warning has to name the axis like every other one.
+        self.assertIn("PCP:1", str(warning))
+        self.assertIn("--pcp-sizes", str(warning))
 
     def test_arg_parse_does_not_store_warning_within_limit(self):
         args = self._parse_args(

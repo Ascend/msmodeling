@@ -204,6 +204,18 @@ DECODE_CONTEXT_PARALLEL_SIZES = Param(
     cli_help="Enable DCP search. Optional explicit sizes; default is powers of 2 up to world size.",
 )
 
+PREFILL_CONTEXT_PARALLEL_SIZES = Param(
+    name="pcp-sizes",
+    data_type="integer[]",
+    nargs="*",
+    default=None,
+    group="Model & Quantization Options",
+    cli_metavar="<N>",
+    cli_help="Enable PCP search. Optional explicit sizes; default is powers of 2 up to world size. "
+    "PCP expands world_size (world = PCP × TP × DP × PP) and splits the token dimension during prefill. "
+    "Not included in the default search space; must be explicitly specified.",
+)
+
 WORD_EMBEDDING_TP = Param(
     name="word-embedding-tp",
     data_type="string",
@@ -673,6 +685,7 @@ SPEC = ModuleSpec(
         PIPELINE_PARALLEL_SIZES,
         PIPELINE_LAYER_PARTITIONS,
         DECODE_CONTEXT_PARALLEL_SIZES,
+        PREFILL_CONTEXT_PARALLEL_SIZES,
         S.SHARED_EXPERT_TP_SIZE.override(group="Model & Quantization Options"),
         S.QKV_IPROJ_TP_SIZE.override(group="Model & Quantization Options"),
         S.GPROJ_TP_SIZE.override(group="Model & Quantization Options"),

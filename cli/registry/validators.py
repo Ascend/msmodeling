@@ -65,7 +65,11 @@ def prefill_decode_mutex(params: dict[str, Any], provided: set[str]) -> str | No
 
 
 def product_eq_num_devices(params: dict[str, Any]) -> str | None:
-    """tp_size × dp_size × pp_size == num_devices.
+    """tp_size × dp_size × pp_size × pcp_size == num_devices.
+
+    PCP expands the world size (``world = PCP × TP × DP × PP``), so it must be
+    part of the product. It defaults to 1 and is absent from modules that do
+    not expose the flag.
 
     Args:
         params: Dict keyed by kebab-case param names.
@@ -82,19 +86,26 @@ def product_eq_num_devices(params: dict[str, Any]) -> str | None:
         return None
 
     pp = params.get("pp-size") or 1
+    pcp = params.get("pcp-size") or 1
     dp = params.get("dp-size")
 
     # dp is optional: if not provided, derive it
     if dp is None or dp == "":
-        dp = num_devices // (tp * pp)
+        dp = num_devices // (tp * pp * pcp)
 
-    if tp * dp * pp == num_devices:
+    if tp * dp * pp * pcp == num_devices:
         return None
-    return f"tp_size({tp}) × dp_size({dp}) × pp_size({pp}) must equal num_devices({num_devices})"
+    return f"tp_size({tp}) × dp_size({dp}) × pp_size({pp}) × pcp_size({pcp}) must equal num_devices({num_devices})"
 
 
 def moe_product_eq_num_devices(params: dict[str, Any]) -> str | None:
-    """MoE parallel groups partition devices within each pipeline stage."""
+    """MoE parallel groups partition the token domain of each pipeline stage.
+
+    The MoE token domain is ``DP × PCP × TP``: PCP ranks produce distinct
+    prefill tokens and therefore take part in expert dispatch, so PCP stays
+    inside the stage domain (matching vllm-ascend MC2/EP). It is not divided
+    out the way ordinary data parallelism is.
+    """
     num_devices = params.get("num-devices")
     if not num_devices or not isinstance(num_devices, (int, float)):
         return None

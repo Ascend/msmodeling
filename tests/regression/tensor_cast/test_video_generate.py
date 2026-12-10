@@ -17,6 +17,7 @@
 import argparse
 import contextlib
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -27,6 +28,7 @@ from unittest.mock import MagicMock, patch
 from tests.helpers.cli_runner import run_module_main
 
 import pytest
+
 import torch
 from cli.inference.video_generate import (
     check_attention_sparsity,
@@ -104,15 +106,19 @@ def test_bsa_context_aggregates_fallbacks_and_warns_once(caplog):
     route_plan = AttentionRoutePlan(backend=AttentionBackend.block_sparse_attention)
     query = torch.zeros((1, 2, 4, 3), device="meta")
 
-    with patch.object(torch.ops.tensor_cast, "attention", return_value=query):
-        with use_custom_sdpa(route_plan=route_plan) as stats:
-            torch.nn.functional.scaled_dot_product_attention(query, query, query, is_causal=True)
-            torch.nn.functional.scaled_dot_product_attention(query, query, query, is_causal=True)
-            torch.nn.functional.scaled_dot_product_attention(query, query, query, enable_gqa=True)
-            assert stats["dense_fallback_calls"] == 3
-            assert stats["dense_fallback_reasons"] == {"causal": 2, "gqa": 1}
+    # Pin the emitting logger: another test module may have lowered or silenced
+    # the shared ``tensor_cast`` logger first, and ``caplog`` alone only captures
+    # what that logger actually emits.
+    with caplog.at_level(logging.WARNING, logger="tensor_cast.diffusers.diffusers_attention"):
+        with patch.object(torch.ops.tensor_cast, "attention", return_value=query):
+            with use_custom_sdpa(route_plan=route_plan) as stats:
+                torch.nn.functional.scaled_dot_product_attention(query, query, query, is_causal=True)
+                torch.nn.functional.scaled_dot_product_attention(query, query, query, is_causal=True)
+                torch.nn.functional.scaled_dot_product_attention(query, query, query, enable_gqa=True)
+                assert stats["dense_fallback_calls"] == 3
+                assert stats["dense_fallback_reasons"] == {"causal": 2, "gqa": 1}
 
-    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
     assert len(warnings) == 1
     assert "block_sparse_attention_calls=0" in warnings[0].message
     assert "causal=2, gqa=1" in warnings[0].message

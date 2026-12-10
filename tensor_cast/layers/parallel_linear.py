@@ -20,6 +20,7 @@ from typing import Optional, Union
 
 import torch
 from torch import nn
+from torch.func import functional_call
 
 from ..parallel_group import ParallelGroup
 from ..quantize_utils import LinearQuantType
@@ -206,6 +207,159 @@ class RowParallelLinear(ParallelLinearBase):
             if len(origin_shape) == 3:
                 output = output.view(*origin_shape[:2], *output.shape[1:])
 
+        return output
+
+
+class PcpWeightSwitchLinear(ParallelLinearBase):
+    """Row-parallel linear whose PCP shard is resident-weight only.
+
+    vllm-ascend shards the full-attention ``o_proj`` weight over the PCP group
+    to save resident memory (``enable_pcp_o_proj_weight_sharding``), but a PCP
+    rank holds a different token slice, so the sharded weight cannot be paired
+    with an activation all_reduce: the partial products belong to different
+    tokens and do not combine. The prefill path therefore switches to
+    ``FULL_WEIGHT`` -- ``all_gather`` the resident shards, run the projection
+    with the full TP-local input width on this rank's own tokens, and reduce
+    only over TP.
+
+    The resident weight is ``1 / (TP * PCP)`` of the full matrix, the
+    gathered weight is the execution-time temporary (counted as an activation
+    by the memory tracker), and the PCP all_gather is billed on the gathered
+    matrix size. The TP all_reduce and bias placement follow
+    :class:`RowParallelLinear`.
+    """
+
+    def __init__(
+        self,
+        linear_layer: Union[torch.nn.Linear, QuantLinearBase],
+        tp_group: ParallelGroup,
+        pcp_group: ParallelGroup,
+        head_num: Optional[int] = None,
+        reduce_output: bool = True,
+    ):
+        super().__init__(linear_layer)
+        self.tp_group = tp_group
+        self.pcp_group = pcp_group
+        self.tp_size = tp_group.world_size
+        self.tp_rank = tp_group.rank_in_group
+        self.pcp_size = pcp_group.world_size
+        self.pcp_rank = pcp_group.rank_in_group
+        self.reduce_output = reduce_output
+        if head_num is None:
+            self.in_features_per_partition = math.ceil(self.in_features / self.tp_size)
+        else:
+            if head_num % self.tp_size != 0:
+                message = (
+                    f"PcpWeightSwitchLinear requires head_num={head_num} to be divisible by tp_size={self.tp_size}"
+                )
+                logger.warning(message)
+                raise InvalidHeadParallelismError(message)
+            self.in_features_per_partition = self.in_features // self.tp_size
+        self.out_features_per_partition = self.out_features
+        self.head_num = head_num
+        # (attribute, dim) pairs that only exist to save resident memory and
+        # must be gathered back before the projection.
+        self.pcp_sharded_attrs: list[tuple[str, int]] = []
+        self.create_weights()
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"tp_size={self.tp_size}, pcp_size={self.pcp_size}, "
+            f"reduce_output={self.reduce_output}"
+        )
+
+    def create_weights(self, dim: int = 1):
+        self._shard_weight_attr(self.inner_weight_name, dim, dim, head_num=self.head_num)
+        # The bias stays replicated: it is added once after the reductions, so
+        # the prefill (TP only) and decode (TP x PCP) strategies can share it.
+
+        # Row TP splits K, while HIF8's 1D scales index output channels N.
+        # Every rank therefore retains all N scales for its partial products.
+        replicate_hif8_scale = (
+            self.is_quant
+            and self._inner.quant_config.quant_type == LinearQuantType.HIF8
+            and dim == 1
+            and self._inner.weight_scale.ndim == 1
+        )
+        if (
+            self.is_quant
+            and not replicate_hif8_scale
+            and self._inner.weight_scale.ndim > 0
+            and self._inner.weight_scale.shape[0] > 0
+        ):
+            scale_dim = get_qparam_shard_dim(self._inner.weight_scale, dim)
+            self._shard_weight_attr("weight_scale", scale_dim, scale_dim)
+            if self._inner.weight_offset is not None:
+                offset_dim = get_qparam_shard_dim(self._inner.weight_offset, dim)
+                self._shard_weight_attr("weight_offset", offset_dim, offset_dim)
+
+        self._inner.in_features = self.in_features_per_partition
+
+    def _shard_weight_attr(self, attr: str, tp_dim: int, pcp_dim: int, head_num: Optional[int] = None):
+        """Shard one resident tensor over TP, then over PCP for memory only."""
+        tensor = getattr(self._inner, attr, None)
+        if tensor is None:
+            return
+        replace_with_sharded_tensor(
+            self._inner, attr, self.tp_size, self.tp_rank, self.is_quant, dim=tp_dim, head_num=head_num
+        )
+        if self.pcp_size <= 1:
+            return
+        tp_local = getattr(self._inner, attr)
+        # The PCP gather must reconstruct the TP-local tensor exactly; a padded
+        # shard would feed a wider weight than the activation it multiplies.
+        if tp_local.shape[pcp_dim] % self.pcp_size != 0:
+            raise ValueError(
+                f"PCP o_proj weight sharding needs {attr} dim {pcp_dim} "
+                f"({tp_local.shape[pcp_dim]}) divisible by pcp_size ({self.pcp_size})"
+            )
+        replace_with_sharded_tensor(self._inner, attr, self.pcp_size, self.pcp_rank, self.is_quant, dim=pcp_dim)
+        self.pcp_sharded_attrs.append((attr, pcp_dim))
+
+    def gather_full_weight(self) -> dict:
+        """Gather the resident PCP shards back into this invocation's weights.
+
+        The measured PCP SFA layer issues the o_proj weight (and MXFP8 scale)
+        all-gathers *before* the attention kernel, then runs the projection with
+        the gathered weight after the kernel. ``forward`` accepts the result so
+        the gather is billed once, at the measured position.
+        """
+        return {
+            attr: self.pcp_group.all_gather(getattr(self._inner, attr), dim=dim) for attr, dim in self.pcp_sharded_attrs
+        }
+
+    def forward(self, x: torch.Tensor, is_prefill: bool = True, full_weight: Optional[dict] = None) -> torch.Tensor:
+        """Project ``x`` with the FULL_WEIGHT (prefill) or SHARDED (decode) path.
+
+        Prefill tokens differ across PCP ranks, so the resident shards must be
+        gathered back before the projection. Decode tokens are replicated, so
+        the ordinary row-parallel path (activation sharded over TP x PCP,
+        partial sums reduced) is correct and cheaper.
+        """
+        overrides = {}
+        if full_weight is not None:
+            overrides = full_weight
+        elif is_prefill or self.pcp_size <= 1:
+            overrides = self.gather_full_weight()
+        else:
+            # ``x`` already carries the TP-local head width; only the extra
+            # PCP resident shard has to be taken out of the activation.
+            x = get_partial_sharded(x, self.pcp_size, self.pcp_rank, dim=-1)
+        bias = getattr(self._inner, self.inner_bias_name, None)
+        if bias is not None:
+            # Add the bias once after the reductions instead of once per rank.
+            overrides[self.inner_bias_name] = None
+        # ``functional_call`` substitutes the gathered weight for this one
+        # invocation, so the layer keeps no mutable weight state inside the
+        # compiled graph (a plain setattr would graph-break under torch.compile).
+        output = functional_call(self._inner, overrides, (x,)) if overrides else self._inner(x)
+        if self.reduce_output and self.tp_size > 1:
+            output = self.tp_group.all_reduce(output)
+        if not is_prefill and self.pcp_size > 1:
+            output = self.pcp_group.all_reduce(output)
+        if bias is not None:
+            output = output + bias
         return output
 
 

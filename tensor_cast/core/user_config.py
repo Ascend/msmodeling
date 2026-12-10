@@ -167,6 +167,10 @@ class UserInputConfig:
     dcp_size: int = 1
     """Decode Context Parallel size. Reuses TP devices (must divide ``tp_size``);
     slices the KV cache along the sequence dimension during decode."""
+    pcp_size: int = 1
+    """Prefill Context Parallel size. Expands world_size (world = PCP × TP × DP × PP);
+    splits the token dimension during prefill via head-tail (DualChunkSwap).
+    Mutually exclusive with ``enable_sequence_parallel`` in P0."""
     word_embedding_tp: Optional[WordEmbeddingTPMode] = None
     enable_redundant_experts: bool = False
     """Pad routing-expert count to a multiple of EP size for load balancing."""
@@ -236,6 +240,30 @@ class UserInputConfig:
                 raise ValueError("Adaptive verification requires PP=1 without KV offload")
             if self.dspark_adaptive_max_evaluations < 4:
                 raise ValueError("Adaptive verification needs at least four candidate evaluations")
+
+        self._validate_pcp()
+
+    def _validate_pcp(self):
+        # Validate the degree before the world arithmetic below: ``world_size %
+        # pcp_size`` raises ``ZeroDivisionError`` for PCP=0, which is not a
+        # readable configuration error. ParallelConfig validates the same bound,
+        # but a Python config entry must fail here with the field the user set.
+        if self.pcp_size < 1:
+            raise ValueError(f"pcp_size ({self.pcp_size}) must be >= 1")
+        if self.pcp_size > self.world_size:
+            raise ValueError(
+                f"pcp_size ({self.pcp_size}) must not exceed world_size ({self.world_size}): "
+                "PCP adds a parallel dimension, it never exceeds the device count."
+            )
+        if self.world_size % self.pcp_size:
+            raise ValueError(f"world_size ({self.world_size}) must be divisible by pcp_size ({self.pcp_size})")
+        # Feature composition (SP) stays in this layer.
+        if self.pcp_size > 1 and self.enable_sequence_parallel:
+            raise ValueError(
+                "PCP (prefill_context_parallel_size > 1) is mutually exclusive with "
+                "enable_sequence_parallel in P0. Both split the token dimension; "
+                "combining them would double-shard tokens. Disable one of them."
+            )
 
     def _normalize_draft_method(self):
         if self.speculative_method is None or self.speculative_method == "":
@@ -468,6 +496,7 @@ class UserInputConfig:
             vision_tensor_parallel_size=self.vision_tp_size,
             pipeline_parallel_size=self.pp_size,
             decode_context_parallel_size=self.dcp_size,
+            prefill_context_parallel_size=self.pcp_size,
         )
 
     def get_quant_config(self, model_type: Optional[str] = None) -> QuantConfig:

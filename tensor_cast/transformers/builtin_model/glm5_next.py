@@ -26,7 +26,24 @@ from ...layers.glm5_next import (
     glm5_next_mhc_head_forward,
     glm5_next_mhc_forward,
 )
+from ...layers.mtp import MultiTokenPredictorLayer
 from ..custom_model_registry import ModelProfile, register_model_profile, resolve_visual_config
+
+
+def run_pcp_output_epilogue(hidden_states, pcp_group, router_width: int = 0):
+    """Gather the global hidden/router buffers and scatter rows back per rank.
+
+    vllm-ascend's PCP model epilogue gathers the global-shaped hidden buffer and
+    the last MoE router statistics, then reduce_scatters the rows so each rank
+    keeps its own token slice.
+    """
+    global_hidden = hidden_states.repeat(1, pcp_group.world_size, 1)
+    pcp_group.all_gather(global_hidden, dim=1)
+    reduced = pcp_group.reduce_scatter(global_hidden, dim=1)
+    if router_width > 0:
+        router_logits = global_hidden.new_empty((1, global_hidden.shape[1], router_width), dtype=torch.float32)
+        pcp_group.all_gather(router_logits, dim=1)
+    return reduced
 
 
 class Glm5NextMoeExpertMLP(torch.nn.Module):
@@ -64,6 +81,7 @@ def patch_method_for_glm5_next(_model) -> None:
         Glm5NextTextLinearAttention,
         Glm5NextTextHyperConnection,
         Glm5NextTextMLP,
+        Glm5NextTextModel,
     )
 
     if not getattr(Glm5NextTextDecoderLayer, "_tensor_cast_glm5_next_nope_patch", False):
@@ -94,11 +112,48 @@ def patch_method_for_glm5_next(_model) -> None:
 
         Glm5NextModel.get_placeholder_mask = patched_get_placeholder_mask
 
-    tp_size = _model.parallel_group_manager.tp_group.world_size
+        original_text_model_forward = Glm5NextTextModel.forward
+
+        def patched_text_model_forward(self, *args, **kwargs):
+            outputs = original_text_model_forward(self, *args, **kwargs)
+            pcp_group = getattr(self, "tensor_cast_pcp_group", None)
+            attention_meta = kwargs.get("attention_meta")
+            if (
+                pcp_group is not None
+                and pcp_group.world_size > 1
+                and attention_meta is not None
+                and getattr(attention_meta, "pcp_restore_idx", None) is not None
+            ):
+                # vllm-ascend's PCP model epilogue gathers the final hidden
+                # states for the global head and scatters the rows back to each
+                # rank, then gathers the router statistics of the last MoE
+                # layer for load-balance accounting.
+                router_width = int(getattr(self.config, "n_routed_experts", 0) or 0)
+                outputs.last_hidden_state = run_pcp_output_epilogue(outputs.last_hidden_state, pcp_group, router_width)
+            return outputs
+
+        Glm5NextTextModel.forward = patched_text_model_forward
+
+    tp_group = _model.parallel_group_manager.tp_group
+    # KDA head partitioning uses vllm-ascend's ``get_kda_parallel_size`` =
+    # ``TP x PCP``: the linearized grid is the head-parallel group whether or not
+    # TP is enabled, so each rank keeps one ``H / (TP * PCP)`` head shard. The
+    # token gather itself is unconditional for PCP > 1.
+    pcp_group = _model.parallel_group_manager.pcp_group
+    kda_group = getattr(_model.parallel_group_manager, "tp_pcp_group", None) or tp_group
     for module in _model._inner.modules():
         if isinstance(module, Glm5NextTextLinearAttention):
-            module.tensor_cast_tp_size = tp_size
-            module.tensor_cast_tp_rank = _model.parallel_group_manager.tp_group.rank_in_group
+            module.tensor_cast_tp_size = kda_group.world_size
+            module.tensor_cast_tp_rank = kda_group.rank_in_group
+            module.tensor_cast_tp_group = tp_group
+            module.tensor_cast_pcp_group = pcp_group
+        elif isinstance(module, Glm5NextTextModel):
+            module.tensor_cast_pcp_group = pcp_group
+        elif isinstance(module, MultiTokenPredictorLayer):
+            # The MTP block owns its token domain (global rows on the prefill
+            # step, one replicated token afterwards), so it needs the PCP group
+            # to place that domain before handing rows to its sublayers.
+            module.tensor_cast_pcp_group = pcp_group
 
 
 GLM5_NEXT_VISUAL_CONFIG = resolve_visual_config(

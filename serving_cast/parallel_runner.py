@@ -641,6 +641,7 @@ class ParallelRunner:
             tmp_user_input.pp_layer_partition = candidate.layer_partition
             tmp_user_input.parallel_search_candidate = candidate
             tmp_user_input.dcp_size = candidate.dcp_size
+            tmp_user_input.pcp_size = candidate.pcp_size
             tmp_user_input.dynamic_shapes = False
             if base_chrome_trace:
                 name, ext = os.path.splitext(base_chrome_trace)
@@ -662,6 +663,7 @@ class ParallelRunner:
             mtp_token_sizes = [0]
             num_mtp_tokens_arg = 0
         dcp_sizes_arg = getattr(self.args, "dcp_sizes", None)
+        pcp_sizes_arg = getattr(self.args, "pcp_sizes", None)
         # Prefill latency is unchanged by DCP (see is_dcp_decode_batch):
         # collapse the dcp dimension per tp to its largest divisible
         # value. The capacity factor MULTIPLIES per-card KV tokens
@@ -689,6 +691,7 @@ class ParallelRunner:
             # predicate keeps DCP benefit on decode steps (see
             # is_dcp_decode_batch), so prefill latency is unchanged by DCP.
             dcp_sizes=dcp_sizes_arg,
+            pcp_sizes=pcp_sizes_arg,
             enforce_ep_domain=enforce_ep_domain,
             collapse_dcp_to_largest=collapse_dcp,
             local_tp_sizes=(

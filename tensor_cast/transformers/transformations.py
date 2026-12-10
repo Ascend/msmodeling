@@ -35,6 +35,7 @@ from ..layers import (
     COLWISE_LINEAR,
     PARALLEL_EMBEDDING,
     PARALLEL_MODULE_CLS,
+    PCP_WEIGHT_SWITCH_LINEAR,
     ROWWISE_LINEAR,
 )
 from ..layers.glm5 import (
@@ -55,6 +56,7 @@ from ..model_config import QuantConfig, config_has_draft_spec
 from ..quantize_utils import QuantGranularity, quantize_linear_modules
 from .custom_model_registry import (
     get_language_layers,
+    get_model_family,
     get_model_profile,
     get_visual,
     get_visual_layers,
@@ -133,6 +135,23 @@ def _resolve_target_decoder_layers(model: "ModelWrapperBase") -> Optional[torch.
     return None
 
 
+def apply_pcp_mtp_layer_types(hf_config, num_mtp_layers: int, pcp_size: int) -> None:
+    """Make the GLM-5.3-Flash MTP blocks full-attention layers under PCP.
+
+    The checkpoint config lists only the 45 main layers, so the caller appends
+    the final main layer type for each MTP block. The measured PCP MTP step runs
+    MLA, not KDA, so the appended entries are replaced when PCP is enabled. The
+    correction is PCP-only: the non-PCP MTP path keeps its existing layer type.
+    """
+    layer_types = getattr(hf_config, "layer_types", None)
+    if pcp_size <= 1 or not isinstance(layer_types, list) or not layer_types:
+        return
+    if getattr(hf_config, "model_type", None) not in ("glm5_next", "glm5_next_text"):
+        return
+    mtp_start = len(layer_types) - num_mtp_layers
+    layer_types[mtp_start:] = ["deepseek_sparse_attention"] * num_mtp_layers
+
+
 def maybe_enable_mtp(model: "ModelWrapperBase") -> "ModelWrapperBase":
     if not model.model_config.mtp_config:
         return model
@@ -153,6 +172,16 @@ def maybe_enable_mtp(model: "ModelWrapperBase") -> "ModelWrapperBase":
 
     if hasattr(hf_config, "layer_types") and isinstance(hf_config.layer_types, list) and hf_config.layer_types:
         hf_config.layer_types.extend([hf_config.layer_types[-1]] * mtp_config.num_mtp_layers)
+        # GLM-5.3-Flash keeps a full-attention MTP block: the measured PCP MTP
+        # step runs MLA on [7680, 64, 512]. The checkpoint config only lists the
+        # 45 main layers, so appending the last main layer's type would make the
+        # block a KDA layer instead. Restrict the correction to PCP so the
+        # non-PCP MTP path keeps its existing layer type.
+        parallel_config = getattr(model.model_config, "parallel_config", None)
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1) if parallel_config is not None else 1
+        apply_pcp_mtp_layer_types(
+            hf_config, mtp_config.num_mtp_layers, int(pcp_size) if isinstance(pcp_size, int) else 1
+        )
     if (
         hasattr(hf_config, "mlp_layer_types")
         and isinstance(hf_config.mlp_layer_types, list)
@@ -421,7 +450,15 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
     # Compiled MTP graphs can discard the region-begin marker while retaining
     # region-end, so replay fails when Runtime pairs the recorded markers.
     # MTP depth is small; execute its layers directly in compiled models.
-    if isinstance(model._inner, MtpWrapper) and not model.model_config.is_compile_enabled:
+    parallel_config = getattr(model.model_config, "parallel_config", None)
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1) if parallel_config is not None else 1
+    if not isinstance(pcp_size, int):
+        pcp_size = 1
+    if isinstance(model._inner, MtpWrapper) and not model.model_config.is_compile_enabled and pcp_size == 1:
+        # PCP MTP steps do not share a token shape: the first step owns the
+        # gathered prompt and the rest own one replicated token. Region replay
+        # would bill the prefill shape for every step, so the block must run for
+        # real under PCP even without torch.compile.
         reuse_layers(model._inner.mtp.layers)
     # DFlash/DSpark draft: do NOT wrap with RegionMarker/CopyLayer.
     # Under torch.compile, draft mark_region_begin / copy_region are frequently DCE'd
@@ -827,6 +864,11 @@ def shard_model_by_tp(
 
     def get_shard_plan(self):
         tp_group = self.parallel_group_manager.tp_group
+        # PCP groups are optional: stub managers in unit tests only declare the
+        # TP-side groups, in which case every PCP branch below stays inactive.
+        pcp_group = getattr(self.parallel_group_manager, "pcp_group", None)
+        tp_pcp_group = getattr(self.parallel_group_manager, "tp_pcp_group", None)
+        pcp_enabled = pcp_group is not None and pcp_group.world_size > 1
         o_proj_tp_group = self.parallel_group_manager.o_proj_tp_group
         mlp_tp_group = self.parallel_group_manager.mlp_tp_group
         lmhead_tp_group = self.parallel_group_manager.lmhead_tp_group
@@ -846,7 +888,9 @@ def shard_model_by_tp(
             embedding_parallel = self.model_config.parallel_config.embedding_parallel
             if embedding_parallel:
                 params = {
-                    "tp_group": tp_group,
+                    # Vocabulary shards follow the linearized TP x PCP grid when
+                    # PCP is on, mirroring vllm-ascend's PCP_X_TP mode.
+                    "tp_group": tp_pcp_group if pcp_enabled else tp_group,
                     "shard_mode": embedding_parallel,
                 }
                 embedding_paths = ["embed_tokens"]
@@ -1123,6 +1167,18 @@ def shard_model_by_tp(
                 "gather_output": True,
             }
             tp_plan.update({"lm_head": (COLWISE_LINEAR, params)})
+            if pcp_enabled:
+                # vllm-ascend shards the LM head vocabulary over the linearized
+                # TP x PCP grid by default and all-gathers the PCP shards back
+                # before sampling (``_get_logits_pcp_weight_sharding``).
+                tp_plan["lm_head"] = (
+                    COLWISE_LINEAR,
+                    {
+                        "tp_group": tp_pcp_group,
+                        "global_tp_group": tp_pcp_group,
+                        "gather_output": True,
+                    },
+                )
             if self.model_config.mtp_config is not None:
                 tp_plan.update({"mtp.lm_head": (COLWISE_LINEAR, params)})
 
@@ -1239,6 +1295,70 @@ def shard_model_by_tp(
                             ),
                         }
                     )
+
+            # GLM5Next KDA head partitioning under PCP (vllm-ascend
+            # ``Glm5NextLinearAttention``): ``get_kda_parallel_size`` is the
+            # linearized TP x PCP grid, so each KDA projection/state keeps one
+            # ``H / (TP * PCP)`` shard while the layer itself runs on the
+            # all-gathered global token batch. The o_proj row reduction is left
+            # to the layer, which sums TP partials and reduce_scatters the PCP
+            # partials back to its own rows.
+            # The full-attention layers keep Q/KV heads TP-local (replicated over
+            # PCP) but shard their own output projection over PCP
+            # (vllm-ascend ``enable_pcp_o_proj_weight_sharding``, default on).
+            # These entries come last so they win over the broad TP-plan globs
+            # that also cover the KDA projection names.
+            if get_model_family(self.hf_config.model_type) == "glm5_next" and pcp_enabled:
+                linear_layer_types = getattr(config_info, "layer_types", None)
+                linear_num_heads = getattr(config_info, "linear_num_heads", None)
+                if linear_layer_types is None or linear_num_heads is None:
+                    raise ValueError("GLM5Next PCP TP plan requires layer_types and linear_num_heads.")
+                if tp_pcp_group is None:
+                    raise ValueError("GLM5Next PCP TP plan requires the linearized TP x PCP group.")
+                kda_col_params = {
+                    "tp_group": tp_pcp_group,
+                    "global_tp_group": tp_pcp_group,
+                    "head_num": linear_num_heads,
+                }
+                if o_proj_tp_group.world_size != tp_group.world_size:
+                    raise ValueError(
+                        "PCP o_proj weight sharding requires the o_proj TP degree to match TP, "
+                        f"got o_proj TP {o_proj_tp_group.world_size} and TP {tp_group.world_size}."
+                    )
+                attn_o_params = {
+                    "tp_group": tp_group,
+                    "pcp_group": pcp_group,
+                    "head_num": config_info.num_attention_heads,
+                }
+                for layer_idx, block_type in enumerate(linear_layer_types):
+                    attn_prefix = f"{language_layers}.{layer_idx}.self_attn"
+                    if block_type != "linear_attention":
+                        # The resident weight is sharded over o_proj TP x PCP for
+                        # memory, but a PCP rank owns a different token slice, so
+                        # prefill gathers the weight back (FULL_WEIGHT) and runs
+                        # the full TP-local projection instead of all-reducing
+                        # partial products of different tokens.
+                        tp_plan[f"{attn_prefix}.o_proj"] = (PCP_WEIGHT_SWITCH_LINEAR, dict(attn_o_params))
+                        continue
+                    tp_plan.update(
+                        {
+                            f"{attn_prefix}.{projection}": (COLWISE_LINEAR, dict(kda_col_params))
+                            # q/k/v/b and both up-projections carry the head
+                            # dimension; f_a/g_a stay replicated over TP x PCP.
+                            for projection in (
+                                "q_proj",
+                                "k_proj",
+                                "v_proj",
+                                "b_proj",
+                                "forget_gate.f_b_proj",
+                                "g_b_proj",
+                            )
+                        }
+                    )
+                    tp_plan[f"{attn_prefix}.o_proj"] = (
+                        ROWWISE_LINEAR,
+                        {**kda_col_params, "reduce_output": False},
+                    )
             return tp_plan
 
         return {"tp_plan": get_tp_plan()}
@@ -1318,18 +1438,25 @@ def shard_model_by_tp(
             module_stripped_to_names[strip_module_name(name)] = name
 
     report = report or PatchReport(pass_name="Shard", target_module_name="tp_plan")  # nosec B106
+    # Last matching entry wins: specific plans (PCP, draft) are appended after
+    # the broad TP globs so they can override them. Wrapping sequentially would
+    # shard an already-sharded inner module twice (the first wrapper mutates the
+    # module in place), so resolve the winner per module before wrapping.
+    module_plan = {}
     for pattern, tp_config in tp_plan.items():
         matches = fnmatch.filter(module_stripped_to_names.keys(), pattern)
         if not matches:
             report.unmatched_patterns.append(pattern)
         for stripped_name in matches:
-            name = module_stripped_to_names[stripped_name]
-            module = modules[name]
-            if id(module) in projection_overrides or id(module) in shared_overrides:
-                continue
-            parallel_module = PARALLEL_MODULE_CLS[tp_config[0]](module, **tp_config[1])
-            model._replace_module(name, parallel_module)
-            report.add_replacement(name, type(module).__name__, type(parallel_module).__name__, {"pattern": pattern})
+            module_plan[stripped_name] = (pattern, tp_config)
+    for stripped_name, (pattern, tp_config) in module_plan.items():
+        name = module_stripped_to_names[stripped_name]
+        module = modules[name]
+        if id(module) in projection_overrides or id(module) in shared_overrides:
+            continue
+        parallel_module = PARALLEL_MODULE_CLS[tp_config[0]](module, **tp_config[1])
+        model._replace_module(name, parallel_module)
+        report.add_replacement(name, type(module).__name__, type(parallel_module).__name__, {"pattern": pattern})
 
     for name, module in modules.items():
         if id(module) in projection_overrides:
@@ -1586,6 +1713,7 @@ def shard_model_by_ep(model: "ModelWrapperBase") -> "ModelWrapperBase":
     dp_group = model.parallel_group_manager.dp_group
     tp_group = model.parallel_group_manager.tp_group
     moe_tp_group = model.parallel_group_manager.moe_tp_group
+    pcp_group = getattr(model.parallel_group_manager, "pcp_group", None)
     shared_expert_tp_group = _get_shared_expert_tp_group(
         model.model_config.parallel_config,
         model.parallel_group_manager,
@@ -1603,6 +1731,7 @@ def shard_model_by_ep(model: "ModelWrapperBase") -> "ModelWrapperBase":
                     ep_group,
                     model.num_external_shared_experts,
                     model.num_redundant_experts,
+                    pcp_group=pcp_group,
                     shared_expert_local_tp=model.model_config.parallel_config.shared_expert_tp_size > 1,
                 ),
             )

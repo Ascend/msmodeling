@@ -1515,6 +1515,7 @@ def test_explicit_world_and_dp_not_encoded_by_template_use_native(monkeypatch, c
         expert_parallel_size=32,
         moe_data_parallel_size=1,
         decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
         data_parallel_size=8,
     )
     runner = SimpleNamespace(
@@ -1553,6 +1554,31 @@ def test_runtime_metadata_uses_concrete_lengths_and_preserves_aliases(dcp):
     assert infos[2].args[5] is meta.query_start_loc and infos[2].args[7] is meta.query_lens
     assert infos[2].args[6].tolist() == ([101, 129] if dcp == 1 else [26, 33])
     assert ops[0].out.device.type == 'meta'  # The cached template remains reusable.
+
+
+def test_runtime_metadata_pcp_uses_dual_chunk_swap_projection():
+    from template_engine.runtime_bridge import request_op_invoke_infos
+
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1, 4]),
+        seq_lens=torch.tensor([101, 129]),
+        query_lens=torch.tensor([1, 3]),
+        is_decode=False,
+    )
+    seq = torch.empty((2,), dtype=torch.long, device='meta')
+    query = torch.empty_like(seq)
+    starts = torch.empty((3,), dtype=torch.long, device='meta')
+    x = torch.empty((2, 4, 8), device='meta')
+    ops = [
+        CapturedOp('aten.alias.default', (seq,), {}, seq),
+        CapturedOp('tensor_cast.dsa_indexer.default', (x, x, x, None, seq, 8, query), {}, x),
+        CapturedOp(
+            'tensor_cast.mla_sparse_attention.default', (x, x, x, x, x, starts, seq, query, 8, 8, 8, None), {}, x
+        ),
+    ]
+    infos = request_op_invoke_infos(ops, meta, pcp_size=2)
+    assert infos[2].args[7].tolist() == [2, 2]  # 2*ceil(L/(2*PCP)), not ceil(L/PCP) = [1, 2]
+    assert ops[0].out.device.type == 'meta'
 
 
 def test_compact_save_keeps_unopened_lazy_buckets(artifacts, tmp_path):

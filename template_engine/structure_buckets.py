@@ -29,21 +29,22 @@ FIXED_POLICY = 'fixed_structure_v1'
 
 
 @lru_cache(maxsize=128)
-def _data_parallel_size(tp, ep, md, dcp):
+def _data_parallel_size(tp, ep, md, dcp, pcp=1):
     from tensor_cast.model_config import ParallelConfig
 
     parallel = ParallelConfig(
-        world_size=max(tp, ep, dcp) * md,
+        world_size=max(tp, ep, dcp) * md * pcp,
         tensor_parallel_size=tp,
         expert_parallel_size=ep,
         moe_data_parallel_size=md,
         decode_context_parallel_size=dcp,
+        prefill_context_parallel_size=pcp,
     )
     return parallel.data_parallel_size
 
 
 def parallel_geometry(config):
-    dimensions = (int(config.get(name, 1)) for name in ('TP', 'EP', 'MOE_DP', 'DCP'))
+    dimensions = (int(config.get(name, 1)) for name in ('TP', 'EP', 'MOE_DP', 'DCP', 'PCP'))
     dp = _data_parallel_size(*dimensions)
     local = (int(config['B']) + dp - 1) // dp
     return dp, local

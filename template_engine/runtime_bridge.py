@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from tensor_cast.core.pcp import compute_pcp_local_tokens
+
 
 # Custom ops renamed upstream after the corpus capture runtime.  Captures
 # record the dispatcher name of their runtime; serving on a newer runtime
@@ -64,7 +66,7 @@ def resolve_func(name: str | Any):
         return _resolve_exact(f"{renamed}.{suffix}")
 
 
-def request_op_invoke_infos(ops, attention_meta, *, dcp_size=1):
+def request_op_invoke_infos(ops, attention_meta, *, dcp_size=1, pcp_size=1):
     """Restore request-length values consumed by the official cost models.
 
     Tensor placeholders preserve shapes but cannot answer CPU value reads.
@@ -98,6 +100,25 @@ def request_op_invoke_infos(ops, attention_meta, *, dcp_size=1):
                 )
             ):
                 actual = torch.clamp(torch.div(actual + dcp_size - 1, dcp_size, rounding_mode='floor'), min=1)
+            if (
+                name == 'query_lens'
+                and pcp_size > 1
+                and not getattr(attention_meta, 'is_decode', False)
+                and schema.name
+                in (
+                    'tensor_cast::multihead_latent_attention',
+                    'tensor_cast::multihead_latent_attention_quant',
+                    'tensor_cast::mla_sparse_attention',
+                    'tensor_cast::mla_sparse_attention_quant',
+                )
+            ):
+                # Use the same DualChunkSwap upper bound as input_generator;
+                # ceil(L/PCP) disagrees on short or non-divisible requests.
+                actual = torch.tensor(
+                    [compute_pcp_local_tokens(int(query_len), pcp_size) for query_len in actual.tolist()],
+                    dtype=actual.dtype,
+                    device=actual.device,
+                )
             if source.shape != actual.shape or source.dtype != actual.dtype:
                 raise ValueError(f'template request metadata disagrees with generated inputs: {name}')
             replacements[id(source)] = actual

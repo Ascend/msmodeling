@@ -28,7 +28,7 @@ from ..parallel_group import _DEFAULT_PG, ParallelGroup
 if TYPE_CHECKING:
     from ..parallel_group import ParallelGroupManager
 from .attention import AttentionMetadataBase
-from .parallel_linear import InvalidHeadParallelismError
+from .parallel_linear import InvalidHeadParallelismError, PcpWeightSwitchLinear
 from .quant_linear import TensorCastQuantLinear
 from .utils import get_partial_sharded, ModelWrapperBase
 
@@ -209,6 +209,14 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             message = f"MLA requires num_heads={self.num_heads} to be divisible by tp_size={tp_size}"
             logger.warning(message)
             raise InvalidHeadParallelismError(message)
+        # Prefill Context Parallel group. PCP keeps one replicated KV cache per
+        # rank, so the cache write gathers every rank's rows before writing; the
+        # singleton default keeps the collective a no-op when PCP is disabled.
+        self.pcp_group = (
+            parallel_group_manager.pcp_group
+            if parallel_group_manager is not None and getattr(parallel_group_manager, "pcp_group", None) is not None
+            else _DEFAULT_PG
+        )
         self._num_heads_per_rank = self.num_heads // tp_size
         self._setup_kv_b_decomposition(tp_group)
 
@@ -408,16 +416,37 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             )
         return projected, absorbed
 
-    def _write_unfused_mla_cache(self, kv, rope, cache, slots):
+    def _write_unfused_mla_cache(self, kv, rope, cache, slots, pcp_slots=None, already_global=False):
         if slots is None:
             return
         values = torch.cat((kv, rope), dim=-1)
+        values, slots = self._pcp_gather_kv(values, slots, pcp_slots, already_global=already_global)
         # Reuse the dedicated cache-write op. A bare ``aten.index_copy_`` has no
         # registered op-properties functor, so the analytic model falls back to
         # the generic bandwidth functor and charges the entire ``kv_cache`` as a
         # write plus a read/write argument on every call, instead of only the
         # appended rows. This is the default path whenever MLAPO is disabled.
         torch.ops.tensor_cast.siso_reshape_and_cache(values, cache, slots.reshape(-1))
+
+    def _pcp_gather_kv(self, values, slots, pcp_slots, already_global=False):
+        """Return the global KV rows and the matching PCP-expanded slot mapping.
+
+        PCP splits the query sequence across ranks but keeps the KV cache
+        replicated, so a rank that only projected its own tokens would leave the
+        rest of its cache empty. Every rank therefore all-gathers the per-rank KV
+        and writes the whole sequence (vllm-ascend ``needs_pcp_kv_gather``).
+
+        ``already_global`` is the MTP prefill step: it enters with the gathered
+        rows, so only the global slot mapping is swapped in and no second gather
+        runs.
+        """
+        if pcp_slots is None or self.pcp_group.world_size == 1:
+            return values, slots
+        if values.dim() != 2:
+            return values, slots
+        if already_global:
+            return values, pcp_slots
+        return self.pcp_group.all_gather(values, dim=0), pcp_slots
 
     def _compute_fused_mla_prolog(
         self,
@@ -515,6 +544,11 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
     ) -> tuple[torch.Tensor, None]:
         kv_cache_by_layers = kwargs.pop("kv_cache_by_layers", None)
         kv_cache = kv_cache_by_layers[self.layer_idx] if kv_cache_by_layers else None
+        # MTP blocks run on their own token domain: the prefill step owns the
+        # gathered global rows and later steps own one replicated token, so the
+        # main-path PCP cache/hidden gathers must not run again.
+        pcp_mode = kwargs.get("pcp_mode")
+        pcp_group = getattr(self, "pcp_group", None)
         batch_size, seq_length = hidden_states.shape[:-1]
         num_tokens = batch_size * seq_length
         hidden_states_view = hidden_states.view(num_tokens, -1)
@@ -522,6 +556,18 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         num_prefill_tokens, num_decode_tokens = _get_mla_phase_token_counts(
             attention_meta, num_tokens, self.decode_only
         )
+        # Measured PCP SFA order: the o_proj weight and its MXFP8 scale are
+        # gathered before the attention kernel (and before the KV gather); the
+        # projection itself runs after the kernel with the gathered weight.
+        o_proj_full_weight = None
+        if (
+            pcp_mode is None
+            and num_prefill_tokens > 0
+            and pcp_group is not None
+            and pcp_group.world_size > 1
+            and isinstance(self.o_proj, PcpWeightSwitchLinear)
+        ):
+            o_proj_full_weight = self.o_proj.gather_full_weight()
         fuse_mlapo = self._use_mlapo_fusion()
         if fuse_mlapo:
             projection_scales = {}
@@ -655,10 +701,40 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                 )
 
             if attention_meta is not None and not fuse_mlapo:
-                self._write_unfused_mla_cache(kv_c_normed, k_rot, kv_cache, attention_meta.slot_mapping)
+                self._write_unfused_mla_cache(
+                    kv_c_normed,
+                    k_rot,
+                    kv_cache,
+                    attention_meta.slot_mapping[:seq_length]
+                    if pcp_mode == "replicated"
+                    else attention_meta.slot_mapping,
+                    getattr(attention_meta, "pcp_slot_mapping", None)
+                    if pcp_mode is None or pcp_mode == "global"
+                    else None,
+                    already_global=pcp_mode == "global",
+                )
         else:
             if attention_meta is not None and not fuse_mlapo:
-                self._write_unfused_mla_cache(kv_c_normed, k_rot, kv_cache, attention_meta.slot_mapping)
+                self._write_unfused_mla_cache(
+                    kv_c_normed,
+                    k_rot,
+                    kv_cache,
+                    attention_meta.slot_mapping[:seq_length]
+                    if pcp_mode == "replicated"
+                    else attention_meta.slot_mapping,
+                    getattr(attention_meta, "pcp_slot_mapping", None)
+                    if pcp_mode is None or pcp_mode == "global"
+                    else None,
+                    already_global=pcp_mode == "global",
+                )
+
+        if pcp_mode is None and num_prefill_tokens > 0 and pcp_group is not None and pcp_group.world_size > 1:
+            # Measured SFA pre-attention hidden gather: the sparse indexer/global
+            # context consumes the gathered rows, while the simulated local-q
+            # attention only needs its own slice, so narrow back after billing.
+            gathered_hidden = pcp_group.all_gather(hidden_states, dim=1)
+            local_tokens = int(hidden_states.shape[1])
+            hidden_states = gathered_hidden.narrow(1, pcp_group.rank_in_group * local_tokens, local_tokens)
 
         if apply_dcp and getattr(self, "supports_replicated_indexer_dcp", False):
             pre_attn_out = self._remap_dcp_topk(pre_attn_out)
@@ -771,7 +847,18 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
 
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
         attn_output = self._postprocess_attention_output(attn_output, hidden_states)
-        attn_output = self.o_proj(attn_output.to(hidden_states.dtype) if hif8_kv else attn_output)
+        o_proj_input = attn_output.to(hidden_states.dtype) if hif8_kv else attn_output
+        if isinstance(self.o_proj, PcpWeightSwitchLinear):
+            # PCP splits tokens across ranks in prefill (FULL_WEIGHT: gather the
+            # resident weight shards) but replicates them in decode (SHARDED:
+            # row-parallel over TP x PCP).
+            attn_output = self.o_proj(o_proj_input, is_prefill=num_prefill_tokens > 0, full_weight=o_proj_full_weight)
+        else:
+            attn_output = self.o_proj(o_proj_input)
+        # Do NOT gather the attention output over PCP here. The MoE entry owns
+        # that single post-attention hidden gather (right before its router
+        # gather); adding one here billed the same [1, T, H] tensor twice with
+        # different kernel durations.
         return self._format_forward_output(attn_output, None, pre_attn_out)
 
     def _format_forward_output(self, attn_output, attn_weights, pre_attn_out) -> tuple:

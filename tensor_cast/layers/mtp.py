@@ -14,6 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
+import copy
 import functools
 import inspect
 from typing import Callable, Optional
@@ -125,10 +126,76 @@ class HcStreamMultiTokenPredictorLayer(MultiTokenPredictorLayer):
         **kwargs,
     ):
         del mtp_input_ids
+        # PCP: the prefill step leaves the gathered global rows behind, while the
+        # next speculative step continues from the single last token per request.
+        # Trim before the concat so both inputs share the 1-token domain.
+        pcp_group = getattr(self, "tensor_cast_pcp_group", None)
+        attention_meta = kwargs.get("attention_meta")
+        pcp_active = (
+            pcp_group is not None
+            and pcp_group.world_size > 1
+            and attention_meta is not None
+            and getattr(attention_meta, "pcp_restore_idx", None) is not None
+        )
+        if pcp_active and kwargs.get("spec_step_idx") not in (None, 0):
+            inputs_embeds = inputs_embeds[:, -1:, :]
+            previous_hidden_states = previous_hidden_states[:, -1:, :]
         inputs_embeds = self.emb_norm(inputs_embeds)
         previous_hidden_states = self.hidden_norm(previous_hidden_states)
 
         hidden_states = self.linear_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
+
+        # PCP token domain of the MTP block: its prefill step runs on the
+        # gathered global rows (one all-gather for the whole block), while the
+        # later speculative steps run on the single replicated token. Without
+        # this the block would hand an already-global row set to layers that
+        # gather again (7680 -> 61440).
+        pcp_group = getattr(self, "tensor_cast_pcp_group", None)
+        attention_meta = kwargs.get("attention_meta")
+        if (
+            pcp_group is not None
+            and pcp_group.world_size > 1
+            and attention_meta is not None
+            and getattr(attention_meta, "pcp_restore_idx", None) is not None
+        ):
+            spec_step_idx = kwargs.get("spec_step_idx")
+            if spec_step_idx == 0:
+                # Build the MTP attention/KV on the gathered prompt: the block
+                # owns the global rows from here on, so its sublayers must see
+                # global query lengths and no PCP restore permutation.
+                local_tokens = int(hidden_states.shape[1])
+                hidden_states = pcp_group.all_gather(hidden_states, dim=1)
+                # Measured MTP prefill also gathers one int32 metadata row per
+                # local token before the block starts.
+                pcp_group.all_gather(hidden_states.new_empty((local_tokens,), dtype=torch.int32), dim=0)
+                global_query_lens = attention_meta.pcp_global_query_lens
+                global_seq_lens = attention_meta.pcp_global_seq_lens
+                global_meta = copy.copy(attention_meta)
+                global_meta.query_lens = global_query_lens
+                global_meta.seq_lens = global_seq_lens
+                global_meta.query_lens_values = global_query_lens.tolist()
+                global_meta.seq_lens_values = global_seq_lens.tolist()
+                global_meta.query_start_loc = torch.cat(
+                    (
+                        torch.zeros(1, dtype=torch.long, device=global_query_lens.device),
+                        torch.cumsum(global_query_lens, dim=0),
+                    )
+                )
+                global_meta.pcp_restore_idx = None
+                kwargs["attention_meta"] = global_meta
+            elif spec_step_idx is not None:
+                # Later speculative steps continue from one token per request.
+                hidden_states = hidden_states[:, -1:, :]
+                decode_meta = copy.copy(attention_meta)
+                decode_meta.query_lens = torch.ones(1, dtype=torch.long)
+                decode_meta.seq_lens = attention_meta.pcp_global_seq_lens[:1]
+                decode_meta.query_lens_values = [1]
+                decode_meta.seq_lens_values = decode_meta.seq_lens.tolist()
+                decode_meta.query_start_loc = torch.tensor([0, 1], dtype=torch.long)
+                decode_meta.is_decode_values = [True]
+                decode_meta.start_pos = int(decode_meta.seq_lens_values[0]) - 1
+                decode_meta.pcp_restore_idx = None
+                kwargs["attention_meta"] = decode_meta
 
         if self.hc_mult > 1:
             hidden_states = hidden_states.unsqueeze(2).expand(-1, -1, self.hc_mult, -1).contiguous()
@@ -361,6 +428,9 @@ class MultiTokenPredictor(torch.nn.Module):
             previous_hidden_states,
             position_embeddings=position_embeddings,
             mtp_input_ids=input_ids,
+            # The PCP token domain differs per speculative step; the decoder
+            # block selects its gather/slice behaviour from this index.
+            spec_step_idx=spec_step_idx,
             **kwargs,
         )
         intermediate_hidden_states = hidden_states

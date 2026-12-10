@@ -494,6 +494,7 @@ UI: dict[str, UIFieldProps] = {
     "image-cache-capacities": UIFieldProps(hidden=True),
     "vision-tp-sizes": UIFieldProps(hidden=True),
     "dcp-sizes": UIFieldProps(hidden=True),
+    "pcp-sizes": UIFieldProps(hidden=True),
     "shared-expert-tp-size": UIFieldProps(control="number"),
     "qkv-iproj-tp-size": UIFieldProps(control="number"),
     "gproj-tp-size": UIFieldProps(control="number"),
