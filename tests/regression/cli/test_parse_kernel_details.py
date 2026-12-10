@@ -283,6 +283,36 @@ class TestAggregationKeepsDtypeIdentity:
         assert row["Profiling Std Duration(us)"] == "2.000000"
 
 
+@pytest.mark.parametrize(
+    ("format_column", "alternate_format"),
+    [("Input Formats", "NCHW;NCHW"), ("Output Formats", "NCHW")],
+)
+def test_export_keeps_different_tensor_layouts_separate(tmp_path, format_column, alternate_format):
+    csv_path = tmp_path / "kernel_details.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=KERNEL_DETAILS_FIELDNAMES)
+        writer.writeheader()
+        for duration in (10, 14, 40):
+            row = _kernel_details_row("DT_FLOAT16", duration)
+            row["Input Shapes"] = "1,4,8,8;1,4,8,8"
+            row["Output Shapes"] = "1,4,8,8"
+            if duration == 40:
+                row[format_column] = alternate_format
+            writer.writerow(row)
+
+    parser = KernelDetailsParser(DEFAULT_DEVICE, str(csv_path), database_path=str(tmp_path / "export"))
+    (export_path,) = parser.parse_and_export()
+    with export_path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+
+    baseline_format = "ND;ND" if format_column == "Input Formats" else "ND"
+    assert len(rows) == 2
+    assert {row[format_column]: row["Profiling Average Duration(us)"] for row in rows} == {
+        baseline_format: "12.000000",
+        alternate_format: "40.000000",
+    }
+
+
 class TestRuntimeMetadataColumnsByOp:
     """Runtime column sets appended to exported CSV headers per op type."""
 
