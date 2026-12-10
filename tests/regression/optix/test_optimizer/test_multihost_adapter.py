@@ -114,9 +114,9 @@ def _load_plugin(monkeypatch, filename):
     fabric.Connection = object
     fabric.Config = object
     monkeypatch.setitem(sys.modules, "fabric", fabric)
-    # simulator.py imports vllm_worker_manager → ssh_remote_tools, which binds
-    # FabricConfig at import time. Drop those package entries after loading so
-    # later tests do not reuse Config=object from this stub.
+    # The plugin modules delegate SSH to msremote, which imports fabric lazily.
+    # Drop the loaded package entries afterwards so later tests do not reuse this
+    # stubbed environment.
     snapshot = {name: sys.modules[name] for name in _plugin_module_names()}
     spec = importlib.util.spec_from_file_location(
         "adapter_" + filename[:-3], PLUGIN_DIR / "multihost_inference_optimization" / filename

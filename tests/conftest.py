@@ -42,6 +42,29 @@ pytest_plugins = (
 
 
 @pytest.fixture(scope="session")
+def _logging_baseline():
+    """Capture the process-wide logging state before any test can mutate it."""
+    root = logging.getLogger()
+    return root.level, logging.root.manager.disable
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_baseline(_logging_baseline):
+    """Reset global logging state before every test.
+
+    CLI entry points call ``logging.basicConfig(force=True)`` and some helpers use
+    ``logging.disable`` without restoring the process-wide state. A leaked root
+    level or disable mask makes later ``caplog`` assertions order-dependent, so
+    reset both to the session baseline at each test boundary.
+    """
+    root = logging.getLogger()
+    level, disable = _logging_baseline
+    root.setLevel(level)
+    logging.disable(disable)
+    yield
+
+
+@pytest.fixture(scope="session")
 def l1_executor():
     """Shared model-level executor: one build and one forward per scenario.
 

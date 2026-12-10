@@ -1388,11 +1388,20 @@ def test_runner_without_args_preserves_build_error_policy(pp_size, error_kind, c
         if error_kind == "unsupported_pp"
         else RuntimeError("build failed")
     )
-    with patch("serving_cast.parallel_runner.ModelRunner", side_effect=error):
-        if error_kind == "unexpected" and pp_size > 1:
-            with pytest.raises(RuntimeError, match="build failed") as caught:
-                runner._get_model_runnner(user_input)
-            assert caught.value is error
-        else:
-            assert runner._get_model_runnner(user_input) is None
-    assert "example/model" in caplog.text
+    # Other tests may leak a raised root level or a global ``logging.disable``
+    # mask, which would hide this WARNING while leaving ERROR-level assertions
+    # intact. Capture deterministically and restore the ambient mask afterwards.
+    previous_disable = logging.root.manager.disable
+    logging.disable(logging.NOTSET)
+    try:
+        with caplog.at_level(logging.WARNING, logger="serving_cast.parallel_runner"):
+            with patch("serving_cast.parallel_runner.ModelRunner", side_effect=error):
+                if error_kind == "unexpected" and pp_size > 1:
+                    with pytest.raises(RuntimeError, match="build failed") as caught:
+                        runner._get_model_runnner(user_input)
+                    assert caught.value is error
+                else:
+                    assert runner._get_model_runnner(user_input) is None
+        assert "example/model" in caplog.text
+    finally:
+        logging.disable(previous_disable)

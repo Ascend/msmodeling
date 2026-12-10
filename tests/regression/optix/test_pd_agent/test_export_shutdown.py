@@ -328,19 +328,44 @@ def test_saved_shutdown_recreates_executor_and_requires_observed_cleanup(alive):
     }
     executor = MagicMock()
     executor.run.side_effect = [SimpleNamespace(ok=alive, stdout="", stderr=""), SimpleNamespace(ok=True, stdout="")]
-    with patch.dict(sys.modules, {"fabric": MagicMock()}):
-        remote_module = importlib.import_module("vllm_pd_simulator.tools.ssh_remote_tools")
-        with patch.object(remote_module, "SshRemote", return_value=executor) as remote:
-            if alive:
-                with pytest.raises(ValueError, match="still alive"):
-                    verify_saved_shutdown(plan)
-            else:
+    import msremote
+
+    with patch.object(msremote, "SshRemote", return_value=executor) as remote:
+        if alive:
+            with pytest.raises(ValueError, match="still alive"):
                 verify_saved_shutdown(plan)
-            remote.assert_called_once_with(
-                host="host", ssh_port=2222, ssh_user="worker", docker_container_id="container", docker_use_sudo=True
-            )
+        else:
+            verify_saved_shutdown(plan)
+        remote.assert_called_once_with(
+            host="host", ssh_port=2222, ssh_user="worker", docker_container_id="container", docker_use_sudo=True
+        )
     assert plan["cleanup_confirmed"] is (not alive)
     executor.close.assert_called_once()
+
+
+@pytest.mark.parametrize("ssh_user", [None, "", "   "])
+def test_saved_shutdown_refuses_unset_ssh_user_before_connecting(ssh_user):
+    """Recorded nodes without a real login user must never open an SSH connection."""
+    from unittest.mock import patch
+    from optix.optimizer.pd_adapter import verify_saved_shutdown
+
+    node_config = {"ssh_ip": "localhost", "ssh_port": 22}
+    if ssh_user is not None:
+        node_config["ssh_user"] = ssh_user
+    plan = {
+        "nodes": [
+            {"label": "proxy", "pid": None, "port": 8000, "node_config": node_config},
+        ]
+    }
+
+    import msremote
+
+    with patch.object(msremote, "SshRemote") as remote:
+        with pytest.raises(ValueError, match="SSH 用户名未配置"):
+            verify_saved_shutdown(plan)
+        remote.assert_not_called()
+
+    assert plan["cleanup_confirmed"] is False
 
 
 def test_export_loads_matching_archive_and_rejects_mismatch(tmp_path):

@@ -116,6 +116,7 @@ lint = [
 ci = [
     "fabric>=2.0",
     "invoke>=1.3,<3",
+    "ms-remote>=0.1.3",
     "parameterized>=0.9.0",
     "pathspec>=0.12",
     "pydantic>=2",

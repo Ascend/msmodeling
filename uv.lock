@@ -1625,6 +1625,15 @@ wheels = [
 ]
 
 [[package]]
+name = "ms-remote"
+version = "0.1.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/35/896962990b0c297dbe26ac3038e42e484ba08e71582a02ec7148d5c35b45/ms_remote-0.1.3.tar.gz", hash = "sha256:f1c985a555b1c4d965825487e396b7476096141f2e0a3ecea7fe91e2134ddf66", size = 34112, upload-time = "2026-12-06T08:19:46.883Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cc/c9/1f9077f07ea323459ef60f33cd6ee7b07f210cd1a87a3a5c62945d8f1b9d/ms_remote-0.1.3-py3-none-any.whl", hash = "sha256:66c90bed8bcd9bb43d20aa3b905fb6bf7902e04b2a51867845a8f9f62e5e0eab", size = 29470, upload-time = "2026-12-06T08:19:45.861Z" },
+]
+
+[[package]]
 name = "msmodeling"
 version = "0.2.0"
 source = { editable = "." }
@@ -1675,6 +1684,7 @@ build = [
 ci = [
     { name = "fabric" },
     { name = "invoke" },
+    { name = "ms-remote" },
     { name = "parameterized" },
     { name = "pathspec" },
     { name = "pydantic" },
@@ -1731,6 +1741,7 @@ build = [{ name = "tomli", marker = "python_full_version < '3.11'", specifier = 
 ci = [
     { name = "fabric", specifier = ">=2.0" },
     { name = "invoke", specifier = ">=1.3,<3" },
+    { name = "ms-remote", specifier = ">=0.1.3" },
     { name = "parameterized", specifier = ">=0.9.0" },
     { name = "pathspec", specifier = ">=0.12" },
     { name = "pydantic", specifier = ">=2" },

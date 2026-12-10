@@ -40,6 +40,7 @@ from optix.config.constant import ProcessState, Stage
 from optix.config.config import get_settings, OptimizerConfigField, range_to_enum
 from .tools import render_template, shell_quote, SshRemote, detect_is_moe
 from .config import VLLMPDDisaggConfig, load_pd_config, PDGroup
+from .security import ssh_user_is_set, ssh_user_unset_error, ssh_password_unsupported_error
 
 # proxy 脚本文件名（缺失时提示用户手动下载，不自动下载）
 _PROXY_SCRIPT_FILES = [
@@ -824,6 +825,10 @@ class PdClusterSimulator(SimulatorInterface):
 
     def _exec_for_node(self, node) -> SshRemote:
         """Get or create the node's SshRemote (cached by container_key)."""
+        if not ssh_user_is_set(getattr(node, "ssh_user", None)):
+            raise ValueError(ssh_user_unset_error())
+        if getattr(node, "password", None) is not None:
+            raise ValueError(ssh_password_unsupported_error())
         key = SshRemote.from_node(node).container_key
         if key not in self._executors:
             self._executors[key] = SshRemote.from_node(

@@ -124,6 +124,8 @@ vLLM 多机混合部署插件，基于 **多节点 DP（Data Parallel）+ headle
 
 ## 环境准备
 
+> **Python 版本要求：3.10 及以上**。依赖 `ms-remote>=0.1.3` 在 PyPI 上仅提供 Python 3.10+ 的发行版本，3.8/3.9 无法完成依赖安装。
+
 ```bash
 
 # 安装multihost_infer插件

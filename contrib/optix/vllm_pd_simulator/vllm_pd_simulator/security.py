@@ -51,6 +51,21 @@ def ssh_user_unset_error() -> str:
     )
 
 
+def ssh_password_unsupported_error() -> str:
+    """Actionable message used when a node carries an SSH ``password``.
+
+    The plugin only supports passwordless SSH / SSH-agent. ms-remote's
+    ``SshRemote.from_node`` would otherwise read ``password`` and silently enable
+    password authentication, which also leaks the password into the remote command
+    line via ``sudo -S``. Release must reject it before any connection is built.
+    """
+    return (
+        "检测到 SSH 凭据字段 password：插件仅支持免密登录/SSH agent，不允许密码登录。"
+        "请从配置中移除 password 并为节点配置免密登录；"
+        f"参见 {SECURITY_GUIDE_PATH} 的「运行用户建议」。"
+    )
+
+
 # Known SSH credential keys rejected by the reference plugin (multihost_infer) and
 # slated for unified rejection in #604. vllm_pd does not use them for authentication,
 # but they are still archived with the config text and deployment.json, so the loader

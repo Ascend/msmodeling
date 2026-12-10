@@ -70,27 +70,29 @@ def _load_plugin(monkeypatch, filename: str):
 # ---------------------------------------------------------------------------
 
 
-def test_process_liveness_is_three_way(monkeypatch):
-    ssh = _load_plugin(monkeypatch, "ssh_remote_tools.py")
-    remote = ssh.SshRemote("worker", ssh_user="runner")
+def test_process_liveness_is_three_way():
+    # SSH execution now lives in ms-remote; probe the public API the plugin uses.
+    from msremote import ProcessLiveness, SshRemote
+
+    remote = SshRemote("worker", ssh_user="runner")
     conn = MagicMock()
     remote._conn = conn
 
     conn.run.return_value.ok = True
-    assert remote.probe_process_alive(123) is ssh.ProcessLiveness.ALIVE
+    assert remote.probe_process_alive(123) is ProcessLiveness.ALIVE
     assert remote.is_process_alive(123) is True
 
     conn.run.return_value.ok = False
-    assert remote.probe_process_alive(123) is ssh.ProcessLiveness.DEAD
+    assert remote.probe_process_alive(123) is ProcessLiveness.DEAD
     assert remote.is_process_alive(123) is False
 
     conn.run.side_effect = RuntimeError("connection reset")
-    assert remote.probe_process_alive(123) is ssh.ProcessLiveness.UNKNOWN
+    assert remote.probe_process_alive(123) is ProcessLiveness.UNKNOWN
     assert remote.is_process_alive(123) is False
 
     conn.run.side_effect = None
     # pid None keeps is_process_alive's legacy contract (False), not UNKNOWN at this layer.
-    assert remote.probe_process_alive(None) is ssh.ProcessLiveness.DEAD
+    assert remote.probe_process_alive(None) is ProcessLiveness.DEAD
     assert remote.is_process_alive(None) is False
 
 
@@ -104,6 +106,16 @@ def test_node_liveness_unknown_when_pid_unset(monkeypatch):
     manager = mgr.VLLMWorkerManager.__new__(mgr.VLLMWorkerManager)
     manager._node_pid = None
     assert manager.node_liveness() is mgr.ProcessLiveness.UNKNOWN
+
+
+def test_require_ssh_user_refuses_missing_and_blank(monkeypatch):
+    cfg = _load_plugin(monkeypatch, "cluster_config.py")
+    for user in (None, "", "   "):
+        node = types.SimpleNamespace(ssh_user=user)
+        with pytest.raises(ValueError, match="ssh_user"):
+            cfg.require_ssh_user(node)
+    # A real user passes without raising.
+    cfg.require_ssh_user(types.SimpleNamespace(ssh_user="worker"))
 
 
 def test_node_liveness_forwards_executor_verdict(monkeypatch):

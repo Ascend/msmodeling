@@ -123,11 +123,14 @@ def _detect_remote(node, docker_use_sudo: bool = False) -> Optional[str]:
     process actually runs in), falling back to the host on failure.
     """
     host = node.host
+    from msremote import SshRemote, DockerCopyError
+
     try:
-        from multihost_inference_optimization.ssh_remote_tools import SshRemote, DockerCopyError
+        from multihost_inference_optimization.cluster_config import require_ssh_user
     except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from ssh_remote_tools import SshRemote, DockerCopyError
+        from cluster_config import require_ssh_user
+    require_ssh_user(node)
 
     if not _DETECT_SCRIPT.is_file():
         logger.error(f"NIC detection script missing: {_DETECT_SCRIPT}")

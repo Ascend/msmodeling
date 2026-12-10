@@ -331,9 +331,12 @@ def verify_shutdown(plan, executor_factory):
 
 
 def verify_saved_shutdown(plan):
-    from vllm_pd_simulator.tools.ssh_remote_tools import SshRemote
+    from msremote import SshRemote
+    from vllm_pd_simulator.security import ssh_user_is_set, ssh_user_unset_error
 
     def create(node):
+        if not ssh_user_is_set(node.get("ssh_user")):
+            raise ValueError(ssh_user_unset_error())
         return SshRemote(
             host=node["ssh_ip"],
             ssh_port=node["ssh_port"],

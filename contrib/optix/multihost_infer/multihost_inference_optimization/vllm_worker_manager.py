@@ -19,8 +19,8 @@ import time
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from loguru import logger
-from multihost_inference_optimization.ssh_remote_tools import SshRemote, ProcessLiveness
-from multihost_inference_optimization.cluster_config import NodeConfig, Config
+from msremote import SshRemote, ProcessLiveness
+from multihost_inference_optimization.cluster_config import NodeConfig, Config, require_ssh_user
 
 
 class VLLMWorkerManager:
@@ -229,6 +229,7 @@ class VLLMWorkerManager:
 
     def _get_executor(self, worker) -> SshRemote:
         """Get or create the SshRemote for a worker node (cached by container_key)"""
+        require_ssh_user(worker)
         key = SshRemote.from_node(worker).container_key
         if key not in self._executors:
             self._executors[key] = SshRemote.from_node(worker, docker_use_sudo=self.config.docker_use_sudo)

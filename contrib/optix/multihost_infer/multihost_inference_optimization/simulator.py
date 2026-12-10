@@ -24,7 +24,7 @@ from optix.optimizer.interfaces.simulator import SimulatorInterface
 from optix.optimizer.utils import close_file_fp
 from multihost_inference_optimization.settings import MultiHostCommandConfig
 from multihost_inference_optimization.vllm_worker_manager import VLLMWorkerManager
-from multihost_inference_optimization.ssh_remote_tools import ProcessLiveness
+from msremote import ProcessLiveness
 from multihost_inference_optimization.nic_resolver import resolve_nic_names
 import json
 import shutil

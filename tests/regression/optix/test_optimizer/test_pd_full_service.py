@@ -140,10 +140,16 @@ def cluster(pd_plugin):
     return pd_plugin.config.VLLMPDDisaggConfig(
         nodes=[
             pd_plugin.config.ClusterNodeConfig(
-                ssh_ip="192.0.2.10", bind_ip="192.0.2.10", gpu_ids=list(range(12)), role="auto"
+                ssh_ip="192.0.2.10",
+                ssh_user="worker",
+                bind_ip="192.0.2.10",
+                gpu_ids=list(range(12)),
+                role="auto",
             )
         ],
-        proxy=pd_plugin.config.ClusterNodeConfig(ssh_ip="192.0.2.10", bind_ip="192.0.2.10", service_port=8000),
+        proxy=pd_plugin.config.ClusterNodeConfig(
+            ssh_ip="192.0.2.10", ssh_user="worker", bind_ip="192.0.2.10", service_port=8000
+        ),
     )
 
 
@@ -1355,7 +1361,7 @@ def test_cleanup_failure_is_reported_after_attempting_every_container(pd_plugin)
     simulator = PdClusterSimulator.__new__(PdClusterSimulator)
     simulator._executors = {}
     simulator._ssh_cmd_timeout = 120
-    nodes = [pd_plugin.config.ClusterNodeConfig(ssh_ip=f"192.0.2.{index}") for index in (10, 11)]
+    nodes = [pd_plugin.config.ClusterNodeConfig(ssh_ip=f"192.0.2.{index}", ssh_user="worker") for index in (10, 11)]
     with (
         patch.object(simulator, "_all_nodes", return_value=nodes),
         patch.object(

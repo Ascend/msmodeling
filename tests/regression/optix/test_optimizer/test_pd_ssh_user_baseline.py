@@ -16,13 +16,16 @@
 """Regression tests for the Issue #676 SSH user security baseline (vllm_pd).
 
 The baseline is: no remote plugin may ship an implicit ``root`` SSH user. A missing
-or empty ``ssh_user`` must fail config loading with an actionable message, explicit
-``root`` must still load but warn once, and the execution layer must never guess
-``root`` (or the local OS user) when the field is unset.
+or empty ``ssh_user`` must fail config loading with an actionable message, and explicit
+``root`` must still load but warn once. SSH execution is delegated to ``msremote``,
+whose ``from_node()`` falls back to ``root`` when the user is unset, so the executor
+keeps its own pre-connection refusal on top of the config loader. Both layers are
+covered below.
 """
 
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -481,19 +484,94 @@ def test_bundled_config_toml_has_no_root_user():
         assert host["ssh_user"].strip().lower() != "root"
 
 
-def test_ssh_remote_rejects_unset_user():
-    pytest.importorskip("fabric")
-    from vllm_pd_simulator.tools.ssh_remote_tools import SshRemote
+@pytest.fixture
+def simulator_module(monkeypatch):
+    """Import the remote executor, stubbing only the import-time SSH CLI dependency.
 
-    for blank in ("", "   "):
-        remote = SshRemote(host="192.0.2.10", ssh_user=blank)
-        with pytest.raises(ValueError, match="SSH 用户名未配置"):
-            remote.conn
+    The executor only needs ``invoke.exceptions.CommandTimedOut`` at import time;
+    ``fabric`` is loaded lazily inside ``SshRemote.conn`` and must never be reached
+    by these tests. Keeping this lazy lets the config-only tests above run without
+    the remote dependencies installed.
+    """
+    try:
+        from invoke.exceptions import CommandTimedOut  # noqa: F401
+    except ImportError:
+        monkeypatch.setitem(sys.modules, "invoke.exceptions", SimpleNamespace(CommandTimedOut=TimeoutError))
+    return importlib.import_module("vllm_pd_simulator.pd_cluster_simulator")
 
-    remote = SshRemote(host="192.0.2.10", ssh_user=" worker ")
-    assert remote.ssh_user == "worker"
 
-    node = SimpleNamespace(ssh_ip="192.0.2.10", ssh_port=22, ssh_user="", user_name="")
-    unresolved = SshRemote.from_node(node)
+@pytest.mark.parametrize("ssh_user", ["", "   "])
+def test_exec_for_node_refuses_unset_user_before_from_node(monkeypatch, simulator_module, ssh_user):
+    """The executor must refuse an unset ssh_user before msremote can fall back to root."""
+    calls: list = []
+
+    def _record(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(container_key="unexpected")
+
+    monkeypatch.setattr(simulator_module.SshRemote, "from_node", _record)
+    owner = SimpleNamespace(_executors={})
+    node = SimpleNamespace(ssh_ip="192.0.2.10", ssh_port=22, ssh_user=ssh_user)
+
     with pytest.raises(ValueError, match="SSH 用户名未配置"):
-        unresolved.conn
+        simulator_module.PdClusterSimulator._exec_for_node(owner, node)
+
+    assert calls == [], "from_node() (and therefore a connection) must not run before the refusal"
+    assert owner._executors == {}
+
+
+def test_exec_for_node_rejects_password_field(monkeypatch, simulator_module):
+    """A node carrying an SSH password must fail before msremote enables password auth."""
+    calls: list = []
+
+    def _record(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(container_key="unexpected")
+
+    monkeypatch.setattr(simulator_module.SshRemote, "from_node", _record)
+    owner = SimpleNamespace(_executors={})
+    node = SimpleNamespace(ssh_ip="192.0.2.10", ssh_port=22, ssh_user="worker", password="secret")
+
+    with pytest.raises(ValueError, match="password"):
+        simulator_module.PdClusterSimulator._exec_for_node(owner, node)
+
+    assert calls == [], "from_node() must not run when a password is present"
+    assert owner._executors == {}
+
+
+def test_placeholder_proxy_is_refused_before_from_node(monkeypatch, simulator_module):
+    """The omitted-proxy placeholder must be refused at the executor layer too."""
+    calls: list = []
+
+    def _record(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(container_key="unexpected")
+
+    monkeypatch.setattr(simulator_module.SshRemote, "from_node", _record)
+    owner = SimpleNamespace(_executors={})
+    proxy = pd_config.VLLMPDDisaggConfig().proxy
+    assert proxy.ssh_user == ""
+
+    with pytest.raises(ValueError, match="SSH 用户名未配置"):
+        simulator_module.PdClusterSimulator._exec_for_node(owner, proxy)
+
+    assert calls == []
+    assert owner._executors == {}
+
+
+def test_exec_for_node_allows_explicit_user(monkeypatch, simulator_module):
+    """An explicit user must still pass the guard (no over-rejection)."""
+    calls: list = []
+    executor = SimpleNamespace(container_key="192.0.2.10:22:")
+
+    def _build(node, **kwargs):
+        calls.append(kwargs)
+        return executor
+
+    monkeypatch.setattr(simulator_module.SshRemote, "from_node", _build)
+    owner = SimpleNamespace(_executors={}, _ssh_cmd_timeout=30)
+    node = SimpleNamespace(ssh_ip="192.0.2.10", ssh_port=22, ssh_user="worker", docker_use_sudo=False)
+
+    assert simulator_module.PdClusterSimulator._exec_for_node(owner, node) is executor
+    assert len(calls) == 2
+    assert owner._executors == {executor.container_key: executor}

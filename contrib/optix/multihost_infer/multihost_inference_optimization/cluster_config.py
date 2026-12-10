@@ -75,6 +75,16 @@ class NodeConfig:
         return cls(**filtered)
 
 
+def require_ssh_user(node) -> None:
+    user = getattr(node, "ssh_user", None)
+    if not (isinstance(user, str) and user.strip()):
+        raise ValueError(
+            "missing 'ssh_user' in node configuration; set it to the non-root OS "
+            "user that runs vLLM on the node (passwordless SSH must be configured). "
+            "See the plugin README node configuration fields."
+        )
+
+
 def _normalize_env_value(value: Any) -> str:
     """Normalize a TOML env value to the string rendered into ``export KEY=VALUE``.
 
