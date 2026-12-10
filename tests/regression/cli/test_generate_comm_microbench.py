@@ -436,6 +436,85 @@ def test_run_benchmark_kernel_mode_writes_csv(tmp_path):
     assert float(rows[0]["Duration(us)"]) > 0.0
 
 
+def test_run_benchmark_event_mode_builds_contract_row(tmp_path, monkeypatch):
+    """CPU event path builds a contract row without NPU/HCCL.
+
+    Forces torch_npu to look unavailable and stubs the distributed primitives so
+    the non-NPU branch of run_benchmark (including the shared row assembly) is
+    exercised in CI.
+    """
+    import torch.distributed as dist
+
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "new_group", lambda **kwargs: object())
+    monkeypatch.setattr(dist, "all_reduce", lambda *args, **kwargs: None)
+
+    csv_path = tmp_path / "out.csv"
+    result = run_benchmark(
+        op_type="all_reduce",
+        message_bytes=1024,
+        group_ranks=[0],
+        topology_tier=0,
+        dtype_str="torch.float32",
+        output_csv=str(csv_path),
+        bench_mode="event",
+    )
+
+    assert result is not None
+    assert list(result) == [
+        "message_bytes",
+        "num_devices",
+        "dtype",
+        "topology_tier",
+        "Duration(us)",
+        "bandwidth_gbps",
+    ]
+    assert result["message_bytes"] == 1024
+    assert result["num_devices"] == 1
+    assert result["dtype"] == "DT_FLOAT"
+    assert result["Duration(us)"] >= 0.0
+    assert result["bandwidth_gbps"] >= 0.0
+    assert csv_path.exists()
+    with open(csv_path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    assert rows[0]["message_bytes"] == "1024"
+
+
+def test_run_benchmark_event_mode_skips_zero_duration_row(tmp_path, monkeypatch, capsys):
+    """A 0.0 event timing must not be written to CSV.
+
+    Pre-refactor behaviour raised ZeroDivisionError before writing; writing a
+    0.0 row instead would flow into alignment validation and be consumed as a
+    measured FAIL. The producer must skip the write with a diagnostic.
+    """
+    import torch.distributed as dist
+
+    from tools.perf_data_collection.comm_bench import generate_comm_microbench as gen_mod
+
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "new_group", lambda **kwargs: object())
+    monkeypatch.setattr(dist, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gen_mod, "_run_bench_event", lambda run_op, is_npu: 0.0)
+
+    csv_path = tmp_path / "out.csv"
+    result = run_benchmark(
+        op_type="all_reduce",
+        message_bytes=1024,
+        group_ranks=[0],
+        topology_tier=0,
+        dtype_str="torch.float32",
+        output_csv=str(csv_path),
+        bench_mode="event",
+    )
+
+    assert result is None
+    assert not csv_path.exists()
+    assert "non-positive duration" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------------------
 # _parse_kernel_comm_duration
 # ---------------------------------------------------------------------------

@@ -50,6 +50,16 @@ if str(_REPO_ROOT) not in sys.path:
 
 from cli.logo import print_logo
 
+# Repository root is inserted into sys.path above, so the shared module is
+# always imported through its package path. This keeps the entry working with
+# PYTHONSAFEPATH=1 / python -P, where the script directory is not auto-added.
+from tools.perf_data_collection.comm_bench.comm_result import (
+    MESSAGE_BYTES,
+    NUM_DEVICES,
+    TOPOLOGY_TIER,
+    read_duration_us,
+)
+
 # ---------------------------------------------------------------------------
 # A3 topology constants (mirrors device.py ATLAS_800_A3_752T_128G_DIE)
 # ---------------------------------------------------------------------------
@@ -185,11 +195,10 @@ def load_comm_csv(csv_path: Path) -> List[dict]:
 def _parse_row(row: dict, op_type: str) -> Optional[AlignmentRow]:
     """Parse a CSV row into an AlignmentRow.  Returns None on parse error."""
     try:
-        message_bytes = int(row["message_bytes"])
-        num_devices   = int(row["num_devices"])
-        topology_tier = int(row.get("topology_tier", 1))
-        duration_col  = "Average Duration(us)" if "Average Duration(us)" in row else "Duration(us)"
-        measured_us   = float(row[duration_col])
+        message_bytes = int(row[MESSAGE_BYTES])
+        num_devices   = int(row[NUM_DEVICES])
+        topology_tier = int(row.get(TOPOLOGY_TIER, 1))
+        measured_us   = read_duration_us(row)
     except (KeyError, ValueError):
         return None
 

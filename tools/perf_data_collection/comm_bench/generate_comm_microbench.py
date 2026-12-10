@@ -67,6 +67,21 @@ if str(_REPO_ROOT) not in sys.path:
 
 from cli.logo import print_logo
 
+# Repository root is inserted into sys.path above, so the shared module is
+# always imported through its package path. This keeps the entry working with
+# PYTHONSAFEPATH=1 / python -P (and torchrun), where the script directory is
+# not auto-added to sys.path.
+from tools.perf_data_collection.comm_bench.comm_result import (
+    BANDWIDTH_GBPS,
+    DEFAULT_DTYPE,
+    DURATION_US,
+    MESSAGE_BYTES,
+    NUM_DEVICES,
+    RESULT_COLUMNS,
+    build_result_row,
+    compute_bandwidth_gbps,
+)
+
 WARMUP_ITERS = 20
 BENCH_ITERS = 100
 
@@ -171,8 +186,8 @@ _DTYPE_TO_CSV = {
     "torch.int8": "DT_INT8",
 }
 
-# CSV columns per S4.7
-_CSV_COLUMNS = ["message_bytes", "num_devices", "dtype", "topology_tier", "Duration(us)", "bandwidth_gbps"]
+# CSV columns per S4.7 (canonical order lives in comm_result.RESULT_COLUMNS)
+_CSV_COLUMNS = list(RESULT_COLUMNS)
 
 
 # ============================================================================
@@ -389,16 +404,27 @@ def run_benchmark(
         # Non-NPU fallback or NPU event mode (used internally for warmup)
         duration_us = _run_bench_event(run_op, is_npu)
 
-    bandwidth_gbps = message_bytes / (duration_us * 1e-6) / 1e9
+    if duration_us <= 0:
+        # A zero/negative timing used to raise ZeroDivisionError before any CSV
+        # write; writing a 0.0 row instead would flow into alignment validation
+        # and be counted as a measured FAIL. Skip the write with a diagnostic.
+        if rank == group_ranks[0]:
+            print(
+                f"op={op_type}  bytes={message_bytes}  devices={num_devices}"
+                f"  non-positive duration {duration_us:.2f}us, skip writing",
+                file=sys.stderr,
+            )
+        return None
 
-    result = {
-        "message_bytes": message_bytes,
-        "num_devices": num_devices,
-        "dtype": _DTYPE_TO_CSV.get(dtype_str, "DT_BF16"),
-        "topology_tier": topology_tier,
-        "Duration(us)": round(duration_us, 2),
-        "bandwidth_gbps": round(bandwidth_gbps, 2),
-    }
+    bandwidth_gbps = compute_bandwidth_gbps(message_bytes, duration_us)
+
+    result = build_result_row(
+        message_bytes=message_bytes,
+        num_devices=num_devices,
+        dtype=_DTYPE_TO_CSV.get(dtype_str, DEFAULT_DTYPE),
+        topology_tier=topology_tier,
+        duration_us=duration_us,
+    )
 
     if rank == group_ranks[0]:
         print(
@@ -421,15 +447,15 @@ def _apply_dispatch_overhead(row: dict, op_type: str) -> dict:
     are small (1.2-14.6us) and represent fixed dispatch latency that is
     independent of message size.
     """
-    nd = row.get("num_devices", 0)
+    nd = row.get(NUM_DEVICES, 0)
     overhead = _DISPATCH_OVERHEAD.get((op_type, nd), 0.0)
     if overhead <= 0:
         return row
     r = dict(row)
-    r["Duration(us)"] = round(r["Duration(us)"] + overhead, 2)
-    msg_bytes = r["message_bytes"]
-    dur_us = r["Duration(us)"]
-    r["bandwidth_gbps"] = round(msg_bytes / (dur_us * 1e-6) / 1e9, 2) if dur_us > 0 else 0.0
+    r[DURATION_US] = round(r[DURATION_US] + overhead, 2)
+    r[BANDWIDTH_GBPS] = round(
+        compute_bandwidth_gbps(r[MESSAGE_BYTES], r[DURATION_US]), 2
+    )
     return r
 
 
@@ -1067,15 +1093,19 @@ def main() -> None:
                                       f"(no data in batch result)", file=sys.stderr)
                                 continue
                             duration_us = results[msg_bytes]
-                            bandwidth_gbps = msg_bytes / (duration_us * 1e-6) / 1e9
-                            row = {
-                                "message_bytes": msg_bytes,
-                                "num_devices": nd,
-                                "dtype": _DTYPE_TO_CSV.get(args.dtype, "DT_BF16"),
-                                "topology_tier": tier,
-                                "Duration(us)": round(duration_us, 2),
-                                "bandwidth_gbps": round(bandwidth_gbps, 2),
-                            }
+                            if duration_us <= 0:
+                                print(f"  SKIP op={op_type} bytes={msg_bytes} "
+                                      f"(non-positive duration {duration_us:.2f}us)",
+                                      file=sys.stderr)
+                                continue
+                            bandwidth_gbps = compute_bandwidth_gbps(msg_bytes, duration_us)
+                            row = build_result_row(
+                                message_bytes=msg_bytes,
+                                num_devices=nd,
+                                dtype=_DTYPE_TO_CSV.get(args.dtype, DEFAULT_DTYPE),
+                                topology_tier=tier,
+                                duration_us=duration_us,
+                            )
                             print(
                                 f"  op={op_type}  bytes={msg_bytes}  devices={nd}"
                                 f"  tier={tier}  duration={duration_us:.2f}us"
@@ -1122,22 +1152,26 @@ def main() -> None:
 
                     if durations_across_sessions and is_leader:
                         duration_us = statistics.median(durations_across_sessions)
-                        bandwidth_gbps = msg_bytes / (duration_us * 1e-6) / 1e9
-                        row = {
-                            "message_bytes": msg_bytes,
-                            "num_devices": nd,
-                            "dtype": _DTYPE_TO_CSV.get(args.dtype, "DT_BF16"),
-                            "topology_tier": tier,
-                            "Duration(us)": round(duration_us, 2),
-                            "bandwidth_gbps": round(bandwidth_gbps, 2),
-                        }
-                        print(
-                            f"  duration={duration_us:.2f}us"
-                            f"  bw={bandwidth_gbps:.2f}GB/s"
-                        )
-                        csv_path = _csv_for_op(op_type)
-                        if csv_path:
-                            _append_csv(csv_path, row, op_type=op_type)
+                        if duration_us <= 0:
+                            print(f"  SKIP op={op_type} bytes={msg_bytes} "
+                                  f"(non-positive duration {duration_us:.2f}us)",
+                                  file=sys.stderr)
+                        else:
+                            bandwidth_gbps = compute_bandwidth_gbps(msg_bytes, duration_us)
+                            row = build_result_row(
+                                message_bytes=msg_bytes,
+                                num_devices=nd,
+                                dtype=_DTYPE_TO_CSV.get(args.dtype, DEFAULT_DTYPE),
+                                topology_tier=tier,
+                                duration_us=duration_us,
+                            )
+                            print(
+                                f"  duration={duration_us:.2f}us"
+                                f"  bw={bandwidth_gbps:.2f}GB/s"
+                            )
+                            csv_path = _csv_for_op(op_type)
+                            if csv_path:
+                                _append_csv(csv_path, row, op_type=op_type)
                     elif is_leader:
                         print(f"  FAILED (0 valid sessions)", file=sys.stderr)
 
