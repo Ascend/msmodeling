@@ -1,4 +1,4 @@
-# Web UI 使用说明
+# Web UI使用说明
 
 > **⚠ 安全须知**
 >
@@ -32,7 +32,7 @@ python web_ui/main.py
 
 ## 1. 工具定位
 
-Modeling 是一个面向模型推理性能分析的仿真工具，核心能力包括：
+msModeling 是一个面向模型推理性能分析的仿真工具，核心能力包括：
 
 - 在没有真实硬件或真实大模型完整运行环境的情况下，基于设备画像预测算子耗时、显存占用、通信开销和整体推理时间。
 - 支持 LLM 文本推理、VL 多模态推理、视频生成 Diffusion Transformer 推理，以及服务化吞吐寻优。
@@ -135,7 +135,7 @@ Web UI 为单页应用（SPA），顶部导航栏提供以下功能：
 | --- | --- |
 | 文本生成 (Text Generation) | LLM / VL 前向推理仿真，支持并发列表、TP 列表、量化、MTP、Prefix Cache、并行细分、算子和显存分析 |
 | 视频生成 (Video Generation) | 视频生成模型推理仿真，支持 Ulysses、CFG、DiT Cache、Chrome Trace 等参数 |
-| 吞吐优化 (Throughput Optimizer) | 服务吞吐寻优，支持 `PD 混部`、`PD 分离`、`PD 配比` 三种部署模式 |
+| 吞吐优化 (Throughput Optimizer) | 服务吞吐寻优，支持`PD 混部`、`PD 分离`、`PD 配比`三种部署模式 |
 
 每个 Tab 的工作区分为上下两部分：
 
@@ -271,7 +271,7 @@ TP 列表: [1,2,4,8]
 - 通信开销是否抵消了计算收益。
 - 当前芯片和模型最适合的 TP 区间。
 
-### 4.6 并发列表 + TP 列表示例
+### 4.6 并发列表与TP列表示例
 
 Web UI 中可填写：
 
@@ -355,7 +355,7 @@ VL 场景建议重点关注：
 
 <a id="video-generation-simulation"></a>
 
-## 5. Video Generation 仿真使用指南
+## 5. Video Generation仿真使用指南
 
 视频生成入口：
 
@@ -682,7 +682,7 @@ Web UI 的结果展示采用模块化组件，不同模块有独立的结果视�
 
 1. **摘要指标卡**：batch_size / execution_time / peak_usage / total_device 等关键数值一目了然。
 2. **仿真程序耗时**：独立显示仿真器 wall-clock 耗时（含编译，非模型执行时间）。
-3. **TPS/设备柱状图**：多芯片对比时每设备一条柱。
+3. **TPS/Device 柱状图**：多芯片对比时每设备一条柱。
 4. **显存分布图**：total_device / model_weight / kv_cache / peak_usage / available 的可视化分解。
 5. **算子瓶颈分布（OpBound）**：紧凑文本显示 memory bound / communication bound / compute bound 占比。
 6. **算子耗时表**：Name / total / avg / # of Calls，按耗时降序排列，可展开 input shapes 和 bound 分析。
@@ -796,8 +796,8 @@ Optimizer 在线服务初始值：
 ```text
 input-length: 3500
 output-length: 1500
-ttft-limits: 2000
-tpot-limits: 50
+ttft-limit: 2000
+tpot-limit: 50
 tp-sizes: [1,2,4,8]
 batch-range: [1,256]
 jobs: 8

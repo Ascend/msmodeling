@@ -83,7 +83,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
 
 #### 约束
 
-- `--max-batched-tokens` 设置单个数据并行（DP）副本在一次 Prefill 或混合 Prefill/Decode 步骤中的 token 预算。多个 DP 副本时，优化器会让每个副本独立使用该预算。仅 PD 混部模式未传入时，优化器先使用 `4 * input_length`，如果 Prefill 阶段 OOM，则依次降级为 `2 * input_length` 和 `1 * input_length`。固定长度的 PD 分离和 PD-ratio Prefill 未传入时不设置调度预算，而是按结果行的完整并发建模，以便直接映射到 `text_generate`；为这些服务模拟指定 budget 时，请显式传入该参数。设置预算后，如果 `effective_input_length` 大于当前生效的 `max_batched_tokens`，优化器会自动将 Prefill 拆分为多个分块（chunk）。
+- `--max-batched-tokens` 设置单个数据并行（DP）副本在一次 Prefill 或混合 Prefill/Decode 步骤中的 token 预算。多个 DP 副本时，优化器会让每个副本独立使用该预算。仅 PD 混部模式未传入时，优化器先使用 `4 * input_length`，如果 Prefill 阶段 OOM，则依次降级为 `2 * input_length` 和 `1 * input_length`。固定长度的 PD 分离和 PD 配比 Prefill 未传入时不设置调度预算，而是按结果行的完整并发建模，以便直接映射到 `text_generate`；为这些服务模拟指定 budget 时，请显式传入该参数。设置预算后，如果 `effective_input_length` 大于当前生效的 `max_batched_tokens`，优化器会自动将 Prefill 拆分为多个分块（chunk）。
 
 ### 2.2 PD 分离场景
 
@@ -644,7 +644,7 @@ Top 4 Aggregation Configurations:
 - `TP` / `DP`：推荐的并行策略。
 - `concurrency`：当前候选配置支持的并发请求数。
 - `batch size`：满足 SLO 约束下的批大小。
-- `TTFT` / `TPOT`：首 token 时间与每输出 token 时间。PD 分离 Prefill 行的 `TTFT` 为**请求加权排空平均**（整个候选批次同时到达、按 wave 依次排空时各请求完成时间的加权平均），随并发增长——并发越大排队越久，`--ttft-limit` 据此剪枝并发搜索。
+- `TTFT` / `TPOT`：首 token 延迟与每输出 token 时间。PD 分离 Prefill 行的 `TTFT` 为**请求加权排空平均**（整个候选批次同时到达、按波次依次排空时各请求完成时间的加权平均），随并发增长——并发越大排队越久，`--ttft-limit` 据此剪枝并发搜索。
 - `Throughput (token/s)`：当前阶段的 token 速率；PD 分离 Prefill 统计输入 token/s，Decode 和聚合模式统计输出 token/s。
 
 PD 分离 Prefill 在 PP=1 时，`token/s` 和 QPS 统一使用请求加权 TTFT 作为时间基准：`token/s = total_input_tokens ÷ TTFT × 1000`，`QPS = concurrency ÷ TTFT × 1000`。因此固定输入长度时，`QPS = token/s ÷ input_length`。整段 Prefill 的 `prefill_phase_makespan_ms` 仍保留作诊断，不用于 PP=1 的吞吐和 QPS。PP>1 继续使用稳态吞吐口径。
@@ -837,7 +837,7 @@ Model & Quantization Options:
                         MTP can also use --speculative-method mtp --num-speculative-tokens. (default: None)
   --speculative-method {mtp,dflash,dspark}
                         Enable speculative decoding: mtp, dflash, or dspark. Mutually exclusive with
-                        the legacy MTP entry (--num-mtp-tokens / --mtp-acceptance-rate).
+                        the legacy MTP entry (--num-mtp-tokens / --mtp-acceptance-rates).
                         --speculative-method mtp requires --num-speculative-tokens. (default: None)
   --num-speculative-tokens NUM_SPECULATIVE_TOKENS [NUM_SPECULATIVE_TOKENS ...]
                         Requires --speculative-method. Speculative depth excluding anchor; block_size = n + 1 when
@@ -974,7 +974,7 @@ KV Cache Offload Options:
 | --dump-original-results | Options | 可选 | 输出原始搜索结果，便于进一步分析。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
 | model_id | General Options | 必选 | 模型 ID 或已审核的本地模型绝对路径。<br>1. 类型：Str。<br>2. 参考值：Hugging Face ID、ModelScope ID 或本地绝对路径。<br>3. 默认值：无。<br>4. 使用远端模型 ID 时，可能通过 `trust_remote_code=True` 执行远端代码。 |
 | --num-devices | General Options | 可选 | 指定参与仿真的设备总数。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
-| --reserved-memory-gb | General Options | 可选 | 指定每张设备预留给系统使用的显存，单位为 GB。<br>1. 类型：Float。<br>2. 取值范围：非负数；设置为 `0` 表示不预留系统显存。<br>3. 默认值：`10.0`。 |
+| --reserved-memory-gb | General Options | 可选 | 指定每台设备预留给系统使用的显存，单位为 GB。<br>1. 类型：Float。<br>2. 取值范围：非负数；设置为 `0` 表示不预留系统显存。<br>3. 默认值：`10.0`。 |
 | --log-level | General Options | 可选 | 指定日志级别。<br>1. 类型：Str。<br>2. 参考值：`debug`、`info`、`warning`、`error`、`critical`。<br>3. 默认值：`error`。 |
 | --compile | Model & Quantization Options | 可选 | 在推理前对模型调用 `torch.compile()`。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
 | --compile-allow-graph-break | Model & Quantization Options | 可选 | 允许 `torch.compile()` 过程中出现 graph break。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
@@ -1008,7 +1008,7 @@ KV Cache Offload Options:
 | --decode-offload-hit-rate | KV Cache Offload Options | 可选 | 热 buffer 命中率，决定每步 miss 行回载量。<br>1. 类型：Float。<br>2. 取值范围：`[0, 1]`。<br>3. 默认值：`0.85`（保守下界）。<br>4. `hit_rate = 1` 时每步仍有新 KV 回写代价，卸载不免费。 |
 | --enable-prefill-kv-offload | KV Cache Offload Options | 可选 | 开启 Prefill 层级 KV Cache 卸载建模（N 层共享 B 个物理 buffer）。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. B/I 使用代码级默认（`B=2`、`I=0`，见 `ModelRunner._PREFILL_OFFLOAD_*`）；与 PP>1 互斥。 |
 | --host-memory-available-gb | KV Cache Offload Options | 可选 | offload KV 池的 host 内存预算（GB）。<br>1. 类型：Float。<br>2. 取值范围：≥ 0。<br>3. 默认值：`0`（不做容量检查）。<br>4. >0 时，卸载池超预算的候选折入 OOM 提前停止路径（搜索收缩并保留可行解），不产出不可部署结果。 |
-| --performance-model | Performance Model Options | 可选 | 指定性能模型类型。<br>1. 类型：Str。<br>2. 参考值：`analytic`、`profiling`。<br>3. 默认值：`analytic`。<br>4. `profiling` 模式需配合 --profiling-database-path 使用。 |
+| --performance-model | Performance Model Options | 可选 | 指定性能模型类型。<br>1. 类型：Str。<br>2. 参考值：`analytic`、`profiling`。<br>3. 默认值：`analytic`。<br>4. `profiling` 模式需配合 `--profiling-database-path` 使用。 |
 | --profiling-database-path | Performance Model Options | 条件必选 | 指定 profiling 模式使用的实测算子 CSV 数据库目录。<br>1. 类型：Str。<br>2. 取值范围：数据库目录路径，例如 `tensor_cast/performance_model/profiling_database/data/ATLAS_800_A3_752T_128G_DIE/vllm_ascend/vllm0.18.0_torch2.9.0_cann8.5/`。<br>3. 默认值：`None`；使用 `--performance-model profiling` 时必填。 |
 | --chrome-trace-file | Debug Options | 可选 | 生成 Chrome Trace 文件，用于可视化分析算子级性能。<br>1. 类型：Str。<br>2. 参考值：Trace 文件路径，例如 `trace.json`。<br>3. 默认值：`None`，表示不生成 Chrome Trace 文件。 |
 | --ttft-limit | Service Options | 可选 | 指定 TTFT 约束，用于在约束内搜索最优吞吐。<br>1. 类型：Float。<br>2. 取值范围：正数，单位 ms。<br>3. 默认值：`None`，表示不限制 TTFT。<br>4. 兼容别名：`--ttft-limits`。 |

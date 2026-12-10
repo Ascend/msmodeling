@@ -115,7 +115,7 @@ nano pd_full.toml
 ```toml
 # DSv4 + vLLM + AISBench：PD 分离一键完整寻优模板
 # 配套指南：../../../quick_start/optix_pso_pd_disaggregation.md
-n_particles = 10 # 【按预算修改】种子数
+n_particles = 10 # 【按预算修改】粒子数
 iters = 4 # 【按预算修改】迭代轮数
 optimizer_strategy = "pso"
 output = "./result/pd_dsv4"
@@ -393,7 +393,7 @@ search_result_path = "./output/pd_disagg/previous_run_id"
 
 ## 4. 运行完整流程
 
-在 A 节点容器的 msmodeling 仓库根目录执行：
+在 A 节点容器内的msModeling仓库根目录执行：
 
 ```bash
 uv run --no-sync msmodeling optix --mode pd_disagg -e vllm -b ais_bench -c ./pd_full.toml

@@ -9,7 +9,7 @@
 整个操作分为三步：
 
 1. 运行 `pd_disagg`，由 OptiX 依次启动 vLLM，搜索 P、D 单实例的服务参数并计算配比。
-2. 按搜索结果，用现有部署工具启动 P、D 实例和 Proxy，配置请求转发与 KV cache 传输。
+2. 按搜索结果，用现有部署工具启动 P、D 实例和 Proxy，配置请求转发与 KV Cache 传输。
 3. 运行 `standard` 微调模式，通过 Proxy 压测完整 PD 服务，调整负载参数。
 
 如果完整 PD 服务已经部署好，只需要调整压测并发和请求速率，可以直接从[第 4 节](#4-微调完整-pd-服务)开始。
@@ -335,7 +335,7 @@ python -m json.tool result/pd_disagg/<run_id>/pd_disagg_summary.json
 pd_ratio = 单个 D 实例的 QPS / 单个 P 实例的 QPS
 ```
 
-例如单个 P 实例每秒处理 20 个请求，单个 D 实例每秒处理 10 个请求，则 `pd_ratio=0.5`，即理论上每个 P 实例搭配两个 D 实例。本例 P 每实例 4 卡、D 每实例 2 卡，16 卡可部署 `2P:4D`，两侧处理能力均为每秒40个请求。这里的数字仅用于演示计算。
+例如单个 P 实例每秒处理20个请求，单个 D 实例每秒处理10个请求，则 `pd_ratio=0.5`，即理论上每个 P 实例搭配两个 D 实例。本例 P 每实例 4 卡、D 每实例 2 卡，16 卡可部署 `2P:4D`，两侧处理能力均为每秒40个请求。这里的数字仅用于演示计算。
 
 实际部署看 `instances.prefill` 和 `instances.decode`。推荐组合先满足卡数约束，再优先接近理论配比；`ratio_error` 是实际 P/D 比值与理论值之差的绝对值。如果有总卡数配置但 `instances` 为空，查看 `allocation_warning`，检查单实例卡数能否组合成总卡数，或是否允许关闭 `use_full_device`。
 

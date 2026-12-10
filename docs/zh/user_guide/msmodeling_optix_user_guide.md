@@ -4,35 +4,35 @@
 
 ## 1. 简介
 
-OptiX 是 msmodeling 的服务化实测寻优工具。它根据模型、设备、业务负载和性能目标，在真实部署环境中启动服务、执行测评并迭代调整配置，帮助用户找到满足时延要求、吞吐较高的部署方案。
+OptiX是msModeling的服务化实测寻优工具。它根据模型、设备、业务负载和性能目标，在真实部署环境中启动服务、执行测评并迭代调整配置，帮助用户找到满足时延要求、吞吐较高的部署方案。
 
-OptiX 的主要能力包括：
+OptiX的主要能力包括：
 
-- **覆盖多种部署场景**：支持多种服务化参数寻优场景，包括通过扩展插件实现的 vLLM 多机混部和 PD 分离寻优。PD 分离场景可评估 P/D 参数和实例配比，并生成部署相关产物。
-- **适配多种模型**：OptiX 的模型范围取决于目标服务框架和部署环境，支持对框架能够部署的模型开展寻优。模型格式、量化方式、并行策略和 PD 通信能力需与所选框架及版本匹配。
-- **支持多种工具**：支持接入 vLLM、MindIE 服务框架及 AISBench、vllm_benchmark 测评工具，也可通过插件扩展。使用前需在部署环境中安装所选框架和测评工具。
-- **提供两种寻优方式**：Agent 方式由大模型结合调优知识库、环境约束和各轮实测结果，分析瓶颈并生成下一轮候选方案；命令行方式使用粒子群优化（PSO）算法，在配置的参数范围内根据实测结果迭代搜索。两种方式均基于真实服务测评，可按业务负载和吞吐、首 token 时延（TTFT）、后续 token 时延（TPOT）等目标寻优。
+- **覆盖多种部署场景**：支持多种服务化参数寻优场景，包括通过扩展插件实现的vLLM多机混部和 PD 分离寻优。PD分离场景可评估P/D参数和实例配比，并生成部署相关产物。
+- **适配多种模型**：OptiX的模型范围取决于目标服务框架和部署环境，支持对框架能够部署的模型开展寻优。模型格式、量化方式、并行策略和PD通信能力需与所选框架及版本匹配。
+- **支持多种工具**：支持接入vLLM、MindIE服务框架及AISBench、vllm_benchmark测评工具，也可通过插件扩展。使用前需在部署环境中安装所选框架和测评工具。
+- **提供两种寻优方式**：Agent方式由大模型结合调优知识库、环境约束和各轮实测结果，分析瓶颈并生成下一轮候选方案；命令行方式使用粒子群优化（PSO）算法，在配置的参数范围内根据实测结果迭代搜索。两种方式均基于真实服务测评，可按业务负载和吞吐、首token延迟（TTFT）、后续token延迟（TPOT）等目标寻优。
 - **查看并复用结果**：寻优过程记录各轮配置和实测指标，完成后可查看推荐方案、报告及部署文件。实际生成的产物以所选流程和任务执行结果为准。
 
-本文以 vLLM PD 分离为主要场景，推荐使用 Agent 方式。其他能力和插件的使用条件见[配置与参考](optix/plugin_and_modes.md)及[支持矩阵](support_matrix/support_matrix_user_guide.md)。
+本文以vLLM PD分离为主要场景，推荐使用Agent方式。其他能力和插件的使用条件见[配置与参考](optix/plugin_and_modes.md)及[支持矩阵](support_matrix/support_matrix_user_guide.md)。
 
 ## 2. 准备公共环境
 
-进行 PD 分离寻优时，先完成 [PD 分离寻优公共环境准备](../quick_start/optix_pd_environment.md)，已有环境可跳过已完成的步骤。
+进行PD分离寻优时，先完成 [PD分离寻优公共环境准备](../quick_start/optix_pd_environment.md)，已有环境可跳过已完成的步骤。
 
-单机或 MindIE 等非 PD 场景可从[单机标准寻优指南](../quick_start/optix_single_node.md)开始，准备所选服务框架和测评工具，无需四机 PD 环境。
+单机或 MindIE 等非PD场景可从[单机标准寻优指南](../quick_start/optix_single_node.md)开始，准备所选服务框架和测评工具，无需四机 PD 环境。
 
 ## 3. 选择寻优方式
 
-本指南以 vLLM 和 AISBench 为例，两种方式都需要准备 OptiX、vLLM 部署环境和 AISBench 测评环境。
+本指南以vLLM和AISBench为例，两种方式都需要准备OptiX、vLLM部署环境和AISBench测评环境。
 
 <a id="31-agent-方式"></a>
 <a id="32-命令行方式"></a>
 
 | 寻优方式 | 如何寻优 | 适合场景 |
 |---|---|---|
-| [Agent 方式](../quick_start/optix_agent_pd_disaggregation.md)（推荐） | 通过对话提供需求；大模型结合调优知识库和环境约束生成候选，OptiX 执行实测，Agent 根据结果分析瓶颈并决定下一轮方案。 | 希望通过对话开展寻优，结合实测分析调整方向并了解方案依据。需准备可执行命令的 Agent 工具及可访问的模型服务。 |
-| [命令行方式](../quick_start/optix_pso_pd_disaggregation.md) | 手工配置搜索参数和范围，运行命令；OptiX 使用粒子群优化（PSO）算法生成候选，并根据实测结果迭代搜索。 | 适合希望通过配置文件和命令控制搜索过程，或无法访问 Agent 模型服务、使用内网或离线环境的场景。 |
+| [Agent 方式](../quick_start/optix_agent_pd_disaggregation.md)（推荐） | 通过对话提供需求；大模型结合调优知识库和环境约束生成候选，OptiX执行实测，Agent根据结果分析瓶颈并决定下一轮方案。 | 希望通过对话开展寻优，结合实测分析调整方向并了解方案依据。需准备可执行命令的Agent工具及可访问的模型服务。 |
+| [命令行方式](../quick_start/optix_pso_pd_disaggregation.md) | 手工配置搜索参数和范围，运行命令；OptiX使用粒子群优化（PSO）算法生成候选，并根据实测结果迭代搜索。 | 适合希望通过配置文件和命令控制搜索过程，或无法访问Agent模型服务、使用内网或离线环境的场景。 |
 
 ## 4. 参考资料
 
@@ -71,9 +71,9 @@ OptiX 的主要能力包括：
 - <a id="服务化参数"></a>[4. 服务化参数](optix/configuration.md#服务化参数)
 - <a id="vllm-服务化参数"></a>[4.1 vLLM 服务化参数](optix/configuration.md#vllm-服务化参数)
 - <a id="vllm-自定义参数寻优"></a>[4.2 vLLM 自定义参数寻优](optix/configuration.md#vllm-自定义参数寻优)
-- <a id="示例一vllm-环境变量寻优"></a>[4.2.1 示例一：VLLM 环境变量寻优](optix/configuration.md#示例一vllm-环境变量寻优)
+- <a id="示例一vllm-环境变量寻优"></a>[4.2.1 示例一：vLLM 环境变量寻优](optix/configuration.md#示例一vllm-环境变量寻优)
 - <a id="示例二命令行参数寻优"></a>[4.2.2 示例二：命令行参数寻优](optix/configuration.md#示例二命令行参数寻优)
-- <a id="vllm-常用寻优字段"></a>[4.3 VLLM 常用寻优字段](optix/configuration.md#vllm-常用寻优字段)
+- <a id="vllm-常用寻优字段"></a>[4.3 vLLM 常用寻优字段](optix/configuration.md#vllm-常用寻优字段)
 - <a id="mindie-服务化参数"></a>[4.4 MindIE 服务化参数](optix/configuration.md#mindie-服务化参数)
 - <a id="mindie-常用寻优字段"></a>[4.5 MindIE 常用寻优字段](optix/configuration.md#mindie-常用寻优字段)
 - <a id="target_field-配置文件说明"></a>[4.5.1 target_field 配置文件说明](optix/configuration.md#target_field-配置文件说明)

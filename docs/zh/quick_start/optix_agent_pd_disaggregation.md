@@ -1,6 +1,6 @@
 # Agent 方式：PD 分离寻优
 
-本文档介绍通过 Agent 方式完成 vLLM PD 分离寻优的完整流程，涵盖 Agent 安装启动、任务说明编写、寻优过程确认与结果查看，适用于需要自动寻优 PD 配比与参数的运维人员。先完成 [PD 分离寻优公共环境准备](optix_pd_environment.md)。本文以四台机器为例，A 为控制端。准备支持读取文件、执行命令和持续监控任务的 Agent 工具，以及可访问的模型服务。
+本文档介绍通过 Agent 方式完成 vLLM PD 分离寻优的完整流程，涵盖 Agent 安装启动、任务说明编写、寻优过程确认与结果查看，适用于需要自动寻优 PD 配比与参数的运维人员。先完成 [PD 分离寻优公共环境准备](optix_pd_environment.md)。本文以四台机器为例，A 为控制端。准备支持读取文件、执行命令和持续运行任务的 Agent 工具，以及可访问的模型服务。
 
 ## 1. 安装并启动 Agent
 
@@ -9,9 +9,9 @@
 选择支持读取文件、执行命令和持续运行任务的 Agent 工具，并配置可访问的模型服务，例如 [msAgent](https://gitcode.com/Ascend/msagent) 或 [OpenCode](https://opencode.ai/docs/)。以下以 OpenCode 为例，在安装 OptiX 的环境中执行：
 
 ```bash
-cd /workspace/msmodeling
-source .venv/bin/activate
-opencode
+cd /workspace/msmodeling  # 切换到 msmodeling 仓库目录，路径按实际情况替换
+source .venv/bin/activate  # 激活仓库自带的 Python 虚拟环境，使 opencode 在预期环境中运行
+opencode  # 在当前终端启动 OpenCode Agent 交互界面
 ```
 
 仓库路径按实际情况替换。知识库缺失时按 Skill 提示准备。
@@ -43,7 +43,7 @@ opencode
 容器与设备：四台机器的容器均为 optix-pd，每台可用设备编号为 0～15。
 模型：容器内路径为 /mnt/share/weights/DeepSeek-V4-Flash-w8a8-mtp，服务模型名为 dsv4。
 负载：使用 GSM8K 数据集，输出长度 256 token，请求数 96，并发 24。
-目标：TTFT 不超过 3000 毫秒，TPOT 不超过 50 毫秒，在满足时延目标的前提下提高吞吐。
+目标：TTFT 不超过 3000 毫秒，TPOT 不超过 50 毫秒，在满足延迟目标的前提下提高吞吐。
 预算：最多 24 次实测、总计 4 小时，包含基线和复测。
 
 请检查 SSH 连接，准备缺失的 PD 插件和 AISBench，展示配置和计划供我确认。
@@ -58,7 +58,7 @@ opencode
 
 Agent 检查环境后，会展示配置和执行计划。核对以下内容并在对话中确认：
 
-- 使用的机器、可用卡和模型是否正确。
+- 使用的机器、可用设备和模型是否正确。
 - 请求长度、请求数、并发是否符合本次业务。
 - 性能目标、时间和次数预算是否符合预期。
 

@@ -22,11 +22,11 @@
 | 模型类型 | 模型系列 | 支持模型 |
 | --- | --- | --- |
 | 文本模型 | DeepSeek 系列 | DeepSeek-V4.1-Flash、DeepSeek-V4、DeepSeek-V3.2、DeepSeek-V3 |
-| 文本模型 | Kimi 系列 | Kimi-K3、Kimi-K2.6、Kimi K2.5、Kimi-K2（通过 DeepSeek V3 兼容路径支持） |
+| 文本模型 | Kimi 系列 | Kimi-K3、Kimi-K2.6、Kimi-K2.5、Kimi-K2（通过 DeepSeek-V3 兼容路径支持） |
 | 文本模型 | Qwen 系列 | Qwen3.8-Flash-Next（需 transformers ≥ 5.16）、Qwen3.8、Qwen3.6、Qwen3.6 MoE、Qwen3.5、Qwen3.5 MoE、Qwen3-Next、Qwen3 Dense、Qwen3 MoE |
 | 文本模型 | GLM 系列 | GLM-5.3-Flash、GLM-5.2、GLM-5.1、GLM-5、GLM-4 MoE |
 | 文本模型 | ERNIE 系列 | ERNIE 4.5 MoE |
-| 文本模型 | Bailing / MiMo / MiniMax | Bailing MoE、MiMo V2 Flash、MiniMax M2.7、MiniMax M2.5、MiniMax M2、MiniMax M3 |
+| 文本模型 | Bailing / MiMo / MiniMax | Bailing MoE、MiMo V2 Flash、MiniMax M3、MiniMax M2.7、MiniMax M2.5、MiniMax M2 |
 | 文本模型 | Step 系列 | Step 5 Preview |
 | 视觉-语言模型 | VL 模型 | DeepSeek-V4.1-Flash、Step 5 Preview、Qwen3-VL、Qwen3-VL MoE、GLM-4V、GLM-4V MoE、InternVL |
 | 视觉-语言模型 | Bailing VL | Ling-3.0-flash-VL（Bailing MoE V3 VL：结构级仿真——单图/多图输入、M-RoPE 契约、视觉塔 27 层 ViT + 无 MLP Merger + 根级 Projector；数值级 M-RoPE 与实测对齐属后续精度阶段；**PP>1 支持纯语言路径仿真**；单图和多图的视觉编码仿真使用 PP=1） |

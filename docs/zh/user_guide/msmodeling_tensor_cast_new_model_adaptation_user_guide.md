@@ -1,4 +1,4 @@
-# TensorCast 新模型适配开发指导（跑通级）
+# TensorCast新模型适配开发指导（跑通级）
 
 本文介绍将 Hugging Face 风格的新模型适配到 TensorCast 的实际操作流程。当前流程的目标是**跑通级适配**：新模型仿真在基础 case 上能跑通不报错，且关键算子调用次数与模型公开结构一致（例如各类 attention 算子的调用次数）。不依赖任何实测数据，输入只有仿真命令、已安装的开源模型源码和配置。
 
@@ -37,7 +37,7 @@ python -m cli.inference.model_adapter doctor --help
 python -m cli.inference.model_adapter verify --help
 ```
 
-如果您的 AI 助手支持加载项目 Skill，可使用模型适配 Skill：
+如果你的 AI 助手支持加载项目 Skill，可使用模型适配 Skill：
 
 ```text
 .agents/skills/model-adaptation
@@ -55,7 +55,7 @@ python -m cli.inference.model_adapter verify --help
 
 本流程不需要任何实测输入（无 MindStudio Insight 导出、无 profiling 数据）。
 
-注意：`reports/<case_name>/` 下的所有文件（command.txt、doctor.json、verify.json、failure.log、st_cases 等）都是**开发过程中的工作产物，不上库**。它们供开发调试和后续精度对齐流程在仓库外使用；仓库只接收代码、测试、文档和（可选的）ST guardrail 用例。
+注意：`reports/<case_name>/` 下的所有文件（command.txt、doctor.json、verify.json、failure.log、st_cases 等）都是**开发过程中的工作产物，不上库**。它们供开发调试和下游精度工作流在仓库外使用；仓库只接收代码、测试、文档和（可选的）ST guardrail 用例。
 
 可选输入：
 
@@ -138,7 +138,7 @@ reports/<case_name>/<model_type>_draft.py
 模型源码不一定来自已安装的 `transformers`，按以下顺序确定来源：
 
 1. **仓库当前 `transformers` 版本已支持该模型**：直接读库内源码，通常为 `transformers.models.<model_name>.modeling_<model_name>`。
-2. **最新 `transformers` 版本已支持，但仓库锁定版本不支持**：优先推动升级仓库的 `transformers` 依赖版本（`pyproject.toml` / `uv.lock`），升级后回到情况 1；不要为了省事把新版模型代码复制进仓库。
+2. **最新 `transformers` 版本已支持，但仓库锁定版本不支持**：优先推动升级仓库的 `transformers` 依赖版本（`pyproject.toml` / `uv.lock`），升级后回到情况1；不要为了省事把新版模型代码复制进仓库。
 3. **最新 `transformers` 版本都不支持该模型**：去模型实际开源的地方获取源码（Hugging Face 模型库/remote code、vLLM 等推理框架的实现），并将模型源码作为模型专属模块落到 `tensor_cast/transformers/builtin_model/` 内适配，遵循仓库“patch/wrapper 层适配、不直接修改上游依赖”的约束。
 
 无论哪种情况，都应在实际源码中确认真实类名、模块路径、配置字段和 forward 行为，不要仅凭模型名填写 Profile 字段。
@@ -304,7 +304,7 @@ python -m cli.inference.model_adapter verify \
 | `STRUCTURE_SCAN_EMPTY` | 结构扫描未发现 attention 模块 | 检查模型构建路径与已安装源码 |
 | `EXPECTATION_DEGRADED`（warning） | case 启用了 MTP 或 PP，次数校验降级 | 用基础 case（无 MTP、pp_size=1）重跑严格校验 |
 
-注意：部分已正确适配的模型（如 DeepSeek V3.2）MoE gating 走标准 `torch.topk` 路径而非 tensor_cast 算子，此时验证依赖 doctor 的 MoE patch report 确认适配完整性，不视为问题。
+注意：部分已正确适配的模型（如 DeepSeek-V3.2）MoE gating 走标准 `torch.topk` 路径而非 tensor_cast 算子，此时验证依赖 doctor 的 MoE patch report 确认适配完整性，不视为问题。
 
 ## 12. 生成 ST Guardrail 用例
 
@@ -389,7 +389,7 @@ pytest tests/regression/tensor_cast/test_runtime.py tests/regression/tensor_cast
 - 最终 built-in Profile 最小化且有源码依据；模型源码来源（库内 / 升级依赖 / 开源站获取）已在适配过程中明确。
 - `candidate_profile_validation` 和 `profile_validation` 均通过。
 - 所有 patch method 均来自确定性失败证据、AI 辅助和人工评审。
-- 新增算子有声明 + 性能属性 + 单测，必要时已登记 attention 核心算子表。
+- 新增算子有声明 + 性能属性 + 单元测试，必要时已登记 attention 核心算子表。
 - `verify.json` 报告 `passed: true`，或剩余 warning 已明确评审（报告本身不上库）。
 - ST guardrail 用例仅从通过的验证生成；需要防回归看护时提交到 `tests/benchmark/models/cases/`。
 - 未暂存临时本地文件、私有路径、原始内部笔记和 walkthrough。

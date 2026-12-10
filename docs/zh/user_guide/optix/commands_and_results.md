@@ -32,7 +32,7 @@ msmodeling optix [options]
 |参数|可选/必选|说明|
 |---|---|---|
 |--mode|可选|选择寻优流程。`standard` 为默认的通用寻优流程，`pd_disagg` 分别搜索 P、D 参数并推荐配比。|
-|-e或--engine|可选|指定推理框架，可取值：<br>&#8226;vllm：使用VLLM作为推理框架<br>&#8226;mindie：使用MindIE作为推理框架<br/>默认值为`vllm`。|
+|-e或--engine|可选|指定推理框架，可取值：<br>&#8226;vllm：使用vLLM作为推理框架<br>&#8226;mindie：使用MindIE作为推理框架<br/>默认值为`vllm`。|
 |-b或--benchmark-policy|可选|指定测评工具，可取值：<br>&#8226;`vllm_benchmark`：使用 vllm_benchmark 作为测评工具 <br/>&#8226;`ais_bench`：使用 AISBench 作为测评工具<br/>默认值为`ais_bench`。<br/>用户需自行选择适配的推理框架以及测试框架。|
 |-c或--config|可选|指定自定义配置文件路径（TOML格式）。支持以下三种形式：<br>&#8226;绝对路径：直接使用指定路径；<br>&#8226;相对路径（含目录分隔符）：相对于当前工作目录解析；<br>&#8226;仅文件名：在当前工作目录下查找。<br/>默认不指定，工具按预设路径顺序自动搜索配置文件。<br/>指定文件必须为有效 TOML 格式，且具有最高配置优先级。|
 |--load-breakpoint|可选|控制是否从断点恢复寻优过程，配置本参数表示开启，默认未配置表示关闭。|
@@ -45,7 +45,7 @@ msmodeling optix [options]
 <details open>
 <summary>vLLM</summary>
 
-vLLM场景下使用ais_bench测评工具可参考：
+vLLM场景下使用AISBench测评工具可参考：
 
 ```bash
 msmodeling optix -e vllm
@@ -62,7 +62,7 @@ msmodeling optix -e vllm -b vllm_benchmark
 <details>
 <summary>MindIE</summary>
 
-MindIE场景下使用ais_bench测评工具可参考：
+MindIE场景下使用AISBench测评工具可参考：
 
 ```bash
 msmodeling optix -e mindie
@@ -132,6 +132,6 @@ msmodeling optix --mode pd_disagg -e vllm -b ais_bench -c ./pd_search.toml
 |`result_source`|结果来源；实际早停结果为 `early_exit_metrics`。|
 |`usable_as_best`|该结果能否参与最优结果和 reference 选择；仅实际提前终止的结果为 `false`。`report` 模式下满足条件的 Case 会完整运行，该字段仍为 `true`。|
 
-上表未列出的结果列还包括早停内部采样和预热元数据（如 `metrics_window_*` 和 `warmup_*`）；未启用早停时，这些字段为空。随后为对应的 VLLM 或 MindIE 的 `config.toml` 参数。
+上表未列出的结果列还包括早停内部采样和预热元数据（如 `metrics_window_*` 和 `warmup_*`）；未启用早停时，这些字段为空。随后为对应的vLLM或MindIE的 `config.toml` 参数。
 
 当 `action = "report"` 时，还会生成 `metrics_samples_*.csv`。可以通过 `case_id` 将采样轨迹与 `data_storage_*.csv` 中的主结果关联。实际早停结果不会参与最优候选、reference 或 refinement 选择。

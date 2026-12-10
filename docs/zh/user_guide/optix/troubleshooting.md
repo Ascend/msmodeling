@@ -14,10 +14,10 @@
 
 | 变量 | 说明 |
 |------|------|
-| `OPTIX_DEPLOY_PATH` | 可选。部署环境根目录，其 `bin/` 会前置到剥离 msmodeling 虚拟环境后的 PATH；未找到命令时继续搜索原有 PATH。优先于 `config.toml` 的 `[deploy] path_prefix` |
+| `OPTIX_DEPLOY_PATH` | 可选。部署环境根目录，其 `bin/` 会前置到剥离 msModeling 虚拟环境后的 PATH；未找到命令时继续搜索原有 PATH。优先于 `config.toml` 的 `[deploy] path_prefix` |
 | `MIES_INSTALL_PATH` | MindIE 安装根目录，子进程会保留，不用为隔离而改 |
 
-部署根目录优先使用 `OPTIX_DEPLOY_PATH`，其次使用 `config.toml` 的 `[deploy] path_prefix`。命令先从该目录的 `bin/` 查找，再搜索剥离 msmodeling 虚拟环境后的原有 PATH。
+部署根目录优先使用 `OPTIX_DEPLOY_PATH`，其次使用 `config.toml` 的 `[deploy] path_prefix`。命令先从该目录的 `bin/` 查找，再搜索剥离 msModeling 虚拟环境后的原有 PATH。
 
 **日常启动**
 
@@ -40,9 +40,9 @@ msmodeling optix -e vllm -b ais_bench
 
 | 日志 | 含义 | 处理 |
 |------|------|------|
-| `当前未检测到虚拟环境` | 没用 venv 装 msmodeling | 在仓库根目录执行 `uv sync`（会自动创建 `.venv`）；别装到系统 Python，否则 `torch`、`transformers` 会冲掉部署栈 |
+| `当前未检测到虚拟环境` | 没用 venv 装 msModeling | 在仓库根目录执行 `uv sync`（会自动创建 `.venv`）；别装到系统 Python，否则 `torch`、`transformers` 会冲掉部署栈 |
 | `找不到部署命令：vllm` 或 `mindieservice_daemon` | 剥离 venv 后系统 PATH 里没有命令 | 先确认系统已装 vLLM 或 MindIE；必要时设 `OPTIX_DEPLOY_PATH` 或 `[deploy] path_prefix` |
-| `命令 vllm 解析到 msmodeling 虚拟环境` | msmodeling venv 里误装了 vllm | 在该 venv 里 `pip uninstall vllm`，改用系统里的 vLLM |
+| `命令 vllm 解析到 msModeling 虚拟环境` | msModeling 虚拟环境里误装了 vllm | 在该 venv 里 `pip uninstall vllm`，改用系统里的 vLLM |
 | `部署命令 vllm → ...` 且路径在系统侧 | 正常 | 不用改 |
 
 <a id="日志级别与查看"></a>
@@ -87,7 +87,7 @@ baseline 失败时 CLI 边界仅输出一次含 `exit=`、`command:`、`log:` �
 |`BaselineRunError` 含 `exit=` / `log:`|baseline 子进程失败|先看控制台末尾日志；需要时再打开完整日志文件|
 |`--config` 指向不存在文件|路径错误或文件未部署|检查路径；抛出 `ConfigFileNotFoundError`（退出码 `1`）|
 |启用了早停但 Case 未被停止|配置为 `action = "report"`|验证判断结果后改为 `action = "terminate"`|
-|日志提示 early exit unsupported|engine 不是 `vllm`|当前仅在 `-e vllm` 下启用早停|
+|日志提示 `early exit unsupported`|engine 不是 `vllm`|当前仅在 `-e vllm` 下启用早停|
 |普通候选一直完整运行|尚无完整 reference、Case 太短或有效窗口数据不足|确认 baseline 已完成，并检查 metrics 采样轨迹|
 |baseline、calibration 或 refinement 未早停|这是完整结果保护机制|无需处理|
 |`/metrics` 获取失败|`metrics_url`、监听地址或端口不正确|验证 vLLM `/metrics` 地址；单次采集失败不会主动终止 benchmark|

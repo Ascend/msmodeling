@@ -68,17 +68,17 @@ Decode 场景的运行方式类似，仅需调整输入长度 `--query-length` �
 python -m cli.inference.text_generate Qwen/Qwen3-32B --num-queries 10 --query-length 1 --context-length 4500 --decode --device TEST_DEVICE --quantize-linear-action W8A8_STATIC --compile
 ```
 
-MoE 模型可使用 `--quantize-non-expert-linear-action` 为 Attention 投影、dense MLP 和 shared experts 指定独立量化方式；routed experts 仍使用 `--quantize-linear-action`。
+MoE 模型可使用 `--quantize-non-expert-linear-action` 为 attention 投影、dense MLP 和 shared experts 指定独立量化方式；routing experts 仍使用 `--quantize-linear-action`。
 
 **输出：** 性能汇总表；若设置了 `--chrome-trace-file`，还可选输出 Chrome trace 文件。
 
-#### 投机解码（Dflash / DSpark）
+#### 投机解码（DFlash / DSpark）
 
-TensorCast 支持通过 `--speculative-method {dflash,dspark}` 启用 Dflash 或 DSpark 草稿投机解码仿真，与 MTP（`--num-mtp-tokens`）互斥。启用后每次前向包含 target 完整前向与 draft block 前向；draft 线性层不参与 `--quantize-linear-action` 量化。
+TensorCast 支持通过 `--speculative-method {dflash,dspark}` 启用 DFlash 或 DSpark 草稿投机解码仿真，与 MTP（`--num-mtp-tokens`）互斥。启用后每次前向包含 target 完整前向与 draft block 前向；draft 线性层不参与 `--quantize-linear-action` 量化。
 
 > 补充：MTP 建议优先使用统一接口 `--speculative-method mtp --num-speculative-tokens N`（与原有 `--num-mtp-tokens` 语义等价）。旧入口 `--num-mtp-tokens` 与新入口 `--speculative-method` / `--num-speculative-tokens` 不可混用；选用 `mtp` 时必须同时配置 `--num-speculative-tokens`。原有 `--num-mtp-tokens` 目前仍可单独兼容使用，后续版本将逐步弃用。新入口 `--speculative-method` 取值为 `{mtp,dflash,dspark}`。
 
-**示例（Decode，Dflash）：**
+**示例（Decode、DFlash）：**
 
 ```bash
 python -m cli.inference.text_generate Qwen/Qwen3-32B \
@@ -281,7 +281,7 @@ python -m cli.inference.image_generate black-forest-labs/FLUX.1-dev \
 
 推荐使用本地安全模式：先下载并审核模型仓库，然后将 `model_id` 填为完整本地绝对路径，例如`/data/models/Qwen3-32B`。本地路径加载会在运行前校验路径属主、软链接和权限；不建议使用软链接目录、共享可写目录或未审核来源中的模型文件。
 
-工具仍支持直接传入 Hugging Face 或 ModelScope 的 model id，例如 `Qwen/Qwen3-32B`，并可通过`--remote-source` 选择来源。该 model id 模式可能在 `trust_remote_code=True` fallback 时执行远端Python 代码，msmodeling 不对远端代码安全性作保证；运行时会打印 `trust_remote_code` 风险提示。
+工具仍支持直接传入 Hugging Face 或 ModelScope 的 model ID，例如 `Qwen/Qwen3-32B`，并可通过`--remote-source` 选择来源。该 model ID 模式可能在 `trust_remote_code=True` fallback 时执行远端Python 代码，msmodeling 不对远端代码安全性作保证；运行时会打印 `trust_remote_code` 风险提示。
 
 ### 4.1 文本生成
 
@@ -335,7 +335,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | model_id | General Options | 必选 | 模型 ID 或本地模型路径。<br>1. 类型：Str。<br>2. 参考值：Hugging Face ID、ModelScope ID 或本地绝对路径，例如 `Qwen/Qwen3-32B` 或 `/data/models/Qwen3-32B`。<br>3. 默认值：无。<br>4. 使用远端模型 ID 时，可能通过 `trust_remote_code=True` 执行远端代码。 |
 | --device | General Options | 可选 | 指定用于仿真的设备配置。<br>1. 类型：Str。<br>2. 参考值：任意已注册的 `DeviceProfile` 名称；内置值见第 3 节“设备类型”。<br>3. 默认值：`TEST_DEVICE`。 |
 | --num-devices | General Options | 可选 | 指定参与仿真的设备数量。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
-| --reserved-memory-gb | General Options | 可选 | 指定每张设备预留给系统使用的显存大小，单位为 GB。<br>1. 类型：Float。<br>2. 取值范围：非负数；设置为 `0` 表示不预留系统显存。<br>3. 默认值：`0.0`。 |
+| --reserved-memory-gb | General Options | 可选 | 指定每台设备预留给系统使用的显存大小，单位为 GB。<br>1. 类型：Float。<br>2. 取值范围：非负数；设置为 `0` 表示不预留系统显存。<br>3. 默认值：`0.0`。 |
 | --log-level | General Options | 可选 | 指定日志级别。<br>1. 类型：Str。<br>2. 参考值：`debug`、`info`、`warning`、`error`、`critical`。<br>3. 默认值：`error`。 |
 | --num-queries | LLM Options | 必选 | 本次仿真的 query 数量。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。 |
 | --query-length | LLM Options | 必选 | 每个 query 的新输入 token 长度。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。 |
@@ -357,7 +357,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | --quantize-linear-action | Quantization Options | 可选 | 指定线性层量化方式。<br>1. 类型：Str。<br>2. 参考值：`DISABLED`、`W8A16_STATIC`、`W8A8_STATIC`、`W4A8_STATIC`、`W8A16_DYNAMIC`、`W8A8_DYNAMIC`、`W4A8_DYNAMIC`、`FP8`、`W4A4_MXFP`、`W4A8_MXFP`、`W8A8_MXFP`、`HIF8`。<br>3. 默认值：`W8A8_DYNAMIC`。<br>4. 取值大小写及下划线/连字符写法均可，例如 `W8A8_DYNAMIC` 与 `w8a8-dynamic`、`DISABLED` 与 `disabled`。 |
 | --quantize-non-expert-linear-action | Quantization Options | 可选 | 为 attention 投影、dense MLP、shared experts 等非 expert 线性层指定独立量化方式。<br>1. 类型：Str。<br>2. 参考值：`DISABLED`、`W8A16_STATIC`、`W8A8_STATIC`、`W4A8_STATIC`、`W8A16_DYNAMIC`、`W8A8_DYNAMIC`、`W4A8_DYNAMIC`、`FP8`、`W4A4_MXFP`、`W4A8_MXFP`、`W8A8_MXFP`、`HIF8`。<br>3. 默认值：`DISABLED`。<br>4. 取值大小写及下划线/连字符写法均可，例如 `DISABLED` 与 `disabled`。 |
 | --quantize-lmhead | Quantization Options | 可选 | 仅当 `--quantize-linear-action` 非 `DISABLED` 时，对 lm head 启用相同策略的量化并解除默认输出头排除；不影响其他模型排除规则。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
-| --mxfp4-group-size | Quantization Options | 可选 | 指定 mxfp4 量化的 group size。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`32`。 |
+| --mxfp4-group-size | Quantization Options | 可选 | 指定 MXFP4 量化的 group size。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`32`。 |
 | --quantize-attention-action | Quantization Options | 可选 | 指定 KV cache 量化方式。<br>1. 类型：Str。<br>2. 参考值：`DISABLED`、`INT8`、`FP8`、`HIF8`。<br>3. 默认值：`DISABLED`。<br>4. 取值大小写及下划线/连字符写法均可，例如 `DISABLED` 与 `disabled`、`INT8` 与 `int8`。<br>5. MiMo V2 Flash 不支持 `HIF8` KV Cache，配置解析阶段会明确报错；不限制其独立的 Linear HIF8 量化。 |
 | --graph-log-path | Debugging Options | 可选 | 指定编译图日志输出**目录**，仅在 compile 路径调试时使用。各 pass 会在该目录下写出多个 dump 文件。<br>1. 类型：Str。<br>2. 取值范围：目录路径。<br>3. 默认值：`None`。 |
 | --dump-input-shapes | Debugging Options | 可选 | 输出输入 shape 信息，便于排查模型输入配置。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
@@ -407,8 +407,6 @@ FP8、MXFP4 和 MXFP8 线性层量化按 `DeviceProfile.mma_ops` 中的计算能
 `W8A8_MXFP` 表示权重和激活均为 MXFP8 E4M3，每 32 个元素共享一个 E8M0 scale。`MXFP8` 仍被接受并视为同一动作。
 
 A5 的 `W4A8_MXFP` 使用 MXFP4 权重、动态 MXFP8 E4M3 激活，两侧每 32 个元素使用一个 E8M0 scale。Linear 与专家分组矩阵乘按实际载荷和 scale 计访存，矩阵计算采用 FP8 MMA 峰值。该解析近似假设片上权重转换与计算重叠，未独立标定转换耗时。
-
-
 
 对于 VL 模型，可同时设置 `--image-batch-size`、`--image-height` 和 `--image-width` 来描述输入图像数量与分辨率；纯文本模型可省略这些参数。
 
@@ -700,7 +698,7 @@ BSA 行为与限制：
 - dense backend 只接受 BSA-only 参数的默认值（`--attention-block-size 128` 和 `--attention-sparsity 0.0`），非默认 BSA-only 值会明确拒绝，不会静默忽略。
 - estimator 会按 `ceil` 向上取整 query 和 KV block 数。保留的 KV blocks 为 `max(1, ceil(KV_blocks * (1 - sparsity)))`。边界 block 按完整 `block_size x block_size` padded tile 计费，因此序列长度不能整除时，即使 sparsity 为 `0.0`，估算也可能高于 token-exact dense attention。route generation 会扫描完整 block-pair 空间。memory 使用 analytic approximation：Q、K、V 各完整读取一次，K/V bytes 不按 sparsity 缩放。
 
-> **说明：** 如果需要仿真官方原始 Tencent HunyuanVideo1.5 模型，Hugging Face 应使用 `tencent/HunyuanVideo-1.5/transformer/<t2v_variant>`，ModelScope 应使用 `Tencent-Hunyuan/HunyuanVideo-1.5/transformer/<t2v_variant>`。支持的 T2V variant 为 `480p_t2v`、`480p_t2v_distilled` 和 `720p_t2v`。
+> **说明：** 如果需要仿真官方原始 Tencent HunyuanVideo-1.5 模型，Hugging Face 应使用 `tencent/HunyuanVideo-1.5/transformer/<t2v_variant>`，ModelScope 应使用 `Tencent-Hunyuan/HunyuanVideo-1.5/transformer/<t2v_variant>`。支持的 T2V variant 为 `480p_t2v`、`480p_t2v_distilled` 和 `720p_t2v`。
 
 运行 `python -m cli.inference.video_generate --help` 查看详情。
 

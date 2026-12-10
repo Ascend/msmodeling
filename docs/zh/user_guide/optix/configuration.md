@@ -31,7 +31,7 @@
 
 |参数|可选/必选| 说明                                                                                                         |
 |---|---|------------------------------------------------------------------------------------------------------------|
-|`n_particles`|必选| 寻优种子数，即一组生成的参数组合数，取值范围：1-1000 的整数。建议设为 8~16。                                                               |
+|`n_particles`|必选| 寻优粒子数，即一组生成的参数组合数，取值范围：1-1000 的整数。建议设为 8~16。                                                               |
 |`iters`|必选| 迭代轮次数，取值范围：1-1000 的整数。建议设为 4~8。                                                                            |
 |`ttft_penalty`|必选| `time_to_first_token` 即首 token 时延超时惩罚系数，若对 `time_to_first_token` 没有时延要求设置为 0 即可。取值范围：[0, 100]。建议设为 1。      |
 |`tpot_penalty`|必选| `time_per_output_token` 即非首 token 时延超时惩罚系数，若对 `time_per_output_token` 没有时延要求设置为 0 即可。取值范围：[0, 100]。建议设为 1。 |
@@ -49,7 +49,7 @@ use_request_rate_calibration = false
 benchmark_run_count = 2
 ```
 
-各轮使用同一组参数，轮次之间保留服务运行，只将最后一轮指标用于评分和结果记录。该设置适用于单机和多机插件的 standard 流程，包括基线、PSO 候选、验证及微调；`pd_disagg` 模式仍使用各阶段自己的 `benchmark_run_count`。模拟 Decode 时还需开启 prefix caching，并固定各轮请求内容、顺序、请求数和采样参数。
+各轮使用同一组参数，轮次之间保留服务运行，只将最后一轮指标用于评分和结果记录。该设置适用于单机和多机插件的 standard 流程，包括基线、PSO 候选、验证及精调；`pd_disagg` 模式仍使用各阶段自己的 `benchmark_run_count`。模拟 Decode 时还需开启 prefix caching，并固定各轮请求内容、顺序、请求数和采样参数。
 
 重复压测要求压测插件在每轮开始前清理上一轮结果，或使用独立的轮次结果目录，确保只读取当前轮指标。使用外部插件时请确认其满足该约定，否则正式计分可能读取到预热轮指标。
 
@@ -102,7 +102,7 @@ benchmark_run_count = 2
 
 |参数|可选/必选|说明|
 |---|---|---|
-|`host`|必选|主机 ip，需与 `[vllm.command]` 中的 `host` 保持一致，可设为 `127.0.0.1`。|
+|`host`|必选|主机 IP，需与 `[vllm.command]` 中的 `host` 保持一致，可设为 `127.0.0.1`。|
 |`port`|必选|端口号，需与 `[vllm.command]` 中的 `port` 保持一致。|
 |`model`|必选|模型路径，需与 `[vllm.command]` 中的 `model` 保持一致。|
 |`served_model_name`|必选|模型名称，需与 `[vllm.command]` 中的 `served_model_name` 保持一致。|
@@ -137,7 +137,7 @@ others = ""
 
 |参数|可选/必选|说明|
 |---|---|---|
-|`host`|必选|主机 ip，需与 `[vllm_benchmark.command]` 中的 `host` 保持一致。|
+|`host`|必选|主机 IP，需与 `[vllm_benchmark.command]` 中的 `host` 保持一致。|
 |`port`|必选|端口号，需与 `[vllm_benchmark.command]` 中的 `port` 保持一致。|
 |`model`|必选|模型路径。|
 |`served_model_name`|必选|模型名称。|
@@ -148,7 +148,7 @@ others = ""
 
 ### 4.2 vLLM 自定义参数寻优
 
-寻优工具支持通过 `[[vllm.target_field]]` 添加 VLLM 参数参与寻优。根据参数生效方式不同，配置方式分为两类：
+寻优工具支持通过 `[[vllm.target_field]]` 添加vLLM参数参与寻优。根据参数生效方式不同，配置方式分为两类：
 
 - **VLLM 环境变量**：只需在 `[[vllm.target_field]]` 中声明，且 `config_position = "env"`。工具会在每轮寻优启动服务前自动写入同名大写环境变量，不需要写入 `[vllm.command]` 的 `others`。
 - **VLLM 命令行参数**：在 `[[vllm.target_field]]` 中声明，且 `config_position = "run"`；工具会自动将字段名渲染为同名 `--kebab-case` 参数并追加到 `vllm serve`，无需在 `others` 中引用。
@@ -169,7 +169,7 @@ ASCEND_RT_VISIBLE_DEVICES = "8,9"
 <a id="示例一vllm-环境变量寻优"></a>
 <a id="171-示例一vllm-环境变量寻优"></a>
 
-#### 4.2.1 示例一：VLLM 环境变量寻优
+#### 4.2.1 示例一：vLLM 环境变量寻优
 
 待寻优参数本身是 VLLM 环境变量时，只需添加到 `[[vllm.target_field]]`：
 
@@ -328,7 +328,7 @@ dtype_param = "max_batch_size"
 > [!NOTE]
 > 派生类型字段（`factories` / `times` / `ternary_factories` / `ternary_times`）的值由依赖关系自动推导，**不参与粒子群搜索**，需将 `min` 和 `max` 均设为 `0`。若任一依赖字段值为 `0`（除法场景）或 `None`/`NaN`（乘法场景），本轮推导跳过，字段保持原值并输出警告日志。
 >
-> 三元派生类型的完整用法（`ternary_factories` / `ternary_times`、`priority_policy` 优先级修复）见[附录](#三元派生类型使用示例)。
+> 三元派生类型的完整用法（`ternary_factories` / `ternary_times`、`priority_policy` 优先级修复）见[三元派生类型使用示例](#三元派生类型使用示例)。
 
 <details>
 <summary>高级配置</summary>
@@ -340,7 +340,7 @@ dtype_param = "max_batch_size"
 
 ### 5.1 部署环境
 
-服务化实测寻优拉起 vLLM、MindIE 或测评工具时，optix 会先去掉 msmodeling 虚拟环境相关变量，再按下面配置找部署根目录，`bin/` 下应有 `vllm`、`ais_bench` 等，部署环境配置位于 `config.toml` 中的 `[deploy]`：
+服务化实测寻优拉起 vLLM、MindIE 或测评工具时，OptiX 会先去掉 msmodeling 虚拟环境相关变量，再按下面配置找部署根目录，`bin/` 下应有 `vllm`、`ais_bench` 等，部署环境配置位于 `config.toml` 中的 `[deploy]`：
 
 |参数|可选/必选|说明|
 |------|------|------|
@@ -357,7 +357,7 @@ dtype_param = "max_batch_size"
 
 ### 5.2 结果存储与精调
 
-仅启用 TTFT 惩罚（`ttft_penalty > 0`、`tpot_penalty = 0`）时，最终判优时优先选择 TTFT 低于 SLO 的候选，再在其中选择生成吞吐最高者；如果所有候选均超出 TTFT SLO，则选择 TTFT 最低者。关闭 FineTune 时，工具在复测后停止自己管理的服务；`manage_simulator_lifecycle=false` 的外部服务由调用方管理。
+仅启用 TTFT 惩罚（`ttft_penalty > 0`、`tpot_penalty = 0`）时，最终判优时优先选择 TTFT 低于 SLO 的候选，再在其中选择生成吞吐最高者；如果所有候选均超出 TTFT SLO，则选择 TTFT 最低者。关闭精调（fine-tune）时，工具在复测后停止自己管理的服务；`manage_simulator_lifecycle=false` 的外部服务由调用方管理。
 
 PSO 阶段结束后，工具会从结果中选出若干组候选进入精调（fine-tune）阶段，`pso_top_k` 控制选取数量，结果存储与精调配置位于 `config.toml` 中的 `[data_storage]`：
 
@@ -419,7 +419,7 @@ metrics_url = "http://127.0.0.1:8000/metrics"
 
 ### 5.4 日志检测
 
-检查日志中出现的异常信息，区分致命错误和可重试错误，实现智能错误处理和重试机制。可检测的错误类型包括内存溢出（OOM）、设备故障（NPU）、网络错误和 IO 错误等。致命错误（如 OOM、NPU 故障）会立即停止调度器，可重试错误（如网络抖动、IO 失败）会触发自动重试（最多 3 次），日志检测配置位于 `config.toml` 中的 `[health_check]`：
+检查日志中出现的异常信息，区分致命错误和可重试错误，实现智能错误处理和重试机制。可检测的错误类型包括内存溢出（OOM）、设备故障（NPU）、网络错误和 I/O 错误等。致命错误（如 OOM、NPU 故障）会立即停止调度器，可重试错误（如网络抖动、I/O 失败）会触发自动重试（最多 3 次），日志检测配置位于 `config.toml` 中的 `[health_check]`：
 
 |参数|可选/必选|说明|
 |---|---|---|

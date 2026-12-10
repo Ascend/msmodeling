@@ -1,4 +1,4 @@
-# OptiX插件 开发指导
+# OptiX插件开发指导
 
 本文档介绍OptiX插件的开发方法，涵盖自定义搜索参数配置、自定义服务框架与自定义性能测试工具的继承实现、注册与入口点声明步骤，适用于需要扩展OptiX寻优能力的开发者。
 
@@ -8,10 +8,10 @@
 
 ## 适用对象与前置条件
 
-本文适用于需要扩展 OptiX 寻优能力的开发者。开始前请确认：
+本文适用于需扩展OptiX寻优能力的开发者。开始前请确认：
 
-- 已完成 msModeling 与 OptiX 的安装，可正常执行 `msmodeling optix -h`。
-- 熟悉 Python 包结构、`pyproject.toml` 与 entry points 机制。
+- 已完成msModeling与OptiX的安装，可正常执行`msmodeling optix -h`。
+- 熟悉Python包结构、`pyproject.toml`与入口点机制。
 - 已明确需要扩展的对象：搜索参数配置、服务框架或性能测试工具。
 
 > [!NOTE]
@@ -28,11 +28,11 @@
 
 | 步骤 | 目标 | 关键操作 |
 | --- | --- | --- |
-| 1 | 创建插件工程 | 创建独立 Python 项目，并准备 `pyproject.toml`。 |
-| 2 | 实现扩展类 | 按需继承 `Settings`、`SimulatorInterface` 或 `BenchmarkInterface`。 |
-| 3 | 注册扩展 | 在插件包中实现 `register()`，调用 OptiX 的注册函数。 |
-| 4 | 声明入口点 | 在 `pyproject.toml` 中添加 `[project.entry-points.'optix.plugins']`。 |
-| 5 | 安装并验证 | 执行 `pip install -e .`，通过 `msmodeling optix -h` 确认扩展已加载。 |
+| 1 | 创建插件工程 | 创建独立Python项目，并准备`pyproject.toml`。 |
+| 2 | 实现扩展类 | 按需继承`Settings`、`SimulatorInterface`或`BenchmarkInterface`。 |
+| 3 | 注册扩展 | 在插件包中实现`register()`，调用OptiX的注册函数。 |
+| 4 | 声明入口点 | 在`pyproject.toml`中添加`[project.entry-points.'optix.plugins']`。 |
+| 5 | 安装并验证 | 执行`pip install -e .`，通过`msmodeling optix -h`确认扩展已加载。 |
 
 ## 自定义插件开发操作步骤
 
@@ -40,7 +40,7 @@
 
 1. 继承Settings类
 
-    settings是通过pydantic-settings实现的，可在类里面添加删除属性。例如：
+    settings是通过pydantic-settings实现的，可在类里面添加、删除属性。例如：
 
     ```python
     from optix.config.config import Settings
@@ -61,7 +61,7 @@
 
 3. 使用settings
 
-    使用时导入get_settings 来获取自定义的settings，例如：
+    使用时导入get_settings来获取自定义的settings，例如：
 
     ```python
     from optix.config.config import get_settings
@@ -100,12 +100,11 @@
     register_simulator("vllm_infer", VllmSimulator)
     ```
 
-    若插件依赖 `PATH` 中的可执行文件（如 `vllm`），在实现类上声明 `required_executable = "vllm"`，框架会在 `-e` 构造插件前自动校验；无需在插件内手写 `shutil.which`。MindIE 等使用固定安装路径的引擎可省略该属性。
+    若插件依赖`PATH`中的可执行文件（如`vllm`），在实现类上声明`required_executable = "vllm"`，框架会在`-e`构造插件前自动校验；无需在插件内手写`shutil.which`。MindIE等使用固定安装路径的引擎可省略该属性。
 
 ### 自定义性能测试工具
 
-1. 继承optix.optimizer.interfaces.benchmark.BenchmarkInterface，实现update_command方法和get_performance_index方法等。
-例如：
+1. 继承optix.optimizer.interfaces.benchmark.BenchmarkInterface，实现update_command方法和get_performance_index方法等。例如：
 
     ```python
     from optix.optimizer.interfaces.benchmark import BenchmarkInterface
@@ -120,7 +119,7 @@
         """
 
         def update_command(self) -> None:
-            # 启动前根据 data_field 生成测评工具启动命令，并写入 self.command。
+            # 启动前根据 data_field 生成性能测试工具启动命令，并写入 self.command。
             ...
 
         def get_performance_index(self) -> PerformanceIndex:
@@ -135,11 +134,11 @@
     register_benchmarks("vllm_infer_benchmark", VllmBenchMark)
     ```
 
-    若测评工具依赖 `PATH` 中的 CLI，在实现类上声明 `required_executable = "your_tool"`，框架会在 `-b` 构造插件前自动校验。
+    若性能测试工具依赖`PATH`中的CLI，在实现类上声明`required_executable = "your_tool"`，框架会在`-b`构造插件前自动校验。
 
 3. 设置插件入口点
 
-    将自定义内容的注册函数添加到入口组'optix.plugins'即可。
+    将自定义内容的注册函数添加到入口点组`optix.plugins`即可。
     例如通过调用vllm_inference_optimization模块的register来注册：
 
     ```toml
@@ -148,14 +147,14 @@
     ```
 
 4. 安装插件
-    入口设置为 `optix.plugins`，例如：
+    入口设置为`optix.plugins`，例如：
 
     ```toml
     [project.entry-points.'optix.plugins']
     vllm_inference_optimization="vllm_inference_optimization:register"
     ```
 
-    使用插件模式前，需要先在插件目录中（确保当前路径下包含 `pyproject.toml`）对插件进行安装，例如：
+    使用插件模式前，需要先在插件目录中（确保当前路径下包含`pyproject.toml`）对插件进行安装，例如：
 
     ```bash
     pip install -e .
@@ -164,7 +163,7 @@
 5. 使用插件
 
     可以通过寻优工具的调用参数来指定插件实现的模块。
-    例如，新注册了服务框架vllm_infer和性能测试客户端vllm_infer_benchmark，先查看支持的服务和benchmark工具，是否包含刚刚注册的vllm_infer和vllm_infer_benchmark。
+    例如，新注册了服务框架vllm_infer和性能测试工具vllm_infer_benchmark，先查看支持的服务和benchmark工具，是否包含刚刚注册的vllm_infer和vllm_infer_benchmark。
 
     ```bash
     msmodeling optix -h
@@ -189,15 +188,15 @@
 
 ## P/D 服务参数搜索插件扩展点
 
-内置 `--mode pd_disagg` 仍使用现有 `register_simulator()` 和 `register_benchmarks()` 注册入口。P/D 阶段插件可选实现：
+内置`--mode pd_disagg`仍使用现有`register_simulator()`和`register_benchmarks()`注册入口。P/D 阶段插件可选实现：
 
 ```python
 def configure_pd_phase(self, *, phase_name, phase_config):
     """根据 prefill/decode 阶段刷新命令或流量语义。"""
 ```
 
-Prefill benchmark 插件必须在 Prefill 阶段把输出长度设置为 1 token，使请求在首 token 后结束，尽量消除 Decode过程对测量的影响；参数名由具体 benchmark 决定，例如通过自身命令配置传入等价的 `output_len=1`。P/D 两阶段插件都必须将请求吞吐以正数 `throughput` 返回，单位为 req/s。核心编排器直接使用该值作为各阶段 QPS，不使用 TTFT、TPOT 或并发数公式兜底。
+Prefill benchmark插件必须在Prefill阶段把输出长度设置为1token，使请求在首token后结束，尽量消除Decode过程对测量的影响；参数名由具体benchmark决定，例如通过自身命令配置传入等价的`output_len=1`。P/D 两阶段插件都必须将请求吞吐以正数`throughput`返回，单位为req/s。核心编排器直接使用该值作为各阶段QPS，不使用TTFT、TPOT或并发数公式兜底。
 
-`pd_disagg` 只调用该扩展点搜索 Prefill 和 Decode 服务参数并推荐配比。用户启动完整 PD 服务后，使用普通`standard` 模式配置 `skip_pso=true` 和 `manage_simulator_lifecycle=false` 调整 benchmark 侧并发与请求率。
+`pd_disagg`只调用该扩展点搜索Prefill和Decode服务参数并推荐配比。用户启动完整PD服务后，使用普通`standard`模式配置`skip_pso=true`和`manage_simulator_lifecycle=false`调整benchmark侧并发与请求率。
 
-该步骤不调用 PD simulator 插件。插件输出的 TTFT/TPOT 必须为s，throughput 必须为req/s。
+该步骤不调用PD simulator插件。插件输出的TTFT/TPOT单位必须为s，throughput单位必须为req/s。

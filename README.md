@@ -156,7 +156,7 @@
 
 ## ℹ️ 简介
 
-MindStudio Modeling（msModeling）是专为昇腾 AI 处理器打造的神经网络推理性能仿真与分析框架，提供单模型性能仿真、服务级吞吐优化、服务化参数自动寻优与可视化分析能力，帮助开发者在无物理硬件或部署前期预测模型性能、识别瓶颈并优化配置。
+MindStudio Modeling（msModeling）是专为昇腾 AI 处理器打造的神经网络推理性能仿真与分析框架，提供模型推理性能仿真、服务化性能仿真、服务化参数自动寻优与可视化分析能力，帮助开发者在无物理硬件或部署前期预测模型性能、识别瓶颈并优化配置。
 
 ## ⚙️ 功能介绍
 
@@ -206,13 +206,13 @@ msModeling 在 GitCode 上提供 Web UI 在线体验环境，可直接在浏览�
 
 ### Dev Container 开发环境
 
-仓库提供基于 Python 3.11 的 VS Code Dev Container。启动方式、自动初始化内容和统一构建/UT 入口见 [Dev Container 指南](.devcontainer/README.md)。
+仓库提供基于 Python 3.11 的 VS Code Dev Container。启动方式、自动初始化内容和统一构建/UT 入口见 [Dev Container指南](.devcontainer/README.md)。
 
 ### AI Native 开发
 
 本仓支持由 AI 辅助完成 Issue 草拟与评审、Issue 到 PR/CI 的端到端交付、PR 多角色与行内检视，以及
 openLiBing CI 故障闭环。AI 的统一入口是 [AGENTS.md](AGENTS.md)，工作流说明与业务示例见
-[AI Native 开发指南](docs/ai-native/README.md)。
+[AI Native开发指南](docs/ai-native/README.md)。
 
 - GitCode 远端操作统一使用 `gitcode` CLI；
 - 默认逐阶段确认，也可对限定范围显式授权自动推进；
@@ -237,7 +237,7 @@ openLiBing CI 故障闭环。AI 的统一入口是 [AGENTS.md](AGENTS.md)，工�
 
 | 即时互动（微信群） | 官方资讯（公众号） | 深度支持（助手/论坛） |
 |:--:|:--:|:--|
-| <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_work.png" width="120"><br><sub>*扫码加入技术交流群*</sub> | <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_official_account.png" width="120"><br><sub>*扫码关注官方公众号*</sub> | 扫码入群并关注公众号，直达 MindStudio 用户与开发者最快捷的交流平台：<br>**快速提问：** 与社区小伙伴即时探讨技术问题<br>**掌握动态：** 第一时间获取版本发布与功能更新通知<br>**经验共享：** 与广大开发者交流最佳实践与实战心得<br><br>**更多支持渠道**：👉 昇腾助手：[![WeChat](https://img.shields.io/badge/WeChat-07C160?style=flat-square&logo=wechat&logoColor=white)](https://gitcode.com/Ascend/msit/blob/master/docs/zh/figures/readme/xiaozhushou.png) 👉 昇腾论坛：[![Website](https://img.shields.io/badge/Website-%231e37ff?style=flat-square&logo=RSS&logoColor=white)](https://www.hiascend.com/forum/) |
+| <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_work.png" width="120" alt="MindStudio技术交流微信群二维码，扫码加入即时互动交流"><br><sub>*扫码加入技术交流群*</sub> | <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_official_account.png" width="120" alt="MindStudio官方公众号二维码，扫码关注获取版本发布与功能更新资讯"><br><sub>*扫码关注官方公众号*</sub> | 扫码入群并关注公众号，直达 MindStudio 用户与开发者最快捷的交流平台：<br>**快速提问：** 与社区小伙伴即时探讨技术问题<br>**掌握动态：** 第一时间获取版本发布与功能更新通知<br>**经验共享：** 与广大开发者交流最佳实践与实战心得<br><br>**更多支持渠道**：👉 昇腾助手：[![WeChat](https://img.shields.io/badge/WeChat-07C160?style=flat-square&logo=wechat&logoColor=white)](https://gitcode.com/Ascend/msit/blob/master/docs/zh/figures/readme/xiaozhushou.png) 👉 昇腾论坛：[![Website](https://img.shields.io/badge/Website-%231e37ff?style=flat-square&logo=RSS&logoColor=white)](https://www.hiascend.com/forum/) |
 
 ## 🙏 致谢
 

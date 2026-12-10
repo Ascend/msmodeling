@@ -40,7 +40,7 @@
 
 确认系统已部署 vLLM/MindIE：例如一个vLLM服务容器，容器内安装服务化实测寻优 OptiX 工具，推荐装在虚拟环境里。在仓库根目录执行 `uv sync` 即可自动创建 `.venv` 并完成安装。
 
-安装 msmodeling 会同时装上 `torch`、`transformers` 等包，如果在系统Python里安装 msModeling，可能会与系统里原有的 `torch`、`transformers` 版本冲突，导致：
+安装 msModeling 会同时装上 `torch`、`transformers` 等包，如果在系统Python里安装 msModeling，可能会与系统里原有的 `torch`、`transformers` 版本冲突，导致：
 
 - vLLM、MindIE 起不来或推理报错
 - 和 Ascend 推理栈上已验证的版本对不上
@@ -56,7 +56,7 @@ uv sync
 ```
 
 > [!WARNING]
-> 不要在 msmodeling 虚拟环境里 `pip install vllm`、`mindie_llm` 等部署包，也不要在未建 venv 的系统 Python 里安装 msmodeling，若有疑问，可参考[推荐实践：服务化实测寻优环境与部署栈](../../install_guide/msmodeling_optix_env_and_deployment_stack.md)。
+> 不要在 msModeling 虚拟环境里 `pip install vllm`、`mindie_llm` 等部署包，也不要在未建 venv 的系统 Python 里安装 msModeling，若有疑问，可参考[推荐实践：服务化实测寻优环境与部署栈](../../install_guide/msmodeling_optix_env_and_deployment_stack.md)。
 
 <a id="验证安装"></a>
 
@@ -120,7 +120,7 @@ Agent 模式从 `[agent_optimizer].run_dir` 对应的运行目录读取 AI agent
 
 将 `ttft_penalty` 或 `tpot_penalty` 设为 `0` 可关闭对应的时延 SLO 检查，包括并发扫描的提前停止检查。两个时延 SLO 均关闭时，结果中的 `slo_violated` 为 `null`。
 
-PD Agent 每个 OptiX 进程执行一个指定轮次。搜索轮成功后，结束日志汇总本轮与历史搜索轮的最低 fitness。基线与胜出配置的独立复测分别记录轮次结果。
+PD Agent 每个 OptiX 进程执行一个指定轮次。搜索轮成功后，结束日志汇总本轮与历史搜索轮的最低 fitness。此外，基线与胜出配置的独立复测分别记录轮次结果。
 
 首次 PD 搜索前，可通过 `OPTIX_PD_TOTAL_MAX_TRIALS` 和 `OPTIX_PD_TOTAL_TIME_SECONDS` 配置累计搜索尝试数和秒数。两者默认分别为 `max_rounds`（最小为 1）和 86400 秒。失败启动也计入尝试数。搜索累计用时达到上限时，停止当前搜索并进入清理。启用五步流程时，以先到期的时间预算为准。重启后沿用 `pd_budget.json` 中的冻结上限。
 
@@ -140,5 +140,5 @@ PD Agent 每个 OptiX 进程执行一个指定轮次。搜索轮成功后，结�
 推荐通过 **`optix-assistant` 寻优 skill** 使用 Agent 模式。该 skill 提供配置预检（config_preflight）、上下文采集（collect_context）、配置参数检查（check_search_space）与最优配置导出（export_best_config）等配套脚本，并对候选生成、失败分析与判优规则遵循统一的行为契约。典型使用流程：
 
 1. 按[环境准备与安装](#4-环境准备与安装)完成安装，并确认部署栈可用；
-2. 安装并启动 AI Agent 工具，推荐使用 [msAgent](https://gitcode.com/Ascend/msagent)，或按 [OpenCode官方文档](https://dev.opencode.ai/v2/docs)安装 OpenCode 并配置模型服务。进入 msmodeling 仓库目录后，在 Agent 对话中输入“请读取本仓库的 `.agents/skills/optix-assistant/SKILL.md`，使用 optix-assistant 进行 Agent 模式寻优”，然后按提示选择全自动或交互式执行方式；
+2. 安装并启动 AI Agent 工具，推荐使用 [msAgent](https://gitcode.com/Ascend/msagent)，或按 [OpenCode官方文档](https://dev.opencode.ai/v2/docs)安装 OpenCode 并配置模型服务。进入 msModeling 仓库目录后，在 Agent 对话中输入“请读取本仓库的 `.agents/skills/optix-assistant/SKILL.md`，使用 optix-assistant 进行 Agent 模式寻优”，然后按提示选择全自动或交互式执行方式；
 3. 完成配置预检与上下文采集后，agent 按目标路由读取方法卡；基础配置通过 `config_writer` 登记到 TOML，每轮更新 `context.search_space`，候选 `params` 只写取值。校验后执行实测；每轮进程退出后，将 context.json 复制为 context.round-N.json，再准备下一轮。收敛后按最佳结果所属轮次的 context 归档导出配置，归档缺失或损坏时拒绝导出。
