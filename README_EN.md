@@ -110,7 +110,7 @@ Click a module name to expand the list of **supported features**.<br>
 🔹 Prefix Cache simulation<br>
 🔹 MTP, DFlash, and DSpark speculative decoding simulation<br>
 🔹 Compilation and graph optimization, and multi-stream compute-communication overlap<br>
-🔹 Quantization simulation, including `W8A8`, `W4A8`, `FP8`, `MXFP4`, and `HIF8`<br>
+🔹 Quantization simulation, including `W8A8`, `W4A8`, `FP8`, `MXFP4`, and `HIF8`（beta）<br>
 🔹 Parallelism and MoE extensions, including TP, DP, EP, PP, and DCP, as well as fine-grained parallelism such as Embedding TP and Vision TP<br>
 🔹 Switching among the Roofline, calibrated analytical, and Profiling performance models<br>
 🔹 Chrome Trace and debugging<br>
@@ -237,7 +237,7 @@ Everyone is welcome to contribute to the community. If you have any questions or
 
 | Instant Interaction (WeChat Group) | Official Updates (Official Account) | In-Depth Support (Assistant/Forum) |
 |:--:|:--:|:--|
-| <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_work.png" width="120"><br><sub>*Scan to join the technical discussion group*</sub> | <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_official_account.png" width="120"><br><sub>*Scan to follow the official account*</sub> | Scan the QR codes to join the group and follow the official account, providing the fastest way to connect with MindStudio users and developers:<br>**Ask questions quickly:** Discuss technical issues with community members in real time.<br>**Stay up to date:** Get first-hand notifications about releases and feature updates.<br>**Share experience:** Exchange best practices and hands-on experience with developers.<br><br>**More support channels:** 👉 Ascend Assistant: [![WeChat](https://img.shields.io/badge/WeChat-07C160?style=flat-square&logo=wechat&logoColor=white)](https://gitcode.com/Ascend/msit/blob/master/docs/en/figures/readme/xiaozhushou.png) 👉 Ascend Forum: [![Website](https://img.shields.io/badge/Website-%231e37ff?style=flat-square&logo=RSS&logoColor=white)](https://www.hiascend.com/forum/) |
+| <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_work.png" width="120"><br><sub>*Scan to join the technical discussion group*</sub> | <img src="https://raw.gitcode.com/Ascend/docs/files/master/common/Writing_Template/figures/qr_code_wechat_official_account.png" width="120"><br><sub>*Scan to follow the official account*</sub> | Scan the QR codes to join the group and follow the official account, providing the fastest way to connect with MindStudio users and developers:<br>**Ask questions quickly:** Discuss technical issues with community members in real time.<br>**Stay up to date:** Get first-hand notifications about releases and feature updates.<br>**Share experience:** Exchange best practices and hands-on experience with developers.<br><br>**More support channels:** 👉 Ascend Assistant: [![WeChat](https://img.shields.io/badge/WeChat-07C160?style=flat-square&logo=wechat&logoColor=white)](https://gitcode.com/Ascend/msit/blob/master/docs/zh/figures/readme/xiaozhushou.png) 👉 Ascend Forum: [![Website](https://img.shields.io/badge/Website-%231e37ff?style=flat-square&logo=RSS&logoColor=white)](https://www.hiascend.com/forum/) |
 
 ## 🙏 Acknowledgments
 
