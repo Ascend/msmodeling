@@ -64,6 +64,7 @@ def _make_health_simulator() -> MagicMock:
 class TestScheduler(unittest.TestCase):
     def setUp(self):
         self.simulator = MagicMock()
+        self.simulator.base_url = "http://127.0.0.1:8000/health"
         self.benchmark = MagicMock()
         self.data_storage = MagicMock()
         self.bak_path = MagicMock()

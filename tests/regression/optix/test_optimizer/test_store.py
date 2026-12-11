@@ -13,7 +13,11 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
+import csv
 import unittest
+from types import SimpleNamespace
+
+import pytest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -65,7 +69,9 @@ class TestDataStorage(unittest.TestCase):
         tmp_dir = TemporaryDirectory()
         self.addCleanup(tmp_dir.cleanup)
         config.store_dir = Path(tmp_dir.name) / "store"
-        storage = DataStorage(config, MagicMock(), MagicMock())
+        with patch("optix.optimizer.store.get_settings") as settings:
+            settings.return_value.benchmark_early_exit.enabled = True
+            storage = DataStorage(config, MagicMock(), MagicMock())
         storage.save_file = MagicMock()
         storage.save_file.exists.return_value = True
 
@@ -742,3 +748,53 @@ class TestDataStorage(unittest.TestCase):
             reference = storage.get_reference_performance_index()
 
         assert reference is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_early_exit_csv_columns_follow_run_switch(tmp_path, enabled):
+    from optix.config.config import DataStorageConfig
+    from optix.optimizer.store import EARLY_EXIT_CSV_FIELDS
+
+    settings = SimpleNamespace(benchmark_early_exit=SimpleNamespace(enabled=enabled))
+    with patch("optix.optimizer.store.get_settings", return_value=settings):
+        storage = DataStorage(DataStorageConfig(store_dir=tmp_path))
+        performance = PerformanceIndex(case_id="first", generate_speed=10, early_exit_reason="test")
+        storage.save(performance, (OptimizerConfigField(name="CONCURRENCY", value=8),), fitness=1)
+        # The global switch is snapshotted once; later settings changes do not change this run's schema.
+        settings.benchmark_early_exit.enabled = not enabled
+        storage.save(PerformanceIndex(case_id="second", generate_speed=20), (), fitness=0.5)
+    with storage.save_file.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    from optix.common import CSV_HEADER_FIELDS
+
+    columns = {CSV_HEADER_FIELDS.get(column, column) for column in rows[0]}
+    assert len(EARLY_EXIT_CSV_FIELDS) == 34
+    assert (columns & EARLY_EXIT_CSV_FIELDS) == (EARLY_EXIT_CSV_FIELDS if enabled else set())
+    assert {"case_id", "generate_speed", "result_source", "usable_as_best", "slo_violations", "fitness"} <= columns
+    assert rows[0]["CONCURRENCY"] == "8"
+    assert rows[1]["case_id"] == "second"
+    assert len(rows) == 2
+    assert performance.early_exit_reason == "test"
+    if not enabled:
+        with patch("optix.optimizer.store.get_settings", return_value=SimpleNamespace(ttft_penalty=0, tpot_penalty=0)):
+            assert storage._get_eligible_results().iloc[0]["case_id"] == "first"
+
+
+@pytest.mark.parametrize("old_enabled", [False, True])
+def test_different_early_exit_schema_starts_new_csv_without_changing_history(tmp_path, old_enabled):
+    from optix.config.config import DataStorageConfig
+
+    config = DataStorageConfig(store_dir=tmp_path)
+    settings = SimpleNamespace(benchmark_early_exit=SimpleNamespace(enabled=old_enabled))
+    with patch("optix.optimizer.store.get_settings", return_value=settings):
+        old = DataStorage(config)
+        old.save(PerformanceIndex(case_id="old"), (), fitness=1)
+        original = old.save_file.read_bytes()
+        settings.benchmark_early_exit.enabled = not old_enabled
+        current = DataStorage(config)
+        current.save(PerformanceIndex(case_id="new"), (), fitness=2)
+    assert current.save_file != old.save_file
+    assert old.save_file.read_bytes() == original
+    with current.save_file.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 1 and rows[0]["case_id"] == "new"

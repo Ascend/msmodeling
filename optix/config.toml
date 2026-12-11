@@ -203,9 +203,11 @@ value = 0
 # readiness can end warm-up after 15 seconds, and 90 seconds is the hard cap.
 # Set action to "report" only when a metrics_samples trace is needed for debugging.
 [benchmark_early_exit]
+apply_to_pso = true
+apply_to_fine_tune = false
 enabled = false
 action = "terminate"
-metrics_url = "http://127.0.0.1:8000/metrics"
+metrics_url = ""  # Empty: discover the local service, multihost master or PD Proxy /metrics.
 
 # Optional automatic deployment + full-service refinement is configured under
 # pd_disagg.full_service.enabled=true (default: false); see docs/zh/use_cases/examples/optix_pd_disaggregation/full_pipeline.toml.

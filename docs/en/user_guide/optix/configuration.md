@@ -344,24 +344,35 @@ pso_top_k = 0
 
 ### 1.13 Benchmark Early Exit
 
-Benchmark early exit is used to terminate ordinary PSO candidates whose performance is significantly worse than historical complete results in advance, reducing the time of measured serving optimization. This feature is disabled by default and currently supports only `-e vllm`.
+Benchmark early exit ends candidates that are significantly worse than eligible complete results from the current run. It is disabled by default. Supported engines are `vllm`, `multihost_infer`, and full-cluster `vllm_pd`; FineTune benchmark early exit is opt-in. Global master metrics, real PD Proxy integration, and time savings require validation in the target environment. Start with `action = "report"`.
 
-Early exit applies only to ordinary PSO evaluation. Baseline, request-rate calibration, refinement, and re-testing of the optimal candidate are not terminated in advance, ensuring that the baseline and final results are complete.
+Baseline, request-rate calibration, complete candidate remeasurement, the initial PD FineTune probe, and final validation always run to completion. FineTune iteration benchmarks may opt in. Separate P/D searches inside `pd_disagg` are excluded; its full-service FineTune stage is included.
 
 When you enable it for the first time, you are advised to first use `action = "report"` to verify the policy:
 
 ```toml
 [benchmark_early_exit]
 enabled = true
+apply_to_pso = true
+apply_to_fine_tune = false # Explicitly enable after validation.
 action = "report"
-metrics_url = "http://127.0.0.1:8000/metrics"
+metrics_url = "" # Discover the service endpoint, or specify an explicit URL.
 ```
 
 | Parameter | Optional/Required | Default Value | Description |
 | --- | --- | --- | --- |
 | enabled | Optional | `false` | Whether to enable early exit. |
-| action | Optional | `"terminate"` | `report` only records the time when early exit should have occurred and does not terminate the current Case. `terminate` actually stops the current benchmark and service. |
-| metrics_url | Optional | `"http://127.0.0.1:8000/metrics"` | vLLM Prometheus metrics address. It should be consistent with the actual service listening address and port. |
+| apply_to_pso | Optional | `true` | Allow early exit for ordinary PSO candidates. |
+| apply_to_fine_tune | Optional | `false` | Opt into FineTune iteration early exit; old configurations retain PSO-only behavior. |
+| action | Optional | `"terminate"` | `report` only observes. `terminate` stops benchmark and managed service for PSO, but only the benchmark for FineTune. |
+| metrics_url | Optional | `""` | Explicit values take priority; otherwise derive `/metrics` from the single service, multihost master, or PD Proxy. Specify a URL for gateway prefixes or separate metrics ports. |
+| request_drain_timeout_seconds | Optional | `60` | Maximum wait for request drain after benchmark-only early exit; unconfirmed cleanup blocks service reuse. |
+
+FineTune partial results use `early_exit=true`, `usable_as_best=false`, and `fitness=inf`. They never update best/reference or feed subsequent steps. The current chain ends while other top-k candidates continue. External P/D/Proxy services are never stopped when `manage_simulator_lifecycle=false`. Skipping PSO still requires a complete baseline. References are isolated by run, scenario, workload, SLO, and resource scope; checkpoint history is not restored as a reference.
+
+When `benchmark_early_exit.enabled=false`, result CSV files omit the 34 early-exit-specific columns for decisions, references, metrics windows, warmup, and stop/drain status. Common result columns, including `result_source`, `usable_as_best`, and `slo_violations`, remain. Enabling early exit retains these columns even when no exit occurs. The switch is captured at run initialization. If an existing file has a different early-exit schema, a new CSV is created and the original is preserved.
+
+With PD early exit enabled, the plugin runs the downloaded ordinary/layerwise Proxy through an in-process metrics wrapper without changing upstream files. One Proxy API worker is supported with multiple P/D backends. Exact output tokens come from final `usage.completion_tokens`; missing or unreliable usage prevents termination. External PD services must already use this runner: a configuration switch cannot instrument an existing process. Use a dedicated benchmark service to exclude unrelated traffic. Adaptation targets the latest downloaded scripts at implementation time; future upstream changes are repaired as needed.
 
 After you enable it, the system first establishes a reference from the baseline or another complete Case. After a subsequent ordinary PSO candidate completes warmup, if several consecutive valid windows are significantly worse than the reference, the system generates an early exit decision.
 
@@ -377,12 +388,14 @@ You are advised to enable it as follows:
 
 **Note:**
 
-- Currently, only the `vllm` engine is supported. Extended engines such as `mindie` and `vllm_pd` are not supported.
+- Other engines such as `mindie` are unsupported. Logs/results include a sanitized metrics URL, its source, run/scope/reference identifiers, and fail-open reasons.
 - When a Case is short, no available reference exists, or `/metrics` is temporarily inaccessible, the system does not perform early exit.
 - After you modify the model, the data set, or the service load, you should re-establish a complete reference using the same criteria.
 - Early exit is used to identify candidates for which the service is normal but the performance is poor. It cannot replace handling of service startup failures, health checks, or request failures.
 
 <a id="log-detection"></a>
+
+PD Proxy `/metrics` requires the same Bearer token as the cancellation marker. Managed deployment configures it automatically; for external services set `OPTIX_PROXY_CONTROL_TOKEN` in both Proxy and OptiX environments. Automatic token forwarding is restricted to the derived Proxy or an explicit URL with the same scheme and authority as the Simulator. Authenticated scrapes reject redirects. Missing or invalid authentication fails open for early-exit decisions.
 
 ### 1.14 Log Detection
 

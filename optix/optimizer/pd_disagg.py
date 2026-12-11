@@ -705,6 +705,7 @@ class OptixPhaseRunner:
             wait_start_time=self.settings.wait_start_time,
             engine=phase_config.engine,
             benchmark_run_count=benchmark_run_count,
+            early_exit_stage="full_service" if full_service else "pd_search",
         )
         fine_tune = FineTune(
             ttft_penalty=phase_config.ttft_penalty,

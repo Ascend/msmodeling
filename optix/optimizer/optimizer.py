@@ -411,6 +411,10 @@ class PSOOptimizer(PerformanceTuner):
                 fitness = inf
                 self.scheduler.save_result(fitness=fitness, stop_service=stop_service)
                 return None, None, False
+            if getattr(result, "early_exit", False) is True:
+                self.scheduler.save_result(fitness=inf, stop_service=False)
+                logger.info("FineTune benchmark early exit; end current candidate chain")
+                return None, None, False
             fitness = self.minimum_algorithm(result)
         except Exception as e:
             logger.error(
@@ -481,15 +485,16 @@ class PSOOptimizer(PerformanceTuner):
                 probe_run_method = self._run_benchmark_only_without_service_monitor
             elif self._should_keep_service_for_fine_tune():
                 probe_run_method = self.scheduler.run_benchmark_only
-            probe_result, _, was_recorded = self._run_and_record_fine_tune_params(
-                probe_params,
-                record_fitness,
-                record_params,
-                record_res,
-                run_method=probe_run_method,
-                stop_service=False,
-                force_run=True,
-            )
+            with self.scheduler.disable_early_exit():
+                probe_result, _, was_recorded = self._run_and_record_fine_tune_params(
+                    probe_params,
+                    record_fitness,
+                    record_params,
+                    record_res,
+                    run_method=probe_run_method,
+                    stop_service=False,
+                    force_run=True,
+                )
             if not was_recorded:
                 return
             try:
@@ -867,9 +872,10 @@ class PSOOptimizer(PerformanceTuner):
             if self.manage_simulator_lifecycle:
                 result = self._run_complete_evaluation(self.default_run_param, baseline_target_field)
             else:
-                result = self.scheduler.run_benchmark_only(
-                    self.default_run_param, baseline_target_field, monitor_service=False
-                )
+                with self.scheduler.disable_early_exit():
+                    result = self.scheduler.run_benchmark_only(
+                        self.default_run_param, baseline_target_field, monitor_service=False
+                    )
             measured_fields = getattr(self.scheduler, "simulate_run_info", None)
             if not isinstance(measured_fields, (list, tuple)) or not measured_fields:
                 measured_fields = map_param_with_value(self.default_run_param, baseline_target_field)

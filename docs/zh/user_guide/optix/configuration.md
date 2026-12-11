@@ -376,24 +376,35 @@ pso_top_k = 0
 
 ### 5.3 Benchmark 早停
 
-Benchmark 早停用于提前结束性能明显差于历史完整结果的普通 PSO 候选，减少服务化实测寻优时间。该功能默认关闭，目前仅支持 `-e vllm`。
+Benchmark 早停用于提前结束性能明显差于同次运行中完整合格结果的候选。该功能默认关闭，支持 `vllm`、`multihost_infer` 和完整 PD 集群 `vllm_pd` 的 PSO evaluation，并可单独启用 FineTune benchmark 早停。多机 master 指标的全局语义、PD Proxy 的真实环境适配及节时效果需在目标环境验证，首次使用应先设置 `action = "report"`。
 
-早停只作用于普通 PSO evaluation。baseline、request-rate calibration、refinement 和最优候选复测不会被提前终止，以保证基准和最终结果完整。
+baseline、request-rate calibration、候选完整复测、PD FineTune 初始 probe 和最终验证均完整执行；FineTune 迭代 benchmark 可显式开启早停。`pd_disagg` 的 P/D 独立搜索阶段不启用早停，其完整服务 FineTune 阶段在范围内。
 
 首次启用时，建议先使用 `action = "report"` 验证策略：
 
 ```toml
 [benchmark_early_exit]
 enabled = true
+apply_to_pso = true
+apply_to_fine_tune = false # 验证后显式开启 FineTune 早停
 action = "report"
-metrics_url = "http://127.0.0.1:8000/metrics"
+metrics_url = "" # 自动发现；也可显式指定
 ```
 
 |参数|可选/必选|默认值|说明|
 |---|---|---|---|
 |`enabled`|可选|`false`|是否启用早停。|
-|`action`|可选|`"terminate"`|`report` 仅记录本应早停的时刻，不终止当前 Case；`terminate` 实际停止当前 benchmark 和服务。|
-|`metrics_url`|可选|`"http://127.0.0.1:8000/metrics"`|vLLM Prometheus metrics 地址，应与实际服务监听地址和端口一致。|
+|`apply_to_pso`|可选|`true`|允许普通 PSO 候选早停。|
+|`apply_to_fine_tune`|可选|`false`|允许 FineTune 迭代 benchmark 早停；旧配置保持 PSO-only 行为。|
+|`action`|可选|`"terminate"`|`report` 只报告；`terminate` 在 PSO 中停止 benchmark 和托管服务，在 FineTune 中只停止 benchmark。|
+|`metrics_url`|可选|`""`|非空时优先；为空时从单机服务、多机 master 或 PD Proxy 推导 `/metrics`。网关前缀、独立端口等场景需显式指定。|
+|`request_drain_timeout_seconds`|可选|`60`|benchmark-only 早停后等待请求排空的上限；无法确认排空时禁止继续复用服务。|
+
+FineTune 早停结果标记为 `early_exit=true`、`usable_as_best=false`、`fitness=inf`，不参与 best/reference 或后续步进；结束当前候选链并继续其他 top-k 起点。`manage_simulator_lifecycle=false` 时不停止外部 P/D/Proxy。跳过 PSO 的 FineTune 必须先完整建立 baseline。reference 仅在当前运行及同一场景/负载/SLO/资源 scope 内共享，断点历史不会恢复为 reference。
+
+当 `benchmark_early_exit.enabled=false` 时，结果 CSV 不输出早停判定、reference、metrics 窗口、预热及停止/排空等34个专属列；通用结果列（包括 `result_source`、`usable_as_best`、`slo_violations`）保留。开启时，即使没有触发早停，也保留这些专属列。列结构按运行开始时的开关固定；追加文件时若早停列结构不同，会另建 CSV，保留原文件。
+
+PD 开启早停时，通过插件自有 runner 在同进程包裹普通/layerwise Proxy，并暴露 `/metrics`；上游下载文件保持不变。当前只支持一个 Proxy API worker，可连接多个 P/D 后端。输出 token 来自最终 `usage.completion_tokens`；缺失或不可靠时不执行终止判断。外部已部署 PD 需先使用该 runner 启动服务（早停配置开关不会改造已经运行的 Proxy），并使用专属测评服务，避免其他流量混入。脚本适配以本次最新下载内容为基准，后续上游变化按需修复。
 
 启用后，系统先从 baseline 或其他完整 Case 建立 reference。后续普通 PSO 候选经过 warmup 后，若连续多个有效窗口显著差于 reference，系统生成早停决定。
 
@@ -409,13 +420,15 @@ metrics_url = "http://127.0.0.1:8000/metrics"
 
 **注意：**
 
-- 当前仅支持 `vllm` engine，不支持 `mindie` 或 `vllm_pd` 等扩展 engine。
+- 当前不支持 `mindie` 等其他 engine。日志及结果记录脱敏后的指标 URL、地址来源、run/scope/reference 标识与 fail-open 原因。
 - 短 Case、没有可用 reference 或 `/metrics` 暂时不可访问时，系统不会执行早停。
 - 修改模型、数据集或业务负载后，应重新建立相同口径的完整 reference。
 - 早停用于识别“服务正常但性能较差”的候选，不能替代服务启动失败、健康检查或请求失败处理。
 
 <a id="日志检测"></a>
 <a id="114-日志检测"></a>
+
+PD Proxy `/metrics` 与取消归因接口使用同一 Bearer token。托管部署自动配置；外部服务需在 Proxy 和 OptiX 环境中设置相同的 `OPTIX_PROXY_CONTROL_TOKEN`。自动携带 token 仅限推导的 Proxy 地址或与 Simulator 同协议、同 authority 的显式 URL；带认证的采集拒绝重定向。认证缺失或失败时，早停遵循 fail-open。
 
 ### 5.4 日志检测
 

@@ -1292,7 +1292,7 @@ def test_complete_template_loads_and_generates_pd_launch_scripts(tmp_path, pd_pl
             assert "--no-enable-prefix-caching" in shlex.split(content)
             assert "--enable-prefix-caching" not in shlex.split(content)
         if bash:
-            checked = subprocess.run([bash, "-n", str(script)], capture_output=True, text=True, check=False)
+            checked = subprocess.run([bash, "-n"], input=content.encode("utf-8"), capture_output=True, check=False)
             assert checked.returncode == 0, checked.stderr
 
 

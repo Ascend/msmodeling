@@ -1381,6 +1381,7 @@ def test_runner_creation_preserves_template_switch(enabled):
 def test_runner_without_args_preserves_build_error_policy(pp_size, error_kind, caplog):
     from types import SimpleNamespace
 
+    caplog.set_level(logging.WARNING, logger="serving_cast.parallel_runner")
     runner = object.__new__(ParallelRunner)
     user_input = SimpleNamespace(model_id="example/model", pp_size=pp_size)
     # The runner logs through ``serving_cast.parallel_runner``; pin that logger

@@ -25,6 +25,7 @@ via update_config.
 import os
 import shlex
 import shutil
+import secrets
 import time
 from types import SimpleNamespace
 from collections import defaultdict
@@ -1003,6 +1004,13 @@ class PdClusterSimulator(SimulatorInterface):
         scripts_dir = self._get_scripts_dir()
 
         extra_env = _proxy_env_map(self.config, proxy)
+        early_exit = get_settings().benchmark_early_exit
+        if early_exit.enabled and (early_exit.apply_to_pso or early_exit.apply_to_fine_tune):
+            self._early_exit_control_token = getattr(self, "_early_exit_control_token", None) or secrets.token_urlsafe(
+                32
+            )
+            extra_env["OPTIX_PROXY_METRICS_ENABLED"] = "1"
+            extra_env["OPTIX_PROXY_CONTROL_TOKEN"] = self._early_exit_control_token
         env_targets = "\n".join(f"export {k}={shell_quote(v)}" for k, v in extra_env.items())
         run_envs_lines = []
         for env_key, env_val in os.environ.items():
@@ -1031,6 +1039,21 @@ class PdClusterSimulator(SimulatorInterface):
                 rendered,
             ]
         )
+
+    def notify_benchmark_early_exit(self):
+        """Authenticate a cancellation marker without exposing a service-stop API."""
+        from urllib.request import Request, urlopen
+        from urllib.parse import urlsplit, urlunsplit
+
+        token = getattr(self, "_early_exit_control_token", None) or os.environ.get("OPTIX_PROXY_CONTROL_TOKEN")
+        if not token:
+            return False
+        parsed = urlsplit(self.base_url)
+        url = urlunsplit((parsed.scheme, parsed.netloc, "/_optix/early-exit", "", ""))
+        request = Request(url, data=b"", headers={"Authorization": "Bearer " + token}, method="POST")
+        with urlopen(request, timeout=3) as response:
+            response.read()
+        return True
 
     def _exec_remote(self, node_config, node_label: str, port: int = None, log_file: str = None, append: bool = False):
         """Used in stage 3: execute the already-uploaded main script remotely and return (pid, log_file).
@@ -1072,6 +1095,8 @@ class PdClusterSimulator(SimulatorInterface):
         scripts_dir = Path(self._get_scripts_dir())
         # proxy scripts validated at __init__ (no auto-download here)
         copy_files = [
+            "optix_proxy_runner.py",
+            "optix_proxy_metrics.py",
             "check_pd_process.sh",
             "load_balance_proxy_server_example.py",
             "load_balance_proxy_layerwise_server_example.py",
@@ -1084,7 +1109,7 @@ class PdClusterSimulator(SimulatorInterface):
             if src.exists():
                 dst = round_dir / name
                 if not dst.exists():
-                    dst.write_text(src.read_text())
+                    shutil.copyfile(src, dst)
 
         p_instances: List[Tuple[str, int]] = []
         d_instances: List[Tuple[str, int]] = []
@@ -1857,6 +1882,8 @@ class PdClusterSimulator(SimulatorInterface):
                 str(scripts_dir / "load_balance_proxy_layerwise_server_example.py"),
                 f"{self._remote_dir}/load_balance_proxy_layerwise_server_example.py",
             )
+            for name in ("optix_proxy_runner.py", "optix_proxy_metrics.py"):
+                executor.put(str(scripts_dir / name), f"{self._remote_dir}/{name}")
         except Exception as e:
             logger.error(f"[proxy] failed to upload script: {e}")
             return None, ""

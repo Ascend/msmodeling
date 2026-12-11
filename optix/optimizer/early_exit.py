@@ -13,6 +13,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -20,7 +21,7 @@ from enum import Enum
 from math import ceil, isfinite
 from typing import Callable, Dict, Iterable, Optional
 from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from ..config.config import BenchmarkEarlyExitConfig, PerformanceIndex
 
@@ -50,6 +51,9 @@ class VllmMetricsSnapshot:
     tpot_count: Optional[float] = None
     running_requests: Optional[float] = None
     waiting_requests: Optional[float] = None
+    incomplete_requests: Optional[float] = None
+    unknown_finished_requests: Optional[float] = None
+    request_counter_series: Optional[Dict[str, float]] = None
 
     @staticmethod
     def _counter_delta(current: Optional[float], previous: Optional[float]) -> Optional[float]:
@@ -92,6 +96,22 @@ class VllmMetricsSnapshot:
         return sum_delta / count_delta
 
     def performance_since(self, previous: "VllmMetricsSnapshot") -> PerformanceIndex:
+        if self.request_counter_series is not None or previous.request_counter_series is not None:
+            current_series = self.request_counter_series
+            previous_series = previous.request_counter_series
+            if current_series is None or previous_series is None or current_series.keys() != previous_series.keys():
+                return PerformanceIndex()
+            if any(value < previous_series[key] for key, value in current_series.items()):
+                return PerformanceIndex()
+        if self.unknown_finished_requests != previous.unknown_finished_requests:
+            return PerformanceIndex()
+        if self.failed_requests is not None and previous.failed_requests is not None:
+            if self.failed_requests < previous.failed_requests:
+                return PerformanceIndex()
+        if self.incomplete_requests is not None and (
+            previous.incomplete_requests is None or self.incomplete_requests != previous.incomplete_requests
+        ):
+            return PerformanceIndex()
         completed_delta = self.completed_requests_since(previous)
         failed_delta = self.failed_requests_since(previous)
         success_rate = None
@@ -197,6 +217,7 @@ class MetricsUnavailableError(RuntimeError):
 class VllmMetricsClient:
     SUPPORTED_SCHEMES = frozenset({"http", "https"})
     OUTPUT_TOKEN_ALIASES = (
+        "output_tokens_total",
         "output",
         "output_total",
         "vllm_output_tokens_total",
@@ -259,6 +280,8 @@ class VllmMetricsClient:
     _SAMPLE_PATTERN = re.compile(
         r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)$"
     )
+    _REQUEST_SAMPLE_PATTERN = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)\{(.*)\}\s+(\S+)$")
+    _LABEL_PATTERN = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*("(?:[^"\\]|\\.)*")')
 
     def __init__(
         self,
@@ -266,11 +289,13 @@ class VllmMetricsClient:
         fetch_metrics: Optional[Callable[[], str]] = None,
         time_func: Callable[[], float] = time.time,
         timeout_seconds: float = 1.0,
+        bearer_token: Optional[str] = None,
     ):
         self.metrics_url = metrics_url
         self.fetch_metrics = fetch_metrics
         self.time_func = time_func
         self.timeout_seconds = timeout_seconds
+        self.bearer_token = bearer_token
 
     def _fetch_metrics(self) -> str:
         if self.fetch_metrics is not None:
@@ -286,10 +311,20 @@ class VllmMetricsClient:
         if parsed_url.scheme not in self.SUPPORTED_SCHEMES or not hostname:
             raise ValueError("metrics_url must be a valid HTTP or HTTPS URL")
         try:
-            with urlopen(self.metrics_url, timeout=self.timeout_seconds) as response:
+            if self.bearer_token:
+
+                class NoRedirect(HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
+
+                request = Request(self.metrics_url, headers={"Authorization": "Bearer " + self.bearer_token})
+                response_context = build_opener(NoRedirect()).open(request, timeout=self.timeout_seconds)
+            else:
+                response_context = urlopen(self.metrics_url, timeout=self.timeout_seconds)
+            with response_context as response:
                 return response.read().decode("utf-8", errors="replace")
         except OSError as error:
-            raise MetricsUnavailableError(f"Failed to fetch benchmark metrics from {self.metrics_url}") from error
+            raise MetricsUnavailableError("Failed to fetch benchmark metrics from the configured endpoint") from error
 
     @classmethod
     def _parse_samples(cls, metrics_text: str) -> Dict[str, float]:
@@ -315,19 +350,62 @@ class VllmMetricsClient:
                 return samples[alias]
         return None
 
+    @classmethod
+    def _classified_requests(cls, metrics_text: str, samples: Dict[str, float]):
+        # Select one authoritative family, just as the legacy alias lookup does.
+        family = next((alias for alias in cls.COMPLETED_REQUEST_ALIASES if alias in samples), None)
+        series = {}
+        successful = failed = unknown = 0.0
+        has_reasons = False
+        for line in metrics_text.splitlines():
+            match = cls._REQUEST_SAMPLE_PATTERN.match(line.strip())
+            if match is None or match[1] != family:
+                continue
+            labels = {key: json.loads(value) for key, value in cls._LABEL_PATTERN.findall(match[2])}
+            reason = labels.get("finished_reason")
+            has_reasons = has_reasons or reason is not None
+            value = float(match[3])
+            if not isfinite(value) or value < 0:
+                raise MetricsUnavailableError("Invalid request counter in benchmark metrics")
+            key = json.dumps(labels, sort_keys=True)
+            series[key] = series.get(key, 0.0) + value
+            if reason in ("stop", "length"):
+                successful += value
+            elif reason in ("error", "abort"):
+                # Native abort counters do not identify early-exit cancellations.
+                failed += value
+            else:
+                unknown += value
+        if not has_reasons:
+            return {}
+        if successful + failed + unknown != samples[family]:
+            raise MetricsUnavailableError("Mixed labelled and unlabelled request counters")
+        return {
+            "completed_requests": successful,
+            "failed_requests": failed,
+            "unknown_finished_requests": unknown,
+            "request_counter_series": series,
+        }
+
     def snapshot(self, timestamp: Optional[float] = None) -> VllmMetricsSnapshot:
-        samples = self._parse_samples(self._fetch_metrics())
+        metrics_text = self._fetch_metrics()
+        samples = self._parse_samples(metrics_text)
+        request_counts = {
+            "completed_requests": self._first_value(samples, self.COMPLETED_REQUEST_ALIASES),
+            "failed_requests": self._first_value(samples, self.FAILED_REQUEST_ALIASES),
+        }
+        request_counts.update(self._classified_requests(metrics_text, samples))
         return VllmMetricsSnapshot(
             timestamp=self.time_func() if timestamp is None else timestamp,
             output_tokens=self._first_value(samples, self.OUTPUT_TOKEN_ALIASES),
-            completed_requests=self._first_value(samples, self.COMPLETED_REQUEST_ALIASES),
-            failed_requests=self._first_value(samples, self.FAILED_REQUEST_ALIASES),
+            **request_counts,
             ttft_sum=self._first_value(samples, self.TTFT_SUM_ALIASES),
             ttft_count=self._first_value(samples, self.TTFT_COUNT_ALIASES),
             tpot_sum=self._first_value(samples, self.TPOT_SUM_ALIASES),
             tpot_count=self._first_value(samples, self.TPOT_COUNT_ALIASES),
             running_requests=self._first_value(samples, self.RUNNING_REQUEST_ALIASES),
             waiting_requests=self._first_value(samples, self.WAITING_REQUEST_ALIASES),
+            incomplete_requests=samples.get("metrics_incomplete_requests_total"),
         )
 
 
@@ -509,6 +587,7 @@ class EarlyExitController:
         try:
             snapshot = self.metrics_client.snapshot(timestamp=now)
         except MetricsUnavailableError as error:
+            self._bad_windows = 0
             self._emit(
                 MetricsSampleRecord(
                     timestamp=now,
@@ -571,12 +650,14 @@ class EarlyExitController:
         output_delta = snapshot.output_tokens_since(evaluation_previous)
         completed_delta = snapshot.completed_requests_since(evaluation_previous)
         eligible = (
-            output_delta is not None
+            performance.generate_speed is not None
+            and output_delta is not None
             and output_delta >= self.config.min_output_tokens
             and (completed_delta is None or completed_delta >= self.config.min_completed_requests)
         )
         record.eligible_for_early_exit = eligible
         if not eligible:
+            self._bad_windows = 0
             self._emit(record)
             return None
         self._window_performances.append(performance)

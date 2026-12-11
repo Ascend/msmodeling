@@ -17,6 +17,7 @@
 
 import csv
 from itertools import permutations
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -32,7 +33,7 @@ from optix.config.config import (
 )
 from optix.optimizer.experience_fine_tunning import FineTune
 from optix.optimizer.optimizer import PSOOptimizer
-from optix.optimizer.store import DataStorage
+from optix.optimizer.store import EARLY_EXIT_CSV_FIELDS, DataStorage
 
 LOAD_NAMES = ("CONCURRENCY", "REQUESTRATE", "NUM_PROMPTS")
 
@@ -125,12 +126,18 @@ def test_csv_new_column_preserves_old_rows(tmp_path):
 
 
 @pytest.mark.parametrize("new_column", [False, True], ids=["append", "extend_header"])
-def test_append_to_preexisting_unit_header_csv(tmp_path, new_column):
+@pytest.mark.parametrize("early_exit_enabled", [False, True])
+def test_append_to_preexisting_unit_header_csv(tmp_path, new_column, early_exit_enabled, monkeypatch):
+    settings = SimpleNamespace(benchmark_early_exit=SimpleNamespace(enabled=early_exit_enabled))
+    monkeypatch.setattr("optix.optimizer.store.get_settings", lambda: settings)
+    metric_fields = [
+        name for name in PerformanceIndex.model_fields if early_exit_enabled or name not in EARLY_EXIT_CSV_FIELDS
+    ]
     config = DataStorageConfig(store_dir=tmp_path)
     save_file = DataStorage(config).save_file
     columns = [
         "legacy_note",
-        *reversed(PerformanceIndex.model_fields),
+        *reversed(metric_fields),
         "NUM_PROMPTS",
         "REQUESTRATE",
         "CONCURRENCY",

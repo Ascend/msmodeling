@@ -15,6 +15,7 @@
 # -------------------------------------------------------------------------
 import subprocess  # nosec B404
 import time
+import os
 from contextlib import contextmanager
 from math import isclose
 from pathlib import Path
@@ -61,6 +62,7 @@ from ..optimizer.early_exit import (
     VllmMetricsClient,
 )
 from ..optimizer.outcome import RunOutcome, RunStatus
+from .early_exit_context import SUPPORTED_ENGINES, metrics_endpoint, reference_scope, safe_metrics_url
 from ..optimizer.multihost_adapter import run_multihost_trial
 from ..optimizer.performance_tunner import PerformanceTuner
 from ..optimizer.plugins.simulate import Simulator
@@ -96,6 +98,7 @@ class Scheduler:
         wait_start_time: Optional[int] = None,
         engine: Optional[str] = None,
         benchmark_run_count: int = 1,
+        early_exit_stage: str = "standard",
     ):
         if benchmark_run_count < 1:
             raise ValueError("benchmark_run_count must be greater than or equal to 1")
@@ -103,6 +106,10 @@ class Scheduler:
         self.benchmark = benchmark
         self.data_storage = data_storage
         self.engine = engine
+        self.early_exit_stage = early_exit_stage
+        self._early_exit_metadata = {}
+        self._service_drain_failed = False
+        self._early_exit_decisions_allowed = True
         self.benchmark_run_count = benchmark_run_count
         self.bak_path = bak_path
         self.retry_number = retry_number
@@ -200,29 +207,56 @@ class Scheduler:
             return False
         return True
 
-    def _configure_early_exit_controller(self):
+    def _configure_early_exit_controller(self, *, fine_tune=False):
+        self._early_exit_metadata = {}
+        config = get_settings().benchmark_early_exit
+        self._early_exit_decisions_allowed = config.apply_to_fine_tune if fine_tune else config.apply_to_pso
         if self.early_exit_controller is not None and not self._auto_early_exit_controller:
             return
         settings = get_settings()
         config = settings.benchmark_early_exit
-        if not config.enabled:
+        if (
+            not config.enabled
+            or self.early_exit_stage in {"prefill", "decode", "pd_search"}
+            or not (config.apply_to_fine_tune or config.apply_to_pso)
+        ):
             if self._auto_early_exit_controller:
                 self.early_exit_controller = None
                 self._auto_early_exit_controller = False
             return
-        if self.engine != "vllm":
+        if self.engine not in SUPPORTED_ENGINES:
             if self._auto_early_exit_controller:
                 self.early_exit_controller = None
                 self._auto_early_exit_controller = False
             logger.warning(
                 "Benchmark early exit is enabled but unsupported for engine '{}'; "
-                "only the vllm engine exposes the required metrics.",
+                "supported engines are vllm, multihost_infer and vllm_pd.",
                 self.engine,
             )
             return
-        reference = None
-        if hasattr(self.data_storage, "get_reference_performance_index"):
-            reference = self.data_storage.get_reference_performance_index()
+        try:
+            url, source = metrics_endpoint(self.engine, config.metrics_url, self.simulator, self.benchmark)
+            self._metrics_url = url
+        except (ValueError, TypeError):
+            url, source = None, None
+        if url is None:
+            self.early_exit_controller = None
+            self._auto_early_exit_controller = False
+            self._early_exit_metadata = {"fail_open_reason": "metrics_endpoint_unavailable"}
+            return
+        token = None
+        if self.engine == "vllm_pd":
+            from urllib.parse import urlsplit
+
+            proxy_url = getattr(self.simulator, "base_url", None)
+            if source == "derived_pd_proxy" or (
+                isinstance(proxy_url, str)
+                and urlsplit(url).netloc == urlsplit(proxy_url).netloc
+                and urlsplit(url).scheme == urlsplit(proxy_url).scheme
+            ):
+                token = getattr(self.simulator, "_early_exit_control_token", None) or os.environ.get(
+                    "OPTIX_PROXY_CONTROL_TOKEN"
+                )
         fitness_evaluator = self.early_exit_fitness_evaluator
         if fitness_evaluator is None:
             fitness_evaluator = PerformanceTuner(
@@ -234,10 +268,30 @@ class Scheduler:
                 success_rate_slo=settings.success_rate_slo,
                 generate_speed_target=settings.generate_speed_target,
             )
+        schema = "pd_proxy_v1" if self.engine == "vllm_pd" else "vllm_v1"
+        scope = reference_scope(
+            self.engine, self.simulator, self.benchmark, self.simulate_run_info, fitness_evaluator, schema
+        )
+        self.data_storage.reference_scope_id = scope
+        self._early_exit_metadata = {
+            "optimization_run_id": self.data_storage.optimization_run_id,
+            "reference_scope_id": scope,
+            "metrics_url": safe_metrics_url(url),
+            "metrics_url_source": source,
+            "metrics_schema_id": schema,
+        }
+        self._early_exit_metadata = {k: v for k, v in self._early_exit_metadata.items() if isinstance(v, str)}
+        reference = self.data_storage.get_reference_performance_index()
+        if isinstance(reference, PerformanceIndex):
+            self._early_exit_metadata["reference_case_id"] = reference.case_id
+        elif reference is None:
+            self._early_exit_metadata["fail_open_reason"] = "reference_unavailable"
         max_num_seqs = self._run_parameter_value("MAX_NUM_SEQS")
         max_concurrency = self._run_parameter_value(*CONCURRENCYS)
         sample_sink = self._record_metrics_sample if config.action == "report" else None
         if self.early_exit_controller is not None:
+            self.early_exit_controller.metrics_client.metrics_url = url
+            self.early_exit_controller.metrics_client.bearer_token = token
             self.early_exit_controller.reference = reference
             self.early_exit_controller.fitness_evaluator = fitness_evaluator
             update_context = getattr(self.early_exit_controller, "update_runtime_context", None)
@@ -247,7 +301,8 @@ class Scheduler:
         self.early_exit_controller = EarlyExitController(
             config=config,
             metrics_client=VllmMetricsClient(
-                metrics_url=config.metrics_url,
+                metrics_url=url,
+                bearer_token=token,
                 timeout_seconds=config.timeout_seconds,
             ),
             reference=reference,
@@ -258,9 +313,11 @@ class Scheduler:
         )
         self._auto_early_exit_controller = True
         logger.info(
-            "Benchmark early exit enabled for engine vllm; action={}, metrics_url={}, metrics_trace={}",
+            "Benchmark early exit enabled for engine {}; action={}, metrics_url={}, source={}, metrics_trace={}",
+            self.engine,
             config.action,
-            config.metrics_url,
+            safe_metrics_url(url),
+            source,
             "enabled" if sample_sink is not None else "disabled",
         )
 
@@ -302,6 +359,50 @@ class Scheduler:
         if self.early_exit_controller is not None:
             self.early_exit_controller.reset()
 
+    def _stop_early_exit_benchmark(self, decision):
+        """Stop the benchmark and confirm request drain without stopping the service."""
+        self.performance_index = decision.performance
+        self.performance_index.usable_as_best = False
+        self.performance_index.cancelled_by_early_exit = False
+        self.performance_index.fine_tune_disposition = "early_exit"
+        self.del_log = False
+        try:
+            notifier = getattr(self.simulator, "notify_benchmark_early_exit", None)
+            if callable(notifier):
+                try:
+                    self.performance_index.cancelled_by_early_exit = notifier() is True
+                except Exception as error:
+                    logger.warning("Cannot attribute Proxy cancellations to early exit: {}", type(error).__name__)
+            self.benchmark.stop(False)
+            process = getattr(self.benchmark, "process", None)
+            if process is not None and process.poll() is None:
+                raise RuntimeError("Benchmark process is still running after stop")
+            self.performance_index.benchmark_stop_status = "exited"
+            deadline = time.monotonic() + get_settings().benchmark_early_exit.request_drain_timeout_seconds
+            zeros = 0
+            while time.monotonic() < deadline:
+                try:
+                    snapshot = self.early_exit_controller.metrics_client.snapshot()
+                    empty = snapshot.running_requests == 0 and snapshot.waiting_requests == 0
+                except (MetricsUnavailableError, ValueError, TypeError):
+                    empty = False
+                zeros = zeros + 1 if empty else 0
+                if zeros >= 2:
+                    self.performance_index.request_drain_status = "drained"
+                    self._reset_early_exit_window()
+                    return
+                time.sleep(1)
+            raise TimeoutError("Service requests did not drain after benchmark early exit")
+        except Exception as error:
+            self._error_info = error
+            self._service_drain_failed = True
+            self.performance_index.request_drain_status = "unconfirmed"
+            self.performance_index.fine_tune_disposition = "failed"
+
+    def _assert_service_reusable(self):
+        if self._service_drain_failed:
+            raise RuntimeError("Previous benchmark cleanup was not confirmed; do not reuse this service")
+
     def _apply_early_exit_decision(self, decision):
         if self.early_exit_info is not None:
             return
@@ -333,7 +434,7 @@ class Scheduler:
         if self.early_exit_controller is None:
             return
         try:
-            if self.early_exit_disabled:
+            if self.early_exit_disabled or not self._early_exit_decisions_allowed:
                 observer = getattr(self.early_exit_controller, "observe", None)
                 if callable(observer):
                     observer(self.current_phase)
@@ -341,6 +442,7 @@ class Scheduler:
             else:
                 decision = self.early_exit_controller.check(self.current_phase)
         except MetricsUnavailableError as error:
+            self._early_exit_metadata["fail_open_reason"] = "metrics_unavailable"
             if not self._metrics_unavailable_warned:
                 logger.warning(
                     "Benchmark early exit is temporarily disabled because metrics are unavailable: {}",
@@ -367,6 +469,8 @@ class Scheduler:
         finalize: bool = True,
     ) -> PerformanceIndex:
         performance_index.case_id = self.current_case_id
+        for name, value in self._early_exit_metadata.items():
+            setattr(performance_index, name, value)
         if self.early_exit_controller is None or self.current_phase != EarlyExitPhase.EVALUATION:
             return performance_index
         if finalize:
@@ -690,6 +794,9 @@ class Scheduler:
         for attempt in range(self.retry_number):
             try:
                 self.run_simulate(params, params_field)
+                # Deployment can resolve topology/endpoints and create the PD
+                # Proxy control token. Refresh before collecting benchmark data.
+                self._configure_early_exit_controller()
                 time.sleep(1)
                 self._check_workflow_time()
                 logger.debug("starting benchmark subprocess")
@@ -730,6 +837,7 @@ class Scheduler:
         cleanup_error = None
         try:
             self.simulator.stop(del_log)
+            self._service_drain_failed = False
         except Exception as error:
             cleanup_error = error
         try:
@@ -1303,7 +1411,9 @@ class Scheduler:
             self.del_log = True
             self.performance_index = PerformanceIndex(case_id=self.current_case_id)
             self.early_exit_info = None
+            self._configure_early_exit_controller(fine_tune=True)
             try:
+                self._assert_service_reusable()
                 self.benchmark.stop()
                 if isinstance(self.benchmark, SupportsDataField):
                     self.benchmark.data_field = tuple(self.simulate_run_info)
@@ -1326,7 +1436,10 @@ class Scheduler:
                 if self.benchmark_run_count > 1:
                     self._apply_repeated_benchmark_runs(monitor_service=monitor_service)
                 else:
-                    self.performance_index = self.benchmark.get_performance_index()
+                    performance_index = self._attach_metrics_window_reference(self.benchmark.get_performance_index())
+                    self.performance_index = self._merge_report_only_early_exit(performance_index)
+            except EarlyExitTriggered as error:
+                self._stop_early_exit_benchmark(error.decision)
             except OptimizerError:
                 raise
             except Exception as e:
@@ -1379,6 +1492,7 @@ class Scheduler:
             self._configure_early_exit_controller()
             try:
                 # Stop any lingering benchmark process, then re-run it against the live simulator.
+                self._assert_service_reusable()
                 self.benchmark.stop()
                 # Update only the benchmark-side data field and command; the simulator is untouched.
                 if isinstance(self.benchmark, SupportsDataField):
@@ -1409,6 +1523,8 @@ class Scheduler:
                 else:
                     performance_index = self._attach_metrics_window_reference(self.benchmark.get_performance_index())
                     self.performance_index = self._merge_report_only_early_exit(performance_index)
+            except EarlyExitTriggered as error:
+                self._stop_early_exit_benchmark(error.decision)
             except OptimizerError:
                 raise
             except Exception as e:

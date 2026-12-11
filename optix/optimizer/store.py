@@ -22,6 +22,7 @@ from pathlib import Path
 from shutil import copymode
 from tempfile import NamedTemporaryFile
 from typing import Any, Optional
+from uuid import uuid4
 
 import numpy as np
 from loguru import logger
@@ -43,6 +44,46 @@ NUM_PROMPTS = "num_prompts"
 MAX_OUTPUT_LEN = "max_output_len"
 
 
+EARLY_EXIT_CSV_FIELDS = frozenset(
+    {
+        "early_exit",
+        "would_early_exit",
+        "early_exit_reason",
+        "early_exit_decision_elapsed_seconds",
+        "estimated_time_saved_seconds",
+        "estimated_time_saved_ratio",
+        "reference_scope_id",
+        "reference_case_id",
+        "reference_generate_speed",
+        "observed_generate_speed",
+        "reference_score",
+        "observed_score",
+        "metrics_url",
+        "metrics_url_source",
+        "metrics_schema_id",
+        "fail_open_reason",
+        "benchmark_stop_status",
+        "request_drain_status",
+        "cancelled_by_early_exit",
+        "fine_tune_disposition",
+        "metrics_window_generate_speed",
+        "metrics_window_time_to_first_token",
+        "metrics_window_time_per_output_token",
+        "metrics_window_success_rate",
+        "metrics_window_sample_count",
+        "warmup_end_elapsed_seconds",
+        "warmup_end_reason",
+        "warmup_sample_count",
+        "warmup_effective_target",
+        "warmup_load_threshold",
+        "warmup_running_requests",
+        "warmup_waiting_requests",
+        "warmup_load_ratio",
+        "warmup_forced",
+    }
+)
+
+
 class DataStorage:
     def __init__(
         self,
@@ -51,12 +92,15 @@ class DataStorage:
         benchmark=None,
     ):
         self.config = config
+        self._include_early_exit_columns = bool(get_settings().benchmark_early_exit.enabled)
         self.config.store_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
         self.save_file = self.config.store_dir.joinpath(f"data_storage_{RUN_TIME}.csv")
         self.metrics_save_file = self.config.store_dir.joinpath(f"metrics_samples_{RUN_TIME}.csv")
         self._case_counter = 0
         self.simulator = simulator
         self.benchmark = benchmark
+        self.optimization_run_id = uuid4().hex
+        self.reference_scope_id = None
 
     def next_case_id(self) -> str:
         self._case_counter += 1
@@ -145,7 +189,9 @@ class DataStorage:
 
         row = {}
         values = chain(
-            performance_index.model_dump().items(),
+            performance_index.model_dump(
+                exclude=None if self._include_early_exit_columns else EARLY_EXIT_CSV_FIELDS
+            ).items(),
             ((field.name, field.value) for field in params),
             kwargs.items(),
         )
@@ -164,17 +210,26 @@ class DataStorage:
             columns = [CSV_HEADER_FIELDS.get(column, column) for column in header] if header else list(row)
             if len(columns) != len(set(columns)):
                 raise ValueError(f"Ambiguous CSV header in {str(self.save_file.resolve())!r}: {header}")
-            new_columns = [column for column in row if column not in columns]
-            if new_columns:
-                old_rows = list(reader)
-            else:
-                # Append mode preserves prior rows; make the read-to-write transition explicit.
-                file.seek(0, os.SEEK_END)
-                writer = csv.writer(file)
-                if not header:
-                    writer.writerow([CSV_COLUMN_HEADERS.get(column, column) for column in columns])
-                writer.writerow([self._safe_sanitize_csv_value(row.get(column)) for column in columns])
-                return
+            schema_changed = bool(header) and (set(columns) & EARLY_EXIT_CSV_FIELDS) != (
+                set(row) & EARLY_EXIT_CSV_FIELDS
+            )
+            if not schema_changed:
+                new_columns = [column for column in row if column not in columns]
+                if new_columns:
+                    old_rows = list(reader)
+                else:
+                    # Append mode preserves prior rows; make the read-to-write transition explicit.
+                    file.seek(0, os.SEEK_END)
+                    writer = csv.writer(file)
+                    if not header:
+                        writer.writerow([CSV_COLUMN_HEADERS.get(column, column) for column in columns])
+                    writer.writerow([self._safe_sanitize_csv_value(row.get(column)) for column in columns])
+                    return
+        if schema_changed:
+            previous = self.save_file
+            self.save_file = previous.with_name(f"{previous.stem}_{uuid4().hex[:8]}.csv")
+            logger.info("Early-exit CSV columns differ; writing a new results file: {}", self.save_file)
+            return self.save(performance_index, params, **kwargs)
         self._extend_csv_header(header, old_rows, new_columns, row)
 
     def _extend_csv_header(self, header, old_rows, new_columns, row):
@@ -288,11 +343,42 @@ class DataStorage:
             return None
         if eligible_results.empty:
             return None
+        if self.reference_scope_id:
+            for key, value in (
+                ("optimization_run_id", self.optimization_run_id),
+                ("reference_scope_id", self.reference_scope_id),
+            ):
+                if key not in eligible_results.columns:
+                    return None
+                eligible_results = eligible_results[eligible_results[key] == value]
+            settings = get_settings()
+            for column, limit, active, lower in (
+                ("time_to_first_token", settings.ttft_slo, settings.ttft_penalty > 0, False),
+                ("time_per_output_token", settings.tpot_slo, settings.tpot_penalty > 0, False),
+                ("success_rate", settings.success_rate_slo, True, True),
+            ):
+                if not active:
+                    continue
+                if column not in eligible_results.columns:
+                    return None
+                values = eligible_results[column]
+                eligible_results = eligible_results[values >= limit if lower else values <= limit]
+                window_column = "metrics_window_" + column
+                if window_column not in eligible_results.columns:
+                    return None
+                values = eligible_results[window_column]
+                eligible_results = eligible_results[values >= limit if lower else values <= limit]
+            if "metrics_window_generate_speed" not in eligible_results.columns:
+                return None
+            eligible_results = eligible_results[eligible_results["metrics_window_generate_speed"] > 0]
+            if eligible_results.empty:
+                return None
         row = eligible_results.nsmallest(1, "fitness").iloc[0]
         generate_speed = self._optional_float(row.get("metrics_window_generate_speed"))
         if generate_speed is None or generate_speed <= 0:
             return None
         return PerformanceIndex(
+            case_id=row.get("case_id") if isinstance(row.get("case_id"), str) else None,
             generate_speed=generate_speed,
             time_to_first_token=self._optional_float(row.get("metrics_window_time_to_first_token")),
             time_per_output_token=self._optional_float(row.get("metrics_window_time_per_output_token")),

@@ -968,6 +968,18 @@ class PerformanceIndex(BaseModel):
     time_per_output_token: Optional[float] = None
     success_rate: Optional[float] = None
     throughput: Optional[float] = None
+    optimization_run_id: Optional[str] = None
+    reference_scope_id: Optional[str] = None
+    reference_case_id: Optional[str] = None
+    metrics_url: Optional[str] = None
+    metrics_url_source: Optional[str] = None
+    metrics_schema_id: Optional[str] = None
+    fail_open_reason: Optional[str] = None
+    benchmark_stop_status: Optional[str] = None
+    request_drain_status: Optional[str] = None
+    cancelled_by_early_exit: bool = False
+    fine_tune_disposition: Optional[str] = None
+
     input_token_throughput: Optional[float] = None
     early_exit: bool = Field(
         default=False,
@@ -1417,11 +1429,14 @@ class BenchmarkEarlyExitConfig(BaseModel):
     """
 
     enabled: bool = False
+    apply_to_pso: bool = True
+    apply_to_fine_tune: bool = False
+    request_drain_timeout_seconds: float = Field(default=60.0, gt=0)
     action: Literal["report", "terminate"] = Field(
         default="terminate",
         description="Whether to report or terminate when early exit is triggered",
     )
-    metrics_url: str = "http://127.0.0.1:8000/metrics"
+    metrics_url: str = ""
     # Internal policy defaults. Keep these fields on the model for backward
     # compatibility with existing config files, but users do not need to set
     # them in new configurations.

@@ -68,7 +68,12 @@ else
     PROXY_SCRIPT="${SCRIPTS_DIR}/load_balance_proxy_server_example.py"
 fi
 
-python3 ${PROXY_SCRIPT} \
+PROXY_RUNNER=()
+if [ "${OPTIX_PROXY_METRICS_ENABLED:-0}" = "1" ]; then
+    PROXY_RUNNER=("${SCRIPTS_DIR}/optix_proxy_runner.py")
+fi
+
+python3 "${PROXY_RUNNER[@]}" "${PROXY_SCRIPT}" \
     --host <%= vllm_pd.proxy.bind_ip %> \
     --port <%= vllm_pd.proxy.service_port %> \
     --prefiller-hosts <%= p_hosts %> \

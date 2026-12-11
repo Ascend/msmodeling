@@ -83,4 +83,9 @@ class PerformanceTuner:
 
     def minimum_algorithm(self, performance_index) -> float:
         """Minimize fitness value (cost) using complete benchmark metrics."""
+        if (
+            getattr(performance_index, "early_exit", False) is True
+            or getattr(performance_index, "usable_as_best", True) is False
+        ):
+            return inf
         return self.calculate_cost(performance_index, require_success_rate=True)

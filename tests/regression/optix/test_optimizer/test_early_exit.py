@@ -142,6 +142,60 @@ def test_vllm_metrics_client_parses_running_and_waiting_requests():
     assert snapshot.waiting_requests == 3
 
 
+def _finished_request_snapshot(timestamp, counts):
+    lines = [f"output {timestamp * 100}"]
+    for engine, reasons in enumerate(counts):
+        for reason, value in reasons.items():
+            lines.append(f'vllm:request_success_total{{engine="{engine}",finished_reason="{reason}"}} {value}')
+    # A separate failure family must not be added to classified failures again.
+    lines.append("vllm:request_failure_total 999")
+    return VllmMetricsClient(fetch_metrics=lambda: "\n".join(lines)).snapshot(timestamp=timestamp)
+
+
+@pytest.mark.parametrize("reason,successful", [("stop", True), ("length", True), ("error", False), ("abort", False)])
+def test_finished_reasons_classify_across_engines(reason, successful):
+    before = _finished_request_snapshot(0, [{"stop": 0, reason: 0}, {"stop": 0, reason: 0}])
+    after = _finished_request_snapshot(10, [{"stop": 2, reason: 3}, {"stop": 2, reason: 4}])
+
+    expected_successes = 7 if reason == "stop" else (11 if successful else 4)
+    assert after.completed_requests == expected_successes
+    assert after.failed_requests == (0 if successful else 7)
+    performance = after.performance_since(before)
+    assert performance.success_rate == pytest.approx(1.0 if successful else 4 / 11)
+    assert performance.generate_speed == 100
+
+
+@pytest.mark.parametrize("reason", ["repetition", "future_reason"])
+def test_unknown_finished_reason_only_invalidates_windows_with_changes(reason):
+    before = _finished_request_snapshot(0, [{"stop": 1, reason: 5}])
+    after = _finished_request_snapshot(10, [{"stop": 3, reason: 5}])
+    changed = _finished_request_snapshot(20, [{"stop": 5, reason: 6}])
+
+    assert after.performance_since(before).success_rate == 1
+    assert changed.performance_since(after).generate_speed is None
+
+
+def test_engine_counter_reset_is_not_hidden_by_other_engine_increase():
+    before = _finished_request_snapshot(0, [{"stop": 10}, {"stop": 10}])
+    after = _finished_request_snapshot(10, [{"stop": 1}, {"stop": 30}])
+
+    assert after.performance_since(before).generate_speed is None
+
+
+def test_request_series_change_invalidates_window():
+    before = _finished_request_snapshot(0, [{"stop": 1}])
+    after = _finished_request_snapshot(10, [{"stop": 3}, {"stop": 4}])
+
+    assert after.performance_since(before).generate_speed is None
+
+
+def test_legacy_failure_counter_reset_invalidates_window():
+    before = VllmMetricsSnapshot(timestamp=0, output_tokens=0, completed_requests=10, failed_requests=5)
+    after = VllmMetricsSnapshot(timestamp=10, output_tokens=100, completed_requests=20, failed_requests=1)
+
+    assert after.performance_since(before).generate_speed is None
+
+
 @pytest.mark.parametrize(
     ("method_name", "field_name"),
     [
@@ -422,3 +476,18 @@ def test_calibration_collects_samples_without_starting_warmup():
     assert len(samples) == 1
     assert samples[0].warmup_state == "not_applicable"
     assert controller.warmup_result is None
+
+
+def test_authenticated_metrics_disable_redirects():
+    from unittest.mock import MagicMock, patch
+
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = b"output_tokens_total 8"
+    with patch("optix.optimizer.early_exit.build_opener") as factory:
+        factory.return_value.open.return_value = response
+        client = VllmMetricsClient(metrics_url="http://proxy/metrics", bearer_token="test-only")
+        assert client._fetch_metrics() == "output_tokens_total 8"
+        request = factory.return_value.open.call_args.args[0]
+        assert request.get_header("Authorization") == "Bearer test-only"
+        handler = factory.call_args.args[0]
+        assert handler.redirect_request(None, None, 302, "", {}, "http://other/metrics") is None
