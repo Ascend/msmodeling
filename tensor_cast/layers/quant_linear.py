@@ -347,15 +347,18 @@ class QuantLinearBase(torch.nn.Module):
         if quant_scheme == QuantScheme.SYMMETRIC:
             max_abs = torch.maximum(torch.abs(min_val), torch.abs(max_val))
             scale = max_abs / q_max
+            scale = torch.where(scale == 0, 1.0, scale)  # Avoid division by zero
             offset = None
         elif quant_scheme == QuantScheme.ASYMMETRIC:
             assert self.dynamic_quant_dtype != DTYPE_FP8, "FP8 only supports symmetric quantization"
             scale = (max_val - min_val) / (q_max - q_min)
-            offset = q_min - min_val / scale
+            zero_scale = scale == 0
+            abs_max = torch.maximum(min_val.abs(), max_val.abs())
+            fallback = torch.where(abs_max == 0, 1.0, abs_max)
+            scale = torch.where(zero_scale, fallback, scale)  # Avoid division by zero
+            offset = torch.where(zero_scale, 0.0, q_min - min_val / scale)
         else:
             raise ValueError(f"Unknown scheme: {quant_scheme}")
-
-        scale = torch.where(scale == 0, 1.0, scale)  # Avoid division by zero
         if self.quant_config.quant_type == LinearQuantType.MXFP4:
             # OCP MXFP4 block scales use E8M0 (8-bit exponent, no mantissa).
             scale = scale.to(torch.float8_e8m0fnu)

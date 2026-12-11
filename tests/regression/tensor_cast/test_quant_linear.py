@@ -119,6 +119,89 @@ class TestQuantLinear(QuantLinearTestMixin, unittest.TestCase):
         # NOTE: we only check shapes
         self.assertEqual(dequantized_weight.shape, original_weight.shape)
 
+    def test_asymmetric_dynamic_quant_zero_and_constant_inputs_stay_finite(self):
+        """Asymmetric dynamic quantization must guard scale == 0 before dividing for offset."""
+        cfg = LinearQuantConfig(
+            quant_type=LinearQuantType.W8A8,
+            weight_scale=torch.tensor(1.0),
+            dynamic_quant_granularity=QuantGranularity.PER_TENSOR,
+            dynamic_quant_scheme=QuantScheme.ASYMMETRIC,
+        )
+        qlayer = QuantLinearBase(self.linear_layer_no_bias, cfg)
+
+        zero_in = torch.zeros(BATCH_SIZE, IN_FEATURES, dtype=MODEL_DTYPE, device=DEVICE)
+        zero_out = qlayer(zero_in)
+        self.assertTrue(torch.isfinite(zero_out).all())
+        self.assertTrue(torch.allclose(zero_out, torch.zeros_like(zero_out)))
+
+        const_in = torch.full((BATCH_SIZE, IN_FEATURES), 2.0, dtype=MODEL_DTYPE, device=DEVICE)
+        const_out = qlayer(const_in)
+        self.assertTrue(torch.isfinite(const_out).all())
+
+        # With unit weights, constant zero-span slices must preserve their values
+        # without overflowing offset (e.g. fp16 65504) or losing precision (bf16 0.125).
+        for dtype, value in ((torch.float16, 65504.0), (torch.bfloat16, 0.125), (torch.bfloat16, -0.125)):
+            with self.subTest(dtype=str(dtype), value=value):
+                eye_linear = torch.nn.Linear(4, 4, bias=False).to(DEVICE, dtype=dtype)
+                with torch.no_grad():
+                    eye_linear.weight.copy_(torch.eye(4, dtype=dtype, device=DEVICE))
+                unit_qlayer = QuantLinearBase(eye_linear, cfg)
+                unit_in = torch.full((2, 4), value, dtype=dtype, device=DEVICE)
+                unit_out = unit_qlayer(unit_in)
+                self.assertTrue(torch.isfinite(unit_out).all())
+                self.assertTrue(torch.equal(unit_out, unit_in))
+
+        # Per-sample granularity: constant and zero rows fall back cleanly while
+        # normal non-constant rows keep the standard asymmetric branch.
+        mixed_in = torch.tensor(
+            [
+                [0.125, 0.125, 0.125, 0.125],
+                [0.0, 0.0, 0.0, 0.0],
+                [-1.0, 0.0, 1.0, 2.0],
+            ],
+            dtype=torch.bfloat16,
+            device=DEVICE,
+        )
+        per_sample_scale, per_sample_offset = qlayer._calculate_dynamic_qparams(
+            mixed_in,
+            torch.int8,
+            QuantGranularity.PER_SAMPLE,
+            QuantScheme.ASYMMETRIC,
+        )
+        self.assertTrue(torch.isfinite(per_sample_scale).all())
+        self.assertTrue(torch.isfinite(per_sample_offset).all())
+        self.assertEqual(per_sample_scale[0].item(), 0.125)
+        self.assertEqual(per_sample_offset[0].item(), 0.0)
+        self.assertEqual(per_sample_scale[1].item(), 1.0)
+        self.assertEqual(per_sample_offset[1].item(), 0.0)
+        expected_normal_scale = (
+            torch.tensor(2.0, dtype=torch.bfloat16) - torch.tensor(-1.0, dtype=torch.bfloat16)
+        ) / 255.0
+        expected_normal_offset = -128.0 - torch.tensor(-1.0, dtype=torch.bfloat16) / expected_normal_scale
+        self.assertEqual(per_sample_scale[2].item(), expected_normal_scale.item())
+        self.assertEqual(per_sample_offset[2].item(), expected_normal_offset.item())
+
+        sym_cfg = LinearQuantConfig(
+            quant_type=LinearQuantType.W8A8,
+            weight_scale=torch.tensor(1.0),
+            dynamic_quant_granularity=QuantGranularity.PER_TENSOR,
+            dynamic_quant_scheme=QuantScheme.SYMMETRIC,
+        )
+        sym_layer = QuantLinearBase(self.linear_layer_no_bias, sym_cfg)
+        sym_zero_out = sym_layer(zero_in)
+        self.assertTrue(torch.isfinite(sym_zero_out).all())
+        self.assertTrue(torch.allclose(sym_zero_out, torch.zeros_like(sym_zero_out)))
+
+        invalid_cfg = LinearQuantConfig(
+            quant_type=LinearQuantType.W8A8,
+            weight_scale=torch.tensor(1.0),
+            dynamic_quant_granularity=QuantGranularity.PER_TENSOR,
+            dynamic_quant_scheme="invalid_scheme",
+        )
+        invalid_layer = QuantLinearBase(self.linear_layer_no_bias, invalid_cfg)
+        with self.assertRaises(ValueError):
+            invalid_layer(zero_in)
+
     def test_forward_pass_equivalence(self):
         """Tests the forward pass against a standard nn.Linear layer for various configs."""
         test_configs = [
