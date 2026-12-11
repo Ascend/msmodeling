@@ -76,6 +76,31 @@ def _is_structural_candidate_error(exc: BaseException) -> bool:
     return "split_sizes" in text or "vision_tp" in text
 
 
+def _is_compile_failure(exc: BaseException) -> bool:
+    """True when the exception chain contains a torch.compile backend failure.
+
+    Compile failures (e.g. ``BackendCompilerFailed`` on an invalid shape for
+    this TP/EP/MTP layout) are candidate-scoped: other candidates compiled
+    fine, so the search should skip the offender instead of aborting. The
+    chain is walked because the failure usually arrives wrapped by the
+    executor call site. Import lazily: torch may be unimported in light
+    test contexts.
+    """
+    try:
+        from torch._dynamo.exc import BackendCompilerFailed, TorchDynamoException
+    except ImportError:
+        return False
+
+    seen: set[int] = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, (BackendCompilerFailed, TorchDynamoException)):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class ParallelRunner:
     def __init__(
         self,
@@ -945,7 +970,7 @@ class ParallelRunner:
             )
 
             try:
-                return [r for r in results if r is not None]
+                collected = [r for r in results if r is not None]
             except BrokenProcessPool:
                 logger.error(
                     "A worker process crashed unexpectedly during execution. "
@@ -958,6 +983,19 @@ class ParallelRunner:
                 )
                 logger.error("Worker initializer: %s", self._worker_initializer)
                 raise
+
+            # Individual candidates may legitimately be skipped (undeployable
+            # layouts, per-candidate compile failures); surface the count so a
+            # silently thinned search is visible in the log.
+            skipped = len(configs) - len(collected)
+            if skipped:
+                logger.error(
+                    "%d of %d optimization candidates were skipped "
+                    "(failed or undeployable); see per-candidate warnings above.",
+                    skipped,
+                    len(configs),
+                )
+            return collected
 
     def _init_worker(self) -> None:
         """Initialize logging configuration for worker processes.
@@ -1064,14 +1102,30 @@ class ParallelRunner:
                 task_optimizer_data.speculative_method = None
                 task_optimizer_data.acceptance_length = None
 
+            resolved_disagg_mode = self.args.disagg if disagg_mode is None else disagg_mode
             # 2. Build one static-shape runner. Each shape is evaluated once and
             # then served from the latency table, so dynamic calibration only adds
             # expensive forwards for current large-model searches.
-            resolved_disagg_mode = self.args.disagg if disagg_mode is None else disagg_mode
-            model_runner, strategy = self._build_static_runner(user_input, resolved_disagg_mode)
+            # Build/compile-stage failures are candidate-scoped (the graph of this
+            # particular TP/EP/MTP layout, e.g. a BackendCompilerFailed shape
+            # error): skip the candidate instead of aborting the whole search,
+            # mirroring UndeployableCandidateError below. Execution-stage errors
+            # (strategy.run) stay outside this guard and keep propagating.
+            try:
+                model_runner, strategy = self._build_static_runner(user_input, resolved_disagg_mode)
+            except Exception as exc:
+                self._failed_candidates = getattr(self, "_failed_candidates", 0) + 1
+                logger.error(
+                    "Skipping failed candidate TP %d PP %d (%d failed so far): %s: %s",
+                    user_input.tp_size,
+                    getattr(user_input, "pp_size", 1),
+                    self._failed_candidates,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
             if model_runner is None or strategy is None:
                 return None
-
             # 3. get strategy result
             result = strategy.run(task_optimizer_data, self.args.batch_range)
 
@@ -1112,8 +1166,24 @@ class ParallelRunner:
             )
             return None
         except Exception as exc:
-            # ProcessPool cannot pickle many torch.compile exceptions (e.g. module
-            # objects inside BackendCompilerFailed). Re-raise a plain RuntimeError.
+            if _is_compile_failure(exc):
+                # Compile/graph failures can also surface lazily at execution time
+                # (per-batch-shape compilation inside strategy.run). They are
+                # candidate-scoped like build-stage ones: skip, don't abort.
+                self._failed_candidates = getattr(self, "_failed_candidates", 0) + 1
+                logger.error(
+                    "Skipping failed candidate TP %d PP %d (%d failed so far): %s: %s",
+                    user_input.tp_size,
+                    getattr(user_input, "pp_size", 1),
+                    self._failed_candidates,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+            # Environment/configuration errors (profile missing, stage
+            # inconsistency, ...) fail every candidate: keep propagating. Do NOT
+            # re-raise the raw exception: ProcessPool cannot pickle many
+            # torch.compile exceptions (module objects inside BackendCompilerFailed).
             raise RuntimeError(
                 f"Optimizer worker failed (TP={user_input.tp_size}): {type(exc).__name__}: {exc}"
             ) from None
