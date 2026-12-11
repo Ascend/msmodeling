@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pandas as pd
 import pytest
 
-from serving_cast.parallel_runner import ParallelRunner
+from serving_cast.parallel_runner import ParallelRunner, _is_compile_failure
 from serving_cast.service.optimizer_summary import OptimizerSummary
 from serving_cast.service.utils import LengthBin, LengthDistribution, OptimizerData, UnsupportedPPConfigurationError
 from tensor_cast.core.user_config import UserInputConfig
@@ -961,6 +961,146 @@ class TestTaskRunner(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 task_runner._submit_task(user_config, optimizer_data)
         self.assertIn("profile missing", str(ctx.exception))
+
+    def test_submit_task_skips_compile_failure_and_returns_none(self):
+        """A torch.compile BackendCompilerFailed inside _build_static_runner must
+        be skipped (return None, increment _failed_candidates), NOT propagated
+        as a RuntimeError — otherwise a single bad TP/EP/MTP layout aborts the
+        whole search and discards every other candidate's results.
+        """
+        from torch._dynamo.exc import BackendCompilerFailed
+
+        user_config = UserInputConfig.from_args(self.args)
+        optimizer_data = OptimizerData(
+            input_length=self.args.input_length,
+            output_length=self.args.output_length,
+            max_batched_tokens=self.args.max_batched_tokens,
+            num_devices=self.args.num_devices,
+        )
+        task_runner = ParallelRunner(self.args)
+
+        inner = RuntimeError("shape '[1, 6144, -1]' is invalid for input of size 65536")
+        with patch.object(
+            task_runner,
+            "_build_static_runner",
+            side_effect=BackendCompilerFailed("fake_backend", inner, None),
+        ):
+            result = task_runner._submit_task(user_config, optimizer_data)
+
+        self.assertIsNone(result)
+        self.assertEqual(getattr(task_runner, "_failed_candidates", 0), 1)
+
+    def test_submit_task_skips_lazy_compile_failure_inside_strategy_run(self):
+        """torch.compile can fail lazily during strategy.run (not during
+        _build_static_runner). Compile-chain exceptions there must also be
+        skipped, not escalated into the generic 'Optimizer worker failed'.
+        """
+        from torch._dynamo.exc import BackendCompilerFailed
+
+        user_config = UserInputConfig.from_args(self.args)
+        optimizer_data = OptimizerData(
+            input_length=self.args.input_length,
+            output_length=self.args.output_length,
+            max_batched_tokens=self.args.max_batched_tokens,
+            num_devices=self.args.num_devices,
+        )
+        task_runner = ParallelRunner(self.args)
+
+        class _RaisingStrategy:
+            def run(self, *args, **kwargs):
+                inner = RuntimeError("invalid shape in reshape")
+                raise BackendCompilerFailed("fake_backend", inner, None)
+
+        with patch(
+            "serving_cast.parallel_runner.ParallelRunner._build_static_runner",
+            return_value=(Mock(), _RaisingStrategy()),
+        ):
+            result = task_runner._submit_task(user_config, optimizer_data)
+
+        self.assertIsNone(result)
+        self.assertEqual(getattr(task_runner, "_failed_candidates", 0), 1)
+
+    def test_get_df_list_warns_when_candidates_are_skipped(self):
+        """When _submit_task returns None for some candidates (compile failures,
+        undeployable layouts), _get_df_list must surface the count via a
+        WARNING log so a silently-thinned search is visible.
+        """
+        args = SimpleArgs()
+        args.jobs = 4
+
+        # Use a deterministic in-memory executor so _get_df_list sees exactly
+        # the configured return values (no subprocess / pickling involved).
+        class _FixedExecutor:
+            def __init__(self, max_workers=None, initializer=None, mp_context=None):  # noqa: ARG002
+                self._return_values = [None, None, None]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def map(self, fn, *iterables, timeout=None, chunksize=1):  # noqa: ARG002
+                return iter(self._return_values)
+
+        task_runner = ParallelRunner(args, executor_class=_FixedExecutor)
+        with patch.object(task_runner, "_get_user_config", return_value=iter([Mock(), Mock(), Mock()])):
+            with self.assertLogs("serving_cast.parallel_runner", "WARNING") as cm:
+                result = task_runner._get_df_list(Mock())
+
+        self.assertEqual(result, [])
+        self.assertTrue(
+            any("3 of 3 optimization candidates were skipped" in msg for msg in cm.output),
+            f"expected skip-count warning, got: {cm.output}",
+        )
+
+
+# ── _is_compile_failure unit tests ────────────────────────────────────────
+
+
+def test_is_compile_failure_returns_false_for_plain_runtime_error():
+    assert _is_compile_failure(RuntimeError("some error")) is False
+    assert _is_compile_failure(ValueError("bad value")) is False
+
+
+def test_is_compile_failure_returns_true_for_backend_compiler_failed():
+    from torch._dynamo.exc import BackendCompilerFailed
+
+    exc = BackendCompilerFailed("backend", RuntimeError("shape error"), None)
+    assert _is_compile_failure(exc) is True
+
+
+def test_is_compile_failure_walks_cause_chain():
+    from torch._dynamo.exc import BackendCompilerFailed
+
+    inner = RuntimeError("shape invalid")
+    outer = BackendCompilerFailed("backend", inner, None)
+    wrapped = RuntimeError("executor rewrap")
+    wrapped.__cause__ = outer
+    assert _is_compile_failure(wrapped) is True
+
+
+def test_is_compile_failure_walks_context_chain():
+    from torch._dynamo.exc import TorchDynamoException
+
+    inner = TorchDynamoException("graph compile failed")
+    try:
+        try:
+            raise inner
+        except TorchDynamoException:
+            raise RuntimeError("wrapped in handling")
+    except RuntimeError as outer:
+        assert _is_compile_failure(outer) is True
+
+
+def test_is_compile_failure_returns_false_for_unrelated_chain():
+    try:
+        try:
+            raise ValueError("profile missing")
+        except ValueError as inner:
+            raise RuntimeError("execution failed") from inner
+    except RuntimeError as outer:
+        assert _is_compile_failure(outer) is False
 
 
 class TestParallelRunnerPDMode(unittest.TestCase):
