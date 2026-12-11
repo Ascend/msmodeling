@@ -34,7 +34,7 @@ from typing import List, Optional
 
 import torch
 
-from ...utils import performance_dtype, register_tensor_cast_op
+from ...utils import DTYPE_FP4, performance_dtype, register_tensor_cast_op
 
 
 _FUSED_KERNEL_OPS_REGISTERED = False
@@ -78,6 +78,7 @@ def install_k3_fused_kernel_ops() -> None:
         rank: int,
         rank_group: List[int],
         out_dtype: Optional[torch.dtype] = None,
+        act_dtype: Optional[torch.dtype] = None,
     ) -> torch.Tensor:
         if not w1 or len(w1) != len(w2):
             raise ValueError("mega_moe requires equally sized expert weight lists")
@@ -108,23 +109,42 @@ def install_k3_fused_kernel_ops() -> None:
         w2_scale = op_invoke_info.args[6]
         rank = op_invoke_info.args[7] if len(op_invoke_info.args) > 7 else 0
         rank_group = op_invoke_info.args[8] if len(op_invoke_info.args) > 8 else None
+        act_dtype = op_invoke_info.args[10] if len(op_invoke_info.args) > 10 else None
 
         num_tokens = hidden_states.size(0)
         hidden = hidden_states.size(1) if hidden_states.dim() > 1 else 0
         top_k = topk_ids.size(-1) if topk_ids.dim() > 1 else 1
         m_total = num_tokens * top_k
 
-        # Two priced expert formats (see fused_moe_forward_fused):
-        #   - MXFP4 (A5 W4A8_MXFP production): int4 payload carrier, MXFP8
-        #     (E4M3) activations -> FP8 MMA via performance_dtype.
+        # Three priced expert formats, keyed by the ACTIVATION dtype the
+        # kernel consumes (mirroring _LINEAR_QUANT_MMA_FORMATS and
+        # _mx_linear_properties_helper, which bill on the activation dtype —
+        # the W4A4_MXFP and W4A8_MXFP weight carriers are both DTYPE_FP4 and
+        # cannot be told apart from w1 alone):
+        #   - W4A8_MXFP (A5 production): E4M3 activations -> FP8 MMA via
+        #     performance_dtype.
+        #   - W4A4_MXFP: DTYPE_FP4 activations -> native FP4 MMA.
         #   - W4A8 (A3-class): two int4 payloads packed per int8 element,
         #     INT8 activations -> INT8 MMA on the LOGICAL (unpacked) dims;
         #     HBM bytes keep using the packed storage elements.
-        w1_dtype = w1[0].dtype if w1 else None
-        if w1_dtype in (torch.int8, torch.uint8):
+        # act_dtype is absent for direct/legacy callers: keep the
+        # PRE-act_dtype billing exactly (int8/uint8 weight carrier -> W4A8,
+        # everything else — including DTYPE_FP4 carriers — -> FP8), so old
+        # call sites see unchanged estimates. Native FP4 pricing requires
+        # the explicit act_dtype.
+        if act_dtype is not None:
+            dispatch_key = act_dtype
+        else:
+            w1_dtype = w1[0].dtype if w1 else None
+            dispatch_key = torch.int8 if w1_dtype in (torch.int8, torch.uint8) else torch.float8_e4m3fn
+        if dispatch_key in (torch.int8, torch.uint8):
             peak_dtype = torch.int8
             dispatch_dtype = torch.int8
             pack_factor = 2
+        elif dispatch_key == DTYPE_FP4:
+            peak_dtype = DTYPE_FP4
+            dispatch_dtype = DTYPE_FP4
+            pack_factor = 1
         else:
             peak_dtype = performance_dtype(torch.float8_e4m3fn)
             dispatch_dtype = torch.float8_e4m3fn
@@ -251,6 +271,7 @@ def fused_moe_forward_fused(
     w1, w1_scale, w2, w2_scale = getattr(fused_moe, "_k3_mega_moe_weights", (None,) * 4)
     if w1 is None:
         w1, w1_scale, w2, w2_scale = [], [], [], []
+        seen_acts = set()
         for expert in experts:
             # KimiBlockSparseMLP names its projections w1/w3/w2; generic
             # MoE experts use gate_proj/up_proj/down_proj. Accept both.
@@ -267,25 +288,50 @@ def fused_moe_forward_fused(
                 raise RuntimeError("mega_moe fused mode requires gate/up/down projections per expert")
             if not hasattr(gate, "qweight"):
                 raise RuntimeError("mega_moe fused mode requires quantized (MXFP4) expert weights")
-            # Two expert weight formats are priced (see the estimator);
-            # MXFP8 (FP8 payload weights) matches neither kernel's shape
-            # and is rejected rather than served mismatched timings.
+            # Expert weight formats priced by the estimator, keyed by the
+            # activation dtype the kernel consumes (W4A4_MXFP -> DTYPE_FP4
+            # activations -> native FP4 MMA; W4A8_MXFP, the production A5
+            # package -> E4M3 activations -> FP8 MMA; packed-int8 W4A8
+            # (A3-class) -> INT8 MMA). MXFP8 (FP8 payload weights) matches
+            # neither kernel's shape and is rejected rather than served
+            # mismatched timings.
             from ...core.quantization.datatypes import LinearQuantType
+            from ...quantize_utils import quant_type_to_dynamic_quant_dtype
 
-            allowed_quant_types = (LinearQuantType.MXFP4, LinearQuantType.W4A8)
+            allowed_quant_types = (
+                LinearQuantType.MXFP4,
+                LinearQuantType.W4A8_MXFP,
+                LinearQuantType.W4A8,
+            )
             if any(
                 getattr(getattr(proj, "quant_config", None), "quant_type", None) not in allowed_quant_types
                 for proj in (gate, up, down)
             ):
                 raise ValueError(
-                    "mega_moe fused mode requires MXFP4 or W4A8 expert "
-                    "projections; quantize the experts accordingly or run "
-                    "without --compilation-config enable_dispatch_ffn_combine"
+                    "mega_moe fused mode requires MXFP4, W4A8_MXFP or W4A8 "
+                    "expert projections; quantize the experts accordingly or "
+                    "run without --compilation-config enable_dispatch_ffn_combine"
                 )
             if gate.qweight.shape != up.qweight.shape:
                 raise RuntimeError(
                     f"mega_moe gate/up qweight shape mismatch: {tuple(gate.qweight.shape)} vs {tuple(up.qweight.shape)}"
                 )
+            # The fused kernel consumes ONE activation format: all local
+            # experts and all of gate/up/down must share the same quant
+            # action. Mixing e.g. MXFP4 (FP4 MMA) with W4A8_MXFP (FP8 MMA)
+            # passes the shape checks above (identical int4 carriers/scale
+            # layouts) but would bill the whole op on the first expert's
+            # format — reject it explicitly (review).
+            proj_acts = {
+                quant_type_to_dynamic_quant_dtype(getattr(proj, "quant_config", None).quant_type)
+                for proj in (gate, up, down)
+            }
+            if len(proj_acts) != 1:
+                raise ValueError(
+                    "mega_moe fused mode requires a uniform quant action per "
+                    f"expert (gate/up/down); found mixed: {sorted(str(a) for a in proj_acts)}"
+                )
+            seen_acts.add(proj_acts.pop())
             # qweight is (..., out, in); mega_moe gate_up is (..., K, 2N).
             # Build a shape-only placeholder covering BOTH halves (the
             # estimator only consumes numel/shape, and int4 carriers cannot
@@ -312,6 +358,13 @@ def fused_moe_forward_fused(
             w1_scale.append(torch.empty(w1s_shape, dtype=gate.weight_scale.dtype, device=gate.weight_scale.device))
             w2.append(down.qweight)
             w2_scale.append(down.weight_scale)
+            if getattr(fused_moe, "_k3_mega_moe_act_dtype", None) is None:
+                fused_moe._k3_mega_moe_act_dtype = quant_type_to_dynamic_quant_dtype(gate.quant_config.quant_type)
+        if len(seen_acts) != 1:
+            raise ValueError(
+                "mega_moe fused mode requires one uniform expert quant action "
+                f"across all local experts; found mixed: {sorted(str(a) for a in seen_acts)}"
+            )
         fused_moe._k3_mega_moe_weights = (w1, w1_scale, w2, w2_scale)
 
     ep_group = getattr(fused_moe, "ep_group", None)
@@ -328,4 +381,5 @@ def fused_moe_forward_fused(
         rank,
         rank_group,
         expert_hidden.dtype,
+        getattr(fused_moe, "_k3_mega_moe_act_dtype", None),
     )

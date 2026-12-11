@@ -36,7 +36,7 @@ from tensor_cast.transformers.builtin_model.kimi_k3_fused_kernels import (
     install_k3_fused_kernel_ops,
     pin_k3_fused_moe_mode,
 )
-from tensor_cast.utils import performance_dtype
+from tensor_cast.utils import DTYPE_FP4, performance_dtype
 
 _K_LATENT, _N_FFN, _K_GROUPS = 3584, 3072, 112
 # mega_moe only exists after install_k3_fused_kernel_ops() (autouse fixture);
@@ -57,8 +57,14 @@ def _register_ops():
     yield
 
 
-def _mega_moe_case(num_tokens=960, top_k=16, num_experts=2, rank=0, rank_group=(0,)):
-    """Meta-tensor setup for the mega_moe estimator tests (MXFP4 experts)."""
+def _mega_moe_case(num_tokens=960, top_k=16, num_experts=2, rank=0, rank_group=(0,), act_dtype=torch.float8_e4m3fn):
+    """Meta-tensor setup for the mega_moe estimator tests (MXFP4-weight experts).
+
+    ``act_dtype`` is the activation dtype the fused kernel consumes:
+    E4M3 (W4A8_MXFP, the production A5 package) by default, DTYPE_FP4 for
+    W4A4_MXFP, torch.int8 for W4A8. Passing ``act_dtype=None`` exercises the
+    weight-carrier fallback heuristic.
+    """
     hidden = torch.empty((num_tokens, _K_LATENT), dtype=torch.bfloat16, device="meta")
     topk_ids = torch.empty((num_tokens, top_k), dtype=torch.int64, device="meta")
     topk_weights = torch.empty((num_tokens, top_k), dtype=torch.float32, device="meta")
@@ -73,7 +79,7 @@ def _mega_moe_case(num_tokens=960, top_k=16, num_experts=2, rank=0, rank_group=(
     out = torch.empty(hidden.shape, dtype=torch.bfloat16, device="meta")
     info = OpInvokeInfo(
         torch.ops.tensor_cast.mega_moe.default,
-        (hidden, topk_ids, topk_weights, w1, w1_scale, w2, w2_scale, rank, list(rank_group), torch.bfloat16),
+        (hidden, topk_ids, topk_weights, w1, w1_scale, w2, w2_scale, rank, list(rank_group), torch.bfloat16, act_dtype),
         {},
         out,
     )
@@ -148,6 +154,57 @@ def test_mega_moe_estimator_scales_compute_by_efficiency():
             r.statistics["compute_time_s"] > r.statistics["memory_access_time_s"]
         )
     assert r_base.statistics["is_compute_bound"] is True
+
+
+def test_mega_moe_estimator_prices_w4a4_mxfp_with_native_fp4_mma():
+    """W4A4_MXFP (DTYPE_FP4 activations) bills NATIVE FP4 MMA — the same
+    activation-dtype keying as _LINEAR_QUANT_MMA_FORMATS and the non-fused
+    _mx_linear_properties_helper (review: W4A4_MXFP and W4A8_MXFP share the
+    DTYPE_FP4 weight carrier and must not collapse into one FP8 branch).
+    """
+    device = A5.A950_486T_128G
+    fp8_case = _mega_moe_case(act_dtype=torch.float8_e4m3fn)  # W4A8_MXFP (production)
+    fp4_case = _mega_moe_case(act_dtype=DTYPE_FP4)  # W4A4_MXFP
+
+    r_fp8 = _mega_moe_estimator()(fp8_case.info, device)
+    r_fp4 = _mega_moe_estimator()(fp4_case.info, device)
+
+    expected_mma = 960 * 16 * (3584 * 6144 + 3584 * 3072) * 2
+    assert r_fp4.statistics["mma_ops"] == expected_mma
+    # A5: the int4 MMA peak is 2x the FP8 peak, so only the MMA part of the
+    # compute envelope halves; memory and launch envelopes are unchanged.
+    fp4_peak = device.mma_ops[DTYPE_FP4]
+    fp8_peak = device.mma_ops[performance_dtype(torch.float8_e4m3fn)]
+    assert fp4_peak == 2 * fp8_peak
+    gp_peak = device.gp_ops[torch.float32]
+    situ = (960 * 16) * _N_FFN * 18 / (gp_peak * device.compute_efficiency)
+    assert r_fp4.statistics["compute_time_s"] == pytest.approx(
+        expected_mma / (fp4_peak * device.compute_efficiency) + situ
+    )
+    assert r_fp4.statistics["memory_access_time_s"] == pytest.approx(r_fp8.statistics["memory_access_time_s"])
+    assert r_fp4.statistics["static_cost_time_s"] == r_fp8.statistics["static_cost_time_s"]
+    assert r_fp4.statistics["compute_time_s"] < r_fp8.statistics["compute_time_s"]
+
+
+def test_mega_moe_estimator_legacy_fallback_keeps_fp8_billing():
+    """Direct calls WITHOUT act_dtype keep the pre-act_dtype billing: an
+    int4 weight carrier must bill FP8 MMA (not native FP4), so legacy call
+    sites see unchanged estimates (review: the fallback must not silently
+    re-key DTYPE_FP4 carriers onto the FP4 branch).
+    """
+    device = A5.A950_486T_128G
+    explicit = _mega_moe_case(act_dtype=torch.float8_e4m3fn)
+    legacy = _mega_moe_case(act_dtype=None)  # int4 weight carrier, no act_dtype
+    fp4 = _mega_moe_case(act_dtype=DTYPE_FP4)
+
+    r_explicit = _mega_moe_estimator()(explicit.info, device)
+    r_legacy = _mega_moe_estimator()(legacy.info, device)
+    r_fp4 = _mega_moe_estimator()(fp4.info, device)
+
+    assert r_legacy.statistics["compute_time_s"] == pytest.approx(r_explicit.statistics["compute_time_s"])
+    # ... and it is NOT the native-FP4 envelope (whose MMA part halves).
+    assert r_fp4.statistics["compute_time_s"] < r_legacy.statistics["compute_time_s"]
+    assert r_legacy.statistics["memory_access_time_s"] == pytest.approx(r_fp4.statistics["memory_access_time_s"])
 
 
 def test_mega_moe_meta_shape_and_validation():
@@ -421,11 +478,53 @@ def test_fused_moe_forward_fused_covers_gate_and_up_weights():
     assert out.shape == (6, k_latent)
     assert len(w4a8_moe._k3_mega_moe_weights[0]) == 1  # one local expert, views cached
 
+    # W4A8_MXFP (the production A5 package: MXFP4 weights + MXFP8 E4M3
+    # activations) is admitted — the guard must accept it alongside MXFP4.
+    w4a8_mxfp_moe = _moe_of(
+        {"gate_proj": (n_ffn, k_latent), "up_proj": (n_ffn, k_latent), "down_proj": (k_latent, n_ffn)},
+        quant_type=LinearQuantType.W4A8_MXFP,
+    )
+    out = fused_moe_forward_fused(w4a8_mxfp_moe, hidden, ids, weights)
+    assert out.shape == (6, k_latent)
+
+    # Mixed quant actions must be rejected instead of billing the whole op
+    # on the first expert's format (review): MXFP4 and W4A8_MXFP share the
+    # int4 weight carrier and MX scale layout, so only the act-dtype check
+    # can catch the mix — across experts AND within one expert's
+    # gate/up/down.
+    mixed_experts_moe = SimpleNamespace(
+        experts=SimpleNamespace(
+            experts=[
+                SimpleNamespace(
+                    gate_proj=_make_proj(n_ffn, k_latent),
+                    up_proj=_make_proj(n_ffn, k_latent),
+                    down_proj=_make_proj(k_latent, n_ffn),
+                ),
+                SimpleNamespace(
+                    gate_proj=_make_proj(n_ffn, k_latent, LinearQuantType.W4A8_MXFP),
+                    up_proj=_make_proj(n_ffn, k_latent, LinearQuantType.W4A8_MXFP),
+                    down_proj=_make_proj(k_latent, n_ffn, LinearQuantType.W4A8_MXFP),
+                ),
+            ],
+            _is_module_list=True,
+        ),
+        ep_group=fused_moe.ep_group,
+    )
+    with pytest.raises(ValueError, match="uniform.*across all local experts"):
+        fused_moe_forward_fused(mixed_experts_moe, hidden, ids, weights)
+
+    mixed_proj_moe = _moe_of(
+        {"gate_proj": (n_ffn, k_latent), "up_proj": (n_ffn, k_latent), "down_proj": (k_latent, n_ffn)}
+    )
+    mixed_proj_moe.experts.experts[0].up_proj = _make_proj(n_ffn, k_latent, LinearQuantType.W4A8_MXFP)
+    with pytest.raises(ValueError, match="uniform quant action per expert"):
+        fused_moe_forward_fused(mixed_proj_moe, hidden, ids, weights)
+
     # MXFP8 (FP8 payload weights) is still rejected: its weight/MMA shape
     # matches neither the MXFP4 nor the W4A8 kernel this estimator prices.
     bad_moe = _moe_of(
         {"gate_proj": (n_ffn, k_latent), "up_proj": (n_ffn, k_latent), "down_proj": (k_latent, n_ffn)},
         quant_type=LinearQuantType.MXFP8,
     )
-    with pytest.raises(ValueError, match="MXFP4 or W4A8 expert projections"):
+    with pytest.raises(ValueError, match="MXFP4, W4A8_MXFP or W4A8"):
         fused_moe_forward_fused(bad_moe, hidden, ids, weights)
