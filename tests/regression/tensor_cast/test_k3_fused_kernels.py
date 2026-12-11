@@ -291,6 +291,66 @@ def test_fused_moe_instance_carries_pinned_mode():
     assert not hasattr(model2._children[0], "k3_fused_kernel_mode")
 
 
+def test_pin_prebuilds_mega_moe_weight_placeholders():
+    """A fused pin pre-builds the shape-only expert weight placeholders at
+    build time, so the forward (and any compiled replay of it) reuses the
+    cache and emits no placeholder aten.empty allocations into the traced
+    graph (issue #780: with 28 local experts per layer those allocations
+    were traced and billed as real memory writes — ~28% of a decode step).
+    """
+    from types import SimpleNamespace
+
+    from tensor_cast.transformers.builtin_model.kimi_k3_fused_kernels import (
+        fused_moe_forward_fused,
+    )
+
+    def _make_proj(out_f, in_f):
+        return SimpleNamespace(
+            qweight=torch.empty((out_f, in_f), dtype=torch.int4, device="meta"),
+            weight_scale=torch.empty((out_f, 112), dtype=torch.float8_e8m0fnu, device="meta"),
+            quant_config=SimpleNamespace(quant_type=LinearQuantType.MXFP4),
+        )
+
+    experts = [
+        SimpleNamespace(
+            gate_proj=_make_proj(3072, 3584),
+            up_proj=_make_proj(3072, 3584),
+            down_proj=_make_proj(3584, 3072),
+        )
+        for _ in range(2)
+    ]
+    moe = SimpleNamespace(
+        routed_expert_down_proj=object(),
+        experts=SimpleNamespace(experts=experts, _is_module_list=True),
+        ep_group=SimpleNamespace(rank=0, rank_group=[0], world_size=1),
+    )
+    pin_k3_fused_moe_mode(SimpleNamespace(modules=lambda: iter([moe])), "fused")
+
+    weights = moe._k3_mega_moe_weights
+    assert weights is not None
+    # gate_up (K, 2N) placeholder covering both halves, w2 passthrough.
+    assert weights[0][0].shape == (3584, 2 * 3072)
+    assert weights[2][0].shape == (3584, 3072)
+
+    hidden = torch.empty((6, 3584), dtype=torch.bfloat16, device="meta")
+    ids = torch.empty((6, 16), dtype=torch.int64, device="meta")
+    w = torch.empty((6, 16), dtype=torch.float32, device="meta")
+    out = fused_moe_forward_fused(moe, hidden, ids, w)
+    assert out.shape == (6, 3584)
+    # The forward reused the pre-built cache: no re-collection happened.
+    assert moe._k3_mega_moe_weights is weights
+
+    # An aten pin leaves the placeholders untouched (lazy fallback only).
+    moe2 = SimpleNamespace(
+        routed_expert_down_proj=object(),
+        experts=SimpleNamespace(experts=experts, _is_module_list=True),
+        ep_group=SimpleNamespace(rank=0, rank_group=[0], world_size=1),
+    )
+    pin_k3_fused_moe_mode(SimpleNamespace(modules=lambda: iter([moe2])), "aten")
+    assert not hasattr(moe2, "k3_fused_kernel_mode")
+    assert not hasattr(moe2, "_k3_mega_moe_weights")
+
+
 def test_mega_moe_ep_split_sizes_sum_to_routed_tokens():
     """all_to_all splits must sum to m_total; empty ranks stay 0 (no max(1,))."""
     assert _mega_moe_ep_split_sizes(10, 4) == [3, 3, 2, 2]

@@ -231,7 +231,8 @@ class TestKimiK3(unittest.TestCase):
             quantize_linear_action=expert_action,
             quantize_non_expert_linear_action=non_expert_action,
             enable_multistream=True,
-            enable_shared_expert_tp=True,
+            # enable_shared_expert_tp was removed by the shared/KDA local-TP
+            # support (39f9e586): shared experts follow the global TP layout.
             world_size=64,
             dp_size=4,
             tp_size=16,
@@ -270,6 +271,36 @@ class TestKimiK3(unittest.TestCase):
             "tensor_cast.mega_moe",
             table,
             "fused mode must record the MegaMoe fused op (issue #700)",
+        )
+        # issue #780: the shape-only expert weight placeholders are pre-built
+        # at build time, so the forward trace must not carry the per-expert
+        # aten.empty allocations (previously one per expert half per layer,
+        # billed as real memory writes).
+        #
+        # The call count is the LAST token of a table row, so anchor on the
+        # trailing integer instead of hard-coding time units or column order
+        # (review: _format_time switches s/ms/us/ns and the dump flags add
+        # columns, which silently turned the old unit-pinned regex into an
+        # always-true 0). The mega_moe row (asserted above) proves the row
+        # format is parseable; only then does a missing empty row mean zero
+        # calls — the table renders every aggregated op, no top-N filter.
+        import re
+
+        anchor = re.search(r"^ *tensor_cast\.mega_moe\S*.*\s(\d+) *$", table, re.M)
+        self.assertIsNotNone(
+            anchor,
+            "table row format check: the mega_moe row must expose a trailing # of Calls",
+        )
+        self.assertGreater(int(anchor.group(1)), 0)
+        empty_row = re.search(r"^ *aten\.empty\.memory_format\S*.*\s(\d+) *$", table, re.M)
+        empty_calls = int(empty_row.group(1)) if empty_row else 0
+        # Baseline after the fix: ~234 legitimate framework allocations; a
+        # placeholder leak would add ~600 (14 local experts x 2 x ~23 layers
+        # on this topology), so 300 separates the two with wide margins.
+        self.assertLess(
+            empty_calls,
+            300,
+            f"placeholder aten.empty allocations leaked into the fused forward trace ({empty_calls} calls)",
         )
 
     def test_kimi_k3_fused_kernel_mode_a3_w4a8_prefill(self):

@@ -243,11 +243,130 @@ def pin_k3_fused_moe_mode(model, mode: str) -> None:
     own fused operator (DFC for DeepSeek-style graphs, MegaMoe for K3).
     Latent-MoE instances are identified by the ``routed_expert_down_proj``
     attribute the K3 patch attaches; ``aten`` leaves them untouched.
+
+    For ``fused``, the shape-only expert weight placeholders are also
+    pre-built here so the per-layer first forward (and any compiled
+    replay of it) carries no placeholder ``aten.empty`` allocations
+    (issue #780: those used to be traced and billed as real memory
+    writes — with 28 local experts/layer they dominated ~28% of a
+    decode step).
     """
     if mode == "fused":
         for module in model.modules():
             if getattr(module, "routed_expert_down_proj", None) is not None:
                 module.k3_fused_kernel_mode = mode
+                experts_wrapper = getattr(module, "experts", None)
+                experts = experts_wrapper.experts if getattr(experts_wrapper, "_is_module_list", False) else None
+                if experts and getattr(module, "_k3_mega_moe_weights", None) is None:
+                    module._k3_mega_moe_weights = _collect_mega_moe_weights(module, experts)
+
+
+def _collect_mega_moe_weights(fused_moe, experts):
+    """Collect the per-local-expert fused weight entries once.
+
+    The gate/up halves are covered by shape-only placeholders (the
+    estimator just consumes numel/shape and int4 carriers cannot go
+    through aten transpose/cat); w2/w2_scale are passed through as-is.
+    Called at build time by :func:`pin_k3_fused_moe_mode` (issue #780:
+    building these inside the forward emitted one aten.empty per expert
+    half into the traced graph — billed as real memory writes, up to
+    ~28% of a decode step) and kept as a lazy fallback for direct
+    callers that never went through the pin.
+    """
+    from ...core.quantization.datatypes import LinearQuantType
+    from ...quantize_utils import quant_type_to_dynamic_quant_dtype
+
+    w1, w1_scale, w2, w2_scale = [], [], [], []
+    seen_acts = set()
+    for expert in experts:
+        # KimiBlockSparseMLP names its projections w1/w3/w2; generic
+        # MoE experts use gate_proj/up_proj/down_proj. Accept both.
+        gate = getattr(expert, "gate_proj", None)
+        if gate is None:
+            gate = getattr(expert, "w1", None)
+        up = getattr(expert, "up_proj", None)
+        if up is None:
+            up = getattr(expert, "w3", None)
+        down = getattr(expert, "down_proj", None)
+        if down is None:
+            down = getattr(expert, "w2", None)
+        if gate is None or up is None or down is None:
+            raise RuntimeError("mega_moe fused mode requires gate/up/down projections per expert")
+        if not hasattr(gate, "qweight"):
+            raise RuntimeError("mega_moe fused mode requires quantized (MXFP4) expert weights")
+        # Expert weight formats priced by the estimator, keyed by the
+        # activation dtype the kernel consumes (W4A4_MXFP -> DTYPE_FP4
+        # activations -> native FP4 MMA; W4A8_MXFP, the production A5
+        # package -> E4M3 activations -> FP8 MMA; packed-int8 W4A8
+        # (A3-class) -> INT8 MMA). MXFP8 (FP8 payload weights) matches
+        # neither kernel's shape and is rejected rather than served
+        # mismatched timings.
+        allowed_quant_types = (
+            LinearQuantType.MXFP4,
+            LinearQuantType.W4A8_MXFP,
+            LinearQuantType.W4A8,
+        )
+        if any(
+            getattr(getattr(proj, "quant_config", None), "quant_type", None) not in allowed_quant_types
+            for proj in (gate, up, down)
+        ):
+            raise ValueError(
+                "mega_moe fused mode requires MXFP4, W4A8_MXFP or W4A8 "
+                "expert projections; quantize the experts accordingly or run "
+                "without --compilation-config enable_dispatch_ffn_combine"
+            )
+        if gate.qweight.shape != up.qweight.shape:
+            raise RuntimeError(
+                f"mega_moe gate/up qweight shape mismatch: {tuple(gate.qweight.shape)} vs {tuple(up.qweight.shape)}"
+            )
+        # The fused kernel consumes ONE activation format: all local
+        # experts and all of gate/up/down must share the same quant
+        # action. Mixing e.g. MXFP4 (FP4 MMA) with W4A8_MXFP (FP8 MMA)
+        # passes the shape checks above (identical int4 carriers/scale
+        # layouts) but would bill the whole op on the first expert's
+        # format — reject it explicitly (review).
+        proj_acts = {
+            quant_type_to_dynamic_quant_dtype(getattr(proj, "quant_config", None).quant_type)
+            for proj in (gate, up, down)
+        }
+        if len(proj_acts) != 1:
+            raise ValueError(
+                "mega_moe fused mode requires a uniform quant action per "
+                f"expert (gate/up/down); found mixed: {sorted(str(a) for a in proj_acts)}"
+            )
+        seen_acts.add(proj_acts.pop())
+        # qweight is (..., out, in); mega_moe gate_up is (..., K, 2N).
+        # Build a shape-only placeholder covering BOTH halves; a
+        # gate-only half would halve w1 and mis-align the SiTU halves.
+        gate_shape = gate.qweight.shape  # (..., N, K)
+        w1_shape = gate_shape[:-2] + (gate_shape[-1], 2 * gate_shape[-2])  # (..., K, 2N)
+        w1.append(torch.empty(w1_shape, dtype=gate.qweight.dtype, device=gate.qweight.device))
+        if gate.weight_scale.shape != up.weight_scale.shape:
+            raise RuntimeError(
+                f"mega_moe gate/up weight_scale shape mismatch: "
+                f"{tuple(gate.weight_scale.shape)} vs {tuple(up.weight_scale.shape)}"
+            )
+        # Scale placeholder covering both halves: the out dim doubles
+        # for every layout (MX (N, K_group), W4A8 (N,) or scalar); real
+        # cat would trip dynamo fake-tensor handling for the scalar case.
+        scale_shape = tuple(gate.weight_scale.shape)
+        if len(scale_shape) >= 2:
+            w1s_shape = scale_shape[:-2] + (2 * scale_shape[-2], scale_shape[-1])
+        elif len(scale_shape) == 1:
+            w1s_shape = (2 * scale_shape[0],)
+        else:  # scalar per-tensor dynamic scale
+            w1s_shape = (2,)
+        w1_scale.append(torch.empty(w1s_shape, dtype=gate.weight_scale.dtype, device=gate.weight_scale.device))
+        w2.append(down.qweight)
+        w2_scale.append(down.weight_scale)
+        if getattr(fused_moe, "_k3_mega_moe_act_dtype", None) is None:
+            fused_moe._k3_mega_moe_act_dtype = quant_type_to_dynamic_quant_dtype(gate.quant_config.quant_type)
+    if len(seen_acts) != 1:
+        raise ValueError(
+            "mega_moe fused mode requires one uniform expert quant action "
+            f"across all local experts; found mixed: {sorted(str(a) for a in seen_acts)}"
+        )
+    return (w1, w1_scale, w2, w2_scale)
 
 
 def fused_moe_forward_fused(
@@ -258,114 +377,21 @@ def fused_moe_forward_fused(
 ) -> torch.Tensor:
     """Fused (mega_moe) replacement for the expert dispatch/combine core.
 
-    Collects per-local-expert quantized gate_up/down weights from the
-    TensorCastQuantLinear experts and invokes the single ``mega_moe`` op.
+    Invokes the single ``mega_moe`` op with the per-local-expert weight
+    entries. ``ModelRunner`` pre-builds those entries at build time via
+    :func:`pin_k3_fused_moe_mode`, so the forward (and any compiled
+    replay of it) contains no placeholder allocations; direct callers
+    that skipped the pin fall back to a lazy one-time collection.
     """
     experts_wrapper = getattr(fused_moe, "experts", None)
     experts = experts_wrapper.experts if getattr(experts_wrapper, "_is_module_list", False) else None
     if experts is None:
         raise RuntimeError("mega_moe fused mode requires module-list experts")
 
-    # The fused weight views only feed the estimator's shape/numel
-    # accounting; cache them so the gate/up concat is built once.
-    w1, w1_scale, w2, w2_scale = getattr(fused_moe, "_k3_mega_moe_weights", (None,) * 4)
-    if w1 is None:
-        w1, w1_scale, w2, w2_scale = [], [], [], []
-        seen_acts = set()
-        for expert in experts:
-            # KimiBlockSparseMLP names its projections w1/w3/w2; generic
-            # MoE experts use gate_proj/up_proj/down_proj. Accept both.
-            gate = getattr(expert, "gate_proj", None)
-            if gate is None:
-                gate = getattr(expert, "w1", None)
-            up = getattr(expert, "up_proj", None)
-            if up is None:
-                up = getattr(expert, "w3", None)
-            down = getattr(expert, "down_proj", None)
-            if down is None:
-                down = getattr(expert, "w2", None)
-            if gate is None or up is None or down is None:
-                raise RuntimeError("mega_moe fused mode requires gate/up/down projections per expert")
-            if not hasattr(gate, "qweight"):
-                raise RuntimeError("mega_moe fused mode requires quantized (MXFP4) expert weights")
-            # Expert weight formats priced by the estimator, keyed by the
-            # activation dtype the kernel consumes (W4A4_MXFP -> DTYPE_FP4
-            # activations -> native FP4 MMA; W4A8_MXFP, the production A5
-            # package -> E4M3 activations -> FP8 MMA; packed-int8 W4A8
-            # (A3-class) -> INT8 MMA). MXFP8 (FP8 payload weights) matches
-            # neither kernel's shape and is rejected rather than served
-            # mismatched timings.
-            from ...core.quantization.datatypes import LinearQuantType
-            from ...quantize_utils import quant_type_to_dynamic_quant_dtype
-
-            allowed_quant_types = (
-                LinearQuantType.MXFP4,
-                LinearQuantType.W4A8_MXFP,
-                LinearQuantType.W4A8,
-            )
-            if any(
-                getattr(getattr(proj, "quant_config", None), "quant_type", None) not in allowed_quant_types
-                for proj in (gate, up, down)
-            ):
-                raise ValueError(
-                    "mega_moe fused mode requires MXFP4, W4A8_MXFP or W4A8 "
-                    "expert projections; quantize the experts accordingly or "
-                    "run without --compilation-config enable_dispatch_ffn_combine"
-                )
-            if gate.qweight.shape != up.qweight.shape:
-                raise RuntimeError(
-                    f"mega_moe gate/up qweight shape mismatch: {tuple(gate.qweight.shape)} vs {tuple(up.qweight.shape)}"
-                )
-            # The fused kernel consumes ONE activation format: all local
-            # experts and all of gate/up/down must share the same quant
-            # action. Mixing e.g. MXFP4 (FP4 MMA) with W4A8_MXFP (FP8 MMA)
-            # passes the shape checks above (identical int4 carriers/scale
-            # layouts) but would bill the whole op on the first expert's
-            # format — reject it explicitly (review).
-            proj_acts = {
-                quant_type_to_dynamic_quant_dtype(getattr(proj, "quant_config", None).quant_type)
-                for proj in (gate, up, down)
-            }
-            if len(proj_acts) != 1:
-                raise ValueError(
-                    "mega_moe fused mode requires a uniform quant action per "
-                    f"expert (gate/up/down); found mixed: {sorted(str(a) for a in proj_acts)}"
-                )
-            seen_acts.add(proj_acts.pop())
-            # qweight is (..., out, in); mega_moe gate_up is (..., K, 2N).
-            # Build a shape-only placeholder covering BOTH halves (the
-            # estimator only consumes numel/shape, and int4 carriers cannot
-            # go through aten transpose/cat); a gate-only half would halve
-            # w1 and mis-align the SiTU gate/up halves.
-            gate_shape = gate.qweight.shape  # (..., N, K)
-            w1_shape = gate_shape[:-2] + (gate_shape[-1], 2 * gate_shape[-2])  # (..., K, 2N)
-            w1.append(torch.empty(w1_shape, dtype=gate.qweight.dtype, device=gate.qweight.device))
-            if gate.weight_scale.shape != up.weight_scale.shape:
-                raise RuntimeError(
-                    f"mega_moe gate/up weight_scale shape mismatch: "
-                    f"{tuple(gate.weight_scale.shape)} vs {tuple(up.weight_scale.shape)}"
-                )
-            # Scale placeholder covering both halves: the out dim doubles
-            # for every layout (MX (N, K_group), W4A8 (N,) or scalar); real
-            # cat would trip dynamo fake-tensor handling for the scalar case.
-            scale_shape = tuple(gate.weight_scale.shape)
-            if len(scale_shape) >= 2:
-                w1s_shape = scale_shape[:-2] + (2 * scale_shape[-2], scale_shape[-1])
-            elif len(scale_shape) == 1:
-                w1s_shape = (2 * scale_shape[0],)
-            else:  # scalar per-tensor dynamic scale
-                w1s_shape = (2,)
-            w1_scale.append(torch.empty(w1s_shape, dtype=gate.weight_scale.dtype, device=gate.weight_scale.device))
-            w2.append(down.qweight)
-            w2_scale.append(down.weight_scale)
-            if getattr(fused_moe, "_k3_mega_moe_act_dtype", None) is None:
-                fused_moe._k3_mega_moe_act_dtype = quant_type_to_dynamic_quant_dtype(gate.quant_config.quant_type)
-        if len(seen_acts) != 1:
-            raise ValueError(
-                "mega_moe fused mode requires one uniform expert quant action "
-                f"across all local experts; found mixed: {sorted(str(a) for a in seen_acts)}"
-            )
-        fused_moe._k3_mega_moe_weights = (w1, w1_scale, w2, w2_scale)
+    weights = getattr(fused_moe, "_k3_mega_moe_weights", None)
+    if weights is None:
+        weights = fused_moe._k3_mega_moe_weights = _collect_mega_moe_weights(fused_moe, experts)
+    w1, w1_scale, w2, w2_scale = weights
 
     ep_group = getattr(fused_moe, "ep_group", None)
     rank = getattr(ep_group, "rank", 0)
