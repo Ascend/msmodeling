@@ -212,6 +212,13 @@ class UserInputConfig:
     """Actual software stack for selecting a multi-stack calibration profile; a single-stack profile auto-selects."""
     op_efficiency_profile: Optional[str] = None
     export_op_efficiency: Optional[str] = None
+    op_efficiency_match: str = "invocation"
+
+    @property
+    def capture_op_efficiency_invocations(self) -> bool:
+        return self.export_op_efficiency is not None or (
+            self.op_efficiency_profile is not None and self.op_efficiency_match == "invocation"
+        )
 
     def __post_init__(self):
         self._normalize_model_source()
@@ -219,10 +226,16 @@ class UserInputConfig:
         self._validate_vision_parallelism()
         self._validate_language_model_only()
         self._normalize_performance_model()
-        if self.op_efficiency_profile is not None or self.export_op_efficiency is not None:
+        if (
+            self.op_efficiency_profile is not None
+            or self.export_op_efficiency is not None
+            or self.op_efficiency_match == "operator"
+        ):
             from ..performance_model.op_efficiency_workbook import validate_workbook_options
 
-            validate_workbook_options(self.op_efficiency_profile, self.export_op_efficiency, self.performance_model)
+            validate_workbook_options(
+                self.op_efficiency_profile, self.export_op_efficiency, self.performance_model, self.op_efficiency_match
+            )
         self._normalize_word_embedding_tp()
         self._validate_pipeline_parallelism()
         self._normalize_draft_method()

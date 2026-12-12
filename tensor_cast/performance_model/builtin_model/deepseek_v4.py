@@ -683,12 +683,12 @@ def _(
     return properties
 
 
-@register_op_estimator(torch.ops.tensor_cast.compressor.default, None)
-@register_op_estimator(torch.ops.tensor_cast.sparse_attn_sharedkv.default, None)
-def _estimate_v4_kv(info, device_profile):
+@register_op_estimator(torch.ops.tensor_cast.compressor.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.sparse_attn_sharedkv.default, None, supports_op_efficiency=True)
+def _estimate_v4_kv(info, device_profile, *, op_efficiency=None):
     if not is_hif8_op_from_info(info):
-        return _estimate_default(info, device_profile)
-    result = _estimate_hif8_kv(info, device_profile)
+        return _estimate_default(info, device_profile, op_efficiency=op_efficiency)
+    result = _estimate_hif8_kv(info, device_profile, op_efficiency=op_efficiency)
     result.statistics["kv_layout"] = "deepseek_v4_shared"
     if info.func == torch.ops.tensor_cast.compressor.default:
         result.statistics.update(compute_dtype="float32", hif8_mma_source="not_used_fp32_compute")

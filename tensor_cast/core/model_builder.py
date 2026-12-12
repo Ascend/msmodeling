@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 
 def _mark_op_efficiency_layers(model, user_input, layer_start=0):
-    if user_input.op_efficiency_profile is None and user_input.export_op_efficiency is None:
+    if not user_input.capture_op_efficiency_invocations:
         return
     from ..transformers.transformations import _resolve_target_decoder_layers
 

@@ -119,6 +119,8 @@ class ModelRunner:
     corresponding to one data-parallel partition ('dp_rank')
     """
 
+    default_runtime_observer: Callable[[Runtime], None] | None = None
+
     def __init__(self, user_input: UserInputConfig, *, defer_compile: bool = False):
         self.user_input = user_input
         self._compile_deferred = bool(defer_compile and user_input.do_compile and user_input.pp_size == 1)
@@ -388,7 +390,9 @@ class ModelRunner:
                 if profile_path is not None:
                     from ..performance_model.op_efficiency_workbook import load_op_efficiency_profile
 
-                    profile = load_op_efficiency_profile(profile_path, device_profile.name)
+                    profile = load_op_efficiency_profile(
+                        profile_path, device_profile.name, match=user_input.op_efficiency_match
+                    )
                 analytic_model = AnalyticPerformanceModel(
                     device_profile,
                     op_efficiency_profile=profile,
@@ -756,6 +760,8 @@ class ModelRunner:
         graph_weight_tensors: Optional[Iterable[Any]] = None,
         graph_cache_tensors: Optional[Iterable[Any]] = None,
     ) -> ModelRunnerMetrics:
+        if runtime_observer is None:
+            runtime_observer = self.default_runtime_observer
         if graph_provider is None:
             self._ensure_compiled()
         ModelRunner._validate_kv_offload_model(self)

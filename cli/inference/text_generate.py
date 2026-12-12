@@ -21,7 +21,7 @@ from dataclasses import replace
 from cli.logo import print_logo
 from cli.registry.argparse_adapter import build_argparser, parse_module_args
 from cli.registry.modules import get_spec
-from cli.registry.modules.text_generate import EXPORT_OP_EFFICIENCY, OP_EFFICIENCY_PROFILE
+from cli.registry.modules.text_generate import EXPORT_OP_EFFICIENCY, OP_EFFICIENCY_MATCH, OP_EFFICIENCY_PROFILE
 from cli.spec_cli import configure_std_logging
 from tensor_cast import config, device_profiles  # noqa: F401
 from tensor_cast.core.compilation_config import apply_compilation_config
@@ -37,7 +37,8 @@ from ..utils import (
 SUPPORTED_PERFORMANCE_MODELS = ["analytic", "calibrated", "profiling"]
 _TEXT_GENERATE_SPEC = get_spec("text_generate")
 _CLI_SPEC = replace(
-    _TEXT_GENERATE_SPEC, fields=[*_TEXT_GENERATE_SPEC.fields, OP_EFFICIENCY_PROFILE, EXPORT_OP_EFFICIENCY]
+    _TEXT_GENERATE_SPEC,
+    fields=[*_TEXT_GENERATE_SPEC.fields, OP_EFFICIENCY_PROFILE, EXPORT_OP_EFFICIENCY, OP_EFFICIENCY_MATCH],
 )
 
 
@@ -117,17 +118,32 @@ def align_decode_query_length(args, logger=None) -> None:
     args.query_length = decode_query_len
 
 
-def _run_with_op_efficiency(model_runner, generate_inputs_func, export_path):
+def _run_with_op_efficiency(model_runner, generate_inputs_func, *, profile_path, export_path):
+    from tensor_cast.performance_model.op_efficiency import OpEfficiencySummary
     from tensor_cast.performance_model.op_efficiency_workbook import OpEfficiencyReport
 
     analytic_model = next(pm for pm in model_runner.perf_models if pm.name == "analytic")
-    report = OpEfficiencyReport(analytic_model.device_profile.name)
-    model_runner.run_inference(generate_inputs_func=generate_inputs_func, runtime_observer=report.observe).print_info()
-    try:
-        report.export_xlsx(export_path)
-    except ValueError as exc:
-        sys.exit(str(exc))
-    logging.getLogger(__name__).info("Exported operator efficiency workbook to %s", export_path)
+    profile = analytic_model.op_efficiency_profile
+    summary = OpEfficiencySummary(profile) if profile is not None else None
+    report = OpEfficiencyReport(analytic_model.device_profile.name) if export_path is not None else None
+
+    def observe(runtime):
+        if report is not None:
+            report.observe(runtime)
+        if summary is not None:
+            summary.observe(runtime)
+
+    metrics = model_runner.run_inference(generate_inputs_func=generate_inputs_func, runtime_observer=observe)
+    metrics.print_info()
+
+    if summary is not None:
+        summary.print_info(profile_path)
+    if report is not None:
+        try:
+            report.export_xlsx(export_path)
+        except ValueError as exc:
+            sys.exit(str(exc))
+        logging.getLogger(__name__).info("Exported operator efficiency workbook to %s", export_path)
 
 
 def main():
@@ -180,10 +196,17 @@ def main():
     logger.info("Initializing ModelRunner")
     from template_engine.runner_bridge import create_runner, wrap_registered_runner
 
-    incompatible_reason = 'fusion_plugin' if args.fusion_plugin else ''
     workbook_enabled = args.op_efficiency_profile is not None or args.export_op_efficiency is not None
+    reasons = []
+    if args.fusion_plugin:
+        reasons.append("fusion_plugin")
     if workbook_enabled:
-        incompatible_reason = "op_efficiency_layer_boundaries"
+        reasons.append(
+            "op_efficiency_layer_boundaries"
+            if user_input.capture_op_efficiency_invocations
+            else "op_efficiency_profile"
+        )
+    incompatible_reason = ",".join(reasons)
     try:
         model_runner = create_runner(
             user_input,
@@ -202,11 +225,12 @@ def main():
     logger.info("ModelRunner initialization completed: %s", model_runner)
 
     logger.info("Running inference...")
-    if args.export_op_efficiency is not None:
+    if workbook_enabled:
         _run_with_op_efficiency(
             model_runner,
             generate_inputs,
-            args.export_op_efficiency,
+            profile_path=args.op_efficiency_profile,
+            export_path=args.export_op_efficiency,
         )
     else:
         model_runner.run_inference(generate_inputs_func=generate_inputs).print_info()

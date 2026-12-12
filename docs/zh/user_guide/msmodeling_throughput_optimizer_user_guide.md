@@ -607,6 +607,28 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
 - 在容量规划模式下，`--tp-sizes`、`--pp-sizes`、`--ep-sizes` 等参数仍用于搜索实例内的并行配置。
 - 容量规划模式下 `--device` 只取第一个设备；传入多个设备时会在日志中给出告警。
 
+### 2.6 使用 Excel 调整 Roofline 算子利用率
+
+以下命令在仓库根目录运行，使用默认的 `analytic` 和单一设备型号。支持 PD 混部和 PD 单阶段。这里用单阶段 Prefill（`--disagg --ttft-limit`）演示，单阶段 Decode 使用 `--disagg --tpot-limit`。
+
+**1. 导出基线。** 可直接搜索并导出最佳候选，终端会提示导出的并行配置和每副本批量。
+
+```bash
+python -m cli.inference.throughput_optimizer tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --num-devices 2 --tp-sizes 1 2 --batch-range 1 2 --input-length 16 --output-length 4 --disagg --ttft-limit 1000 --export-op-efficiency search-baseline.xlsx
+```
+
+若计划按调用导入，先将导出命令中的候选固定下来。以下按实测最优配置举例，将搜索范围改为 `--tp-sizes 1 --batch-range 2 2`。也可用相同配置的 `text_generate` [导出基线](msmodeling_tensor_cast_user_guide.md#导出和覆盖-roofline-算子利用率)，按调用导入要求两次运行的调用结构一致。
+
+**2. 回填新值。** 将基线另存为 `search-tuned.xlsx`，按 [TensorCast 填写规则](msmodeling_tensor_cast_user_guide.md#导出和覆盖-roofline-算子利用率)填写三种利用率的新值。按算子名导入时，每个完整算子名的同一利用率填一处即可。
+
+**3. 导入重算并查看结果。** 按算子名导入可继续搜索并行和并发，输出重算后最佳候选的一份 Excel。
+
+```bash
+python -m cli.inference.throughput_optimizer tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --num-devices 2 --tp-sizes 1 2 --batch-range 1 2 --input-length 16 --output-length 4 --disagg --ttft-limit 1000 --op-efficiency-profile search-tuned.xlsx --op-efficiency-match operator --export-op-efficiency search-result.xlsx
+```
+
+按调用导入时，使用与基线一致的固定配置，例如 `--tp-sizes 1 --batch-range 2 2`，并省略 `--op-efficiency-match operator`。只看终端时可省略 `--export-op-efficiency`。对照覆盖生效摘要及最优配置的吞吐量、时延和并发，结果工作簿保留默认值和覆盖值。多候选时，终端提示 `Exporting operator efficiency workbook for best configuration` 及对应配置，无可行候选时跳过导出。
+
 ## 3 结果说明
 
 命令执行成功后，终端会先打印输入配置和最优配置摘要，随后展示候选并行配置表。输出指标包括吞吐量、TTFT、TPOT、并发度，以及模式相关字段（如 QPS 或 PD 配比）。例如 2.1 PD 混部场景输出：

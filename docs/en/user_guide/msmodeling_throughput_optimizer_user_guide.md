@@ -605,6 +605,28 @@ Among these 7 covered candidate groups, the first-ranked configuration is as fol
 - In capacity planning mode, parameters such as `--tp-sizes`, `--pp-sizes`, and `--ep-sizes` are still used to search the parallelism configuration within an instance.
 - In capacity planning mode, `--device` takes only the first device. When you pass multiple devices, the tool logs a warning.
 
+### 2.6 Override Roofline Operator Efficiencies with Excel
+
+Run these commands from the repository root. The workbook feature uses the default `analytic` model and a single device profile. It supports aggregated deployment and single-phase disaggregated evaluation. The example uses Prefill (`--disagg --ttft-limit`). For Decode, use `--disagg --tpot-limit`.
+
+**1. Export a baseline.** You can search first and export the best candidate. The terminal identifies its parallel configuration and per-replica batch size.
+
+```bash
+python -m cli.inference.throughput_optimizer tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --num-devices 2 --tp-sizes 1 2 --batch-range 1 2 --input-length 16 --output-length 4 --disagg --ttft-limit 1000 --export-op-efficiency search-baseline.xlsx
+```
+
+For import by call, export with a fixed configuration first. For the best result in this example, replace the search ranges with `--tp-sizes 1 --batch-range 2 2`. You can also [export with text_generate](msmodeling_tensor_cast_user_guide.md#export-and-override-roofline-operator-efficiencies) if both runs have the same call structure.
+
+**2. Fill in overrides.** Save a copy as `search-tuned.xlsx` and use the [TensorCast editing rules](msmodeling_tensor_cast_user_guide.md#export-and-override-roofline-operator-efficiencies) to fill in the new efficiencies. For operator-name matching, fill each efficiency once per exact operator name.
+
+**3. Import, rerun, and inspect the results.** Operator-name matching allows you to keep searching parallel configurations and concurrency. The command exports one workbook for the best candidate after applying the overrides.
+
+```bash
+python -m cli.inference.throughput_optimizer tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --num-devices 2 --tp-sizes 1 2 --batch-range 1 2 --input-length 16 --output-length 4 --disagg --ttft-limit 1000 --op-efficiency-profile search-tuned.xlsx --op-efficiency-match operator --export-op-efficiency search-result.xlsx
+```
+
+For import by call, use the same fixed configuration as the baseline, for example `--tp-sizes 1 --batch-range 2 2`, and omit `--op-efficiency-match operator`. Omit `--export-op-efficiency` for terminal output only. Check the override summary and compare the best configuration's throughput, latency, and concurrency. The result workbook retains both default and override values. For a search, the terminal prints `Exporting operator efficiency workbook for best configuration` and identifies the configuration. Export is skipped if no candidate qualifies.
+
 ## 3 Result Information
 
 After the command runs successfully, the terminal first prints the input configuration and the best configuration summary, then displays the candidate parallel configuration table. The output metrics include throughput, TTFT, TPOT, concurrency, and mode-specific fields (such as QPS or PD ratio). For example, the following is the output of the 2.1 PD aggregation scenario:

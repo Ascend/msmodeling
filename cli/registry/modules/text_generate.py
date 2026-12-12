@@ -188,6 +188,15 @@ OP_EFFICIENCY_PROFILE = Param(
     cli_help="Import per-operator compute, HBM, and communication efficiencies from an .xlsx workbook. Requires analytic.",
 )
 
+OP_EFFICIENCY_MATCH = Param(
+    name="op-efficiency-match",
+    data_type="string",
+    default="invocation",
+    choices=["invocation", "operator"],
+    group="Debug",
+    cli_help="Match imported overrides by invocation (default) or exact operator name.",
+)
+
 EXPORT_OP_EFFICIENCY = Param(
     name="export-op-efficiency",
     data_type="string",

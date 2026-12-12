@@ -844,3 +844,23 @@ def dspark_adaptive_verification(params: dict[str, Any], provided: set[str]) -> 
     if not params.get("batch-range") and params.get("max-concurrency") is None:
         return "Adaptive verification requires --batch-range or --max-concurrency"
     return None
+
+
+def validate_op_efficiency_options(params: dict[str, Any], provided: set[str] | None = None) -> str | None:
+    source, target = params.get("op-efficiency-profile"), params.get("export-op-efficiency")
+    match = params.get("op-efficiency-match", "invocation")
+    if source is None and target is None and match == "invocation":
+        return None
+    from tensor_cast.performance_model.op_efficiency_workbook import validate_workbook_options
+
+    try:
+        validate_workbook_options(source, target, params.get("performance-model") or ["analytic"], match)
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    if params.get("target-qps") is not None or params.get("enable-optimize-prefill-decode-ratio"):
+        return "Operator efficiency workbooks require a fixed deployment, without capacity or PD-ratio search."
+    if params.get("disagg") and (params.get("ttft-limit") is None) == (params.get("tpot-limit") is None):
+        return "Operator efficiency workbooks with --disagg require one phase: --ttft-limit or --tpot-limit."
+    if isinstance(params.get("device"), list) and len(params["device"]) != 1:
+        return "Operator efficiency workbooks require a single --device."
+    return None

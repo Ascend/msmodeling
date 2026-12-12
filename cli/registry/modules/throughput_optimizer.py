@@ -20,9 +20,12 @@ Defines all throughput_optimizer CLI parameters including shared params (from sh
 and module-specific params.
 """
 
+from dataclasses import replace
+
 from cli.registry import shared as S
 from cli.registry import validators as V
 from cli.registry.datatypes import ModuleSpec, Param, ValidatorRef
+from cli.registry.modules.text_generate import EXPORT_OP_EFFICIENCY, OP_EFFICIENCY_MATCH, OP_EFFICIENCY_PROFILE
 from serving_cast.service.utils import check_positive_integer_and_string
 
 # ── throughput_optimizer-specific parameters ─────────────────────────
@@ -734,4 +737,11 @@ SPEC = ModuleSpec(
         HOST_MEMORY_AVAILABLE_GB,
         ENABLE_PREFILL_KV_OFFLOAD,
     ],
+)
+
+# Workbook paths are local CLI inputs.
+CLI_SPEC = replace(
+    SPEC,
+    fields=[*SPEC.fields, OP_EFFICIENCY_PROFILE, EXPORT_OP_EFFICIENCY, OP_EFFICIENCY_MATCH],
+    validators=[*SPEC.validators, ValidatorRef(name="opEfficiencyOptions", fn=V.validate_op_efficiency_options)],
 )

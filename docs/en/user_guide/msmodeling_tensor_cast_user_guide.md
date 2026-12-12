@@ -313,7 +313,7 @@ usage: text_generate.py [-h]
                         [--quantize-attention-action {DISABLED,INT8,FP8,HIF8}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
                         [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
-                        [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--tp-size TP_SIZE]
+                        [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--op-efficiency-match {invocation,operator}] [--tp-size TP_SIZE]
                         [--dp-size DP_SIZE] [--ep-size EP_SIZE] [--o-proj-tp-size O_PROJ_TP_SIZE]
                         [--o-proj-dp-size O_PROJ_DP_SIZE] [--mlp-tp-size MLP_TP_SIZE] [--mlp-dp-size MLP_DP_SIZE]
                         [--lmhead-tp-size LMHEAD_TP_SIZE] [--lmhead-dp-size LMHEAD_DP_SIZE]
@@ -372,6 +372,7 @@ The main parameters are as follows:
 | --num-hidden-layers-override         | Debugging Options | Optional | Overrides the number of hidden layers in the model. For debugging only.<br>1. Type: Int.<br>2. Value range: non-negative integer.<br>3. Default: 0. |
 | --op-efficiency-profile              | Debugging Options | Optional | Imports an existing `.xlsx` workbook and recomputes performance using its compute, HBM, and communication efficiency overrides. Uses `analytic` by default when you omit `--performance-model`. No workbook is imported by default. |
 | --export-op-efficiency               | Debugging Options | Optional | Exports the operators, efficiencies, and durations from the current `analytic` run to an `.xlsx` workbook. No workbook is exported by default. |
+| --op-efficiency-match | Debugging Options | Optional | Match imported overrides by call (`invocation`, default) or exact operator name (`operator`). |
 | --tp-size                            | Parallelism Options | Optional | Specifies the tensor parallel size for the entire model.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
 | --dp-size                            | Parallelism Options | Optional | Specifies the data parallel size for the entire model.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: `None`. |
 | --ep-size                            | Parallelism Options | Optional | Specifies the expert parallel size for experts.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
@@ -420,13 +421,31 @@ For VL models, you can set `--image-batch-size`, `--image-height`, and `--image-
 Run `python -m cli.inference.text_generate --help` for details.
 
 #### Export and override Roofline operator efficiencies
-Use `--export-op-efficiency baseline.xlsx` to export an `analytic` run. Fill green override cells on representative-layer or outside-layer sheets with Excel numbers in (0%, 100%]. Leave a cell blank to use the default. Save as `tuned.xlsx` and rerun with the same device and simulation options:
+
+**1. Export a baseline**
+
+Run this command from the repository root to create `forward-baseline.xlsx`. Operator efficiency workbooks use the `analytic` performance model, which is the default here.
 
 ```bash
-python -m cli.inference.text_generate MODEL --device DEVICE --prefill --num-queries 8 --query-length 128 --op-efficiency-profile tuned.xlsx --export-op-efficiency tuned-result.xlsx
+python -m cli.inference.text_generate tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --prefill --num-queries 2 --query-length 16 --export-op-efficiency forward-baseline.xlsx
 ```
 
-Omit the export option for an import-only run. Use distinct paths for input and output. Overrides apply to layers with matching type, operator sequence, shapes and dtypes. Move complete rows, including hidden columns `Q:S` on the outside-layer sheet. Zero-duration rows are omitted, and each layer placeholder points to its first exported operator. General estimation, collectives, and pipeline transfers support overrides.
+**2. Fill in overrides**
+
+Save a copy as `forward-tuned.xlsx`. On a representative layer sheet or the outside-layer sheet (`层外算子`), edit the new compute (`新计算利用率`), HBM (`新 HBM 利用率`), or communication (`新通信利用率`) column. For example, enter `40%` (Excel number `0.4`) in the new HBM column for an operator with a default HBM efficiency. Values must be in `(0%, 100%]`. Blank cells keep their defaults. Layer placeholders show where layers occur. Import skips the full operator sheet (`全量算子`), which is for profiling comparison.
+
+- **By call (`invocation`, default)**: Match the workbook's call structure. Keep the model, device, phase, input sizes, and parallel configuration used for export. Move complete rows, including hidden columns `Q:S` on the outside-layer sheet.
+- **By operator name (`operator`)**: Apply the override to every call with the exact operator name. Fill each efficiency once per operator. Repeated entries must agree.
+
+**3. Import, rerun, and inspect the results**
+
+The command below imports by call and saves the recomputed results, including default and override values, to `forward-result.xlsx`. Add `--op-efficiency-match operator` to the same command to match by operator name.
+
+```bash
+python -m cli.inference.text_generate tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --prefill --num-queries 2 --query-length 16 --op-efficiency-profile forward-tuned.xlsx --export-op-efficiency forward-result.xlsx
+```
+
+You can choose any workbook names. Use separate input and output paths, and omit `--export-op-efficiency` for import only. Check `Operator efficiency overrides` in the terminal, compare `[analytic] Execution time` across the two runs, and compare `Duration(us)` in the workbooks for individual operators.
 
 #### Practice Cases and Result Analysis
 

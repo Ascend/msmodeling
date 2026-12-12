@@ -309,7 +309,7 @@ usage: text_generate.py [-h]
                         [--quantize-attention-action {DISABLED,INT8,FP8,HIF8}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
                         [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
-                        [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--tp-size TP_SIZE]
+                        [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--op-efficiency-match {invocation,operator}] [--tp-size TP_SIZE]
                         [--dp-size DP_SIZE] [--ep-size EP_SIZE] [--o-proj-tp-size O_PROJ_TP_SIZE]
                         [--o-proj-dp-size O_PROJ_DP_SIZE] [--mlp-tp-size MLP_TP_SIZE] [--mlp-dp-size MLP_DP_SIZE]
                         [--lmhead-tp-size LMHEAD_TP_SIZE] [--lmhead-dp-size LMHEAD_DP_SIZE]
@@ -366,6 +366,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | --num-hidden-layers-override | Debugging Options | 可选 | 覆盖模型 hidden layers 数量，仅用于调试。<br>1. 类型：Int。<br>2. 取值范围：非负整数。<br>3. 默认值：`0`。 |
 | --op-efficiency-profile | Debugging Options | 可选 | 导入已有的 `.xlsx` 工作簿，应用其中的计算、HBM 和通信利用率覆盖值后重算。默认不导入。适用于 `analytic`，省略 `--performance-model` 时默认使用 `analytic`。 |
 | --export-op-efficiency | Debugging Options | 可选 | 将本次 `analytic` 仿真涉及的算子、利用率和耗时导出为 `.xlsx`。默认不导出。 |
+| --op-efficiency-match | Debugging Options | 可选 | 导入匹配方式。`invocation`（默认）按调用匹配，`operator` 按完整算子名匹配。 |
 | --tp-size | Parallelism Options | 可选 | 指定全模型 tensor parallel 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
 | --dp-size | Parallelism Options | 可选 | 指定全模型 data parallel 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`None`。 |
 | --ep-size | Parallelism Options | 可选 | 指定 experts 的 expert parallel 并行规模。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
@@ -413,13 +414,31 @@ A5 的 `W4A8_MXFP` 使用 MXFP4 权重、动态 MXFP8 E4M3 激活，两侧每 32
 运行 `python -m cli.inference.text_generate --help` 查看详情。
 
 #### 导出和覆盖 Roofline 算子利用率
-使用 `--export-op-efficiency baseline.xlsx` 导出一次 `analytic` 运行。编辑代表层或层外算子页的绿色新值，填写大于 0% 且不超过 100% 的 Excel 数字，留空沿用默认值。另存为 `tuned.xlsx`，使用相同设备和仿真参数执行：
+
+**1. 导出基线**
+
+在仓库根目录运行以下命令，生成 `forward-baseline.xlsx`。算子利用率工作簿使用 `analytic` 性能模型，此处沿用默认值。
 
 ```bash
-python -m cli.inference.text_generate MODEL --device DEVICE --prefill --num-queries 8 --query-length 128 --op-efficiency-profile tuned.xlsx --export-op-efficiency tuned-result.xlsx
+python -m cli.inference.text_generate tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --prefill --num-queries 2 --query-length 16 --export-op-efficiency forward-baseline.xlsx
 ```
 
-省略输出参数可只导入重算。输入和输出须为不同文件。覆盖应用于同类型、同算子序列及 shape/dtype 的各层。可移动整行，层外页须包含隐藏列 `Q:S`。零耗时算子不展示，层占位指向首个已导出的算子。首版支持通用估算、集合通信和流水传输。
+**2. 回填新值**
+
+将基线另存为 `forward-tuned.xlsx`。在代表层页或“层外算子”页选择算子，只编辑“新计算利用率”“新 HBM 利用率”或“新通信利用率”列。例如，在有默认 HBM 利用率的算子行填写 `40%`（Excel 数值 `0.6`）。可填范围为 `(0%, 100%]`，留空沿用默认值。“层外算子”页的层占位用于定位，“全量算子”页用于 profiling 对账，导入会跳过。
+
+- **按调用（`invocation`，默认）**：按工作簿中的调用结构匹配。沿用导出时的模型、设备、阶段、输入规模和并行配置。移动算子时须整行移动，保留“层外算子”页的隐藏列 `Q:S`。
+- **按算子名（`operator`）**：同一完整算子名的所有调用共用覆盖值。每个算子的同一利用率填一处即可，重复填写时须一致。
+
+**3. 导入重算并查看结果**
+
+以下命令按调用导入，保留默认值和本次覆盖值，并把重算结果写入 `forward-result.xlsx`。按算子名导入时，在同一命令上加 `--op-efficiency-match operator`。
+
+```bash
+python -m cli.inference.text_generate tests/assets/model_config/qwen3_dense_0_6b --device TEST_DEVICE --prefill --num-queries 2 --query-length 16 --op-efficiency-profile forward-tuned.xlsx --export-op-efficiency forward-result.xlsx
+```
+
+文件名可自定义，输入和输出路径须不同。去掉 `--export-op-efficiency` 即只导入重算。从终端的 `Operator efficiency overrides` 查看生效情况，比较重算前后的 `[analytic] Execution time`，并对照两份工作簿中的 `Duration(us)` 查看算子耗时变化。
 
 #### 实践案例与结果分析
 

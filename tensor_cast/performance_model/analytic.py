@@ -98,18 +98,20 @@ class AnalyticPerformanceModel(PerformanceModel):
         super().__init__("analytic", device_profile)
         self.classifiers = [OpBoundClassifier()]
         self.op_efficiency_profile = op_efficiency_profile
-        self.record_op_efficiency = record_op_efficiency or op_efficiency_profile is not None
+        self.record_op_efficiency = record_op_efficiency or (
+            op_efficiency_profile is not None and op_efficiency_profile.match == "invocation"
+        )
 
     @override
     def process_op(self, op_invoke_info: OpInvokeInfo) -> PerformanceModel.Result:
-        if not self.record_op_efficiency:
+        if not self.record_op_efficiency and self.op_efficiency_profile is None:
             op_estimator = get_op_estimator(op_invoke_info.func, self.device_profile.name)
             return op_estimator(op_invoke_info, self.device_profile)
 
         if self.op_efficiency_profile is None:
             context = resolve_efficiencies(self.device_profile)
         else:
-            key = getattr(op_invoke_info, "op_efficiency_key", None)
+            key = self.op_efficiency_profile.key_for(op_invoke_info)
             context = self.op_efficiency_profile.resolve(key, self.device_profile)
         result = estimate_op(op_invoke_info, self.device_profile, op_efficiency=context)
         return PerformanceModel.Result(
@@ -121,7 +123,7 @@ class AnalyticPerformanceModel(PerformanceModel):
         cache_key = super().cache_key_for(op_invoke_info)
         if self.op_efficiency_profile is None:
             return cache_key
-        key = getattr(op_invoke_info, "op_efficiency_key", None)
+        key = self.op_efficiency_profile.key_for(op_invoke_info)
         overrides = self.op_efficiency_profile.overrides.get(key)
         if overrides is None or all(value is None for value in overrides):
             return cache_key

@@ -23,7 +23,7 @@ import time
 
 from cli.logo import print_logo
 from cli.registry.argparse_adapter import build_argparser, parse_module_args
-from cli.registry.modules import get_spec
+from cli.registry.modules.throughput_optimizer import CLI_SPEC
 from serving_cast.service.optimizer_curve_plots import (
     render_cross_hardware_summary,
     run_multi_device_loop,
@@ -53,9 +53,8 @@ def arg_parse():
     via build_argparser); everything below is search-candidate normalization and
     cross-field validation kept from the legacy entry point.
     """
-    spec = get_spec("throughput_optimizer")
-    parser = build_argparser(spec)
-    args = parse_module_args(spec, parser)
+    parser = build_argparser(CLI_SPEC)
+    args = parse_module_args(CLI_SPEC, parser)
 
     if all(x is None for x in (args.tp_sizes, args.ep_sizes, args.moe_dp_sizes)):
         # Backward-compatible default: search TP only with default range.
@@ -247,7 +246,36 @@ def arg_parse():
                 "or increase --max-search-combinations.",
             )
 
+    args.export_best_op_efficiency = _resolve_workbook_export_mode(args, parser)
     return args
+
+
+def _resolve_workbook_export_mode(args, parser) -> bool:
+    if args.op_efficiency_profile is None and args.export_op_efficiency is None:
+        return False
+    fixed_batch = args.batch_range and len(args.batch_range) == 2 and args.batch_range[0] == args.batch_range[1]
+    fixed_parallel = all(
+        values is None or len(values) == 1
+        for values in (
+            args.tp_sizes,
+            args.ep_sizes,
+            args.moe_dp_sizes,
+            args.dcp_sizes,
+            args.pcp_sizes,
+            args.pp_sizes,
+            args.pp_layer_partitions,
+            args.vision_tp_sizes,
+            args.encoder_budgets,
+            args.image_cache_capacities,
+            args.num_mtp_token_sizes or [args.num_mtp_tokens],
+        )
+    )
+    if args.op_efficiency_profile is not None and args.op_efficiency_match == "invocation":
+        if not fixed_batch:
+            parser.error("Invocation matching requires a fixed batch size: --batch-range N N.")
+        if not fixed_parallel:
+            parser.error("Invocation matching requires single numeric parallelism candidates.")
+    return args.export_op_efficiency is not None and not (fixed_batch and fixed_parallel)
 
 
 def run_capacity_planning(args, start_time: float, logger: logging.Logger) -> int:

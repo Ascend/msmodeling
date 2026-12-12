@@ -175,8 +175,9 @@ def rank_optimizer_result_rows(df: pd.DataFrame, data_config) -> pd.DataFrame:
     work["_throughput"] = _numeric_result_column(work, "token/s", float("-inf"))
     parallel = work.get("parallel", pd.Series("", index=work.index))
     work["_parallel_sort"] = parallel.fillna("").astype(str)
+    result_columns = df.columns.drop("_efficiency_replay", errors="ignore")
     work["_row_stable_id"] = work.apply(
-        lambda row: "|".join(f"{column}={row[column]!r}" for column in df.columns),
+        lambda row: "|".join(f"{column}={row[column]!r}" for column in result_columns),
         axis=1,
     )
     ordered = work.sort_values(
@@ -271,6 +272,7 @@ class OptimizerSummary:
         self._summary_df = None
         self._memory_info: MemoryInfo | None = None
         self.data_config = data_config
+        self.evaluated_max_batched_tokens = getattr(data_config, "max_batched_tokens", None)
         self._search_info = None
         # PP>1 aggregation uses a coarse prefill/decode overlap approximation;
         # Task 5 surfaces this as a result column. Task 4 stores the flag here.

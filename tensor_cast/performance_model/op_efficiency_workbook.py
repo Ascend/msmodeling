@@ -29,6 +29,22 @@ FULL_SHEET = "全量算子"
 OUTSIDE_SHEET = "层外算子"
 LAYER_HEADERS = ("层内序号", "算子", "Input Shapes", "Output Shapes", "Input Data Types", "Output Data Types")
 OUTSIDE_HEADERS = ("层外序号", *LAYER_HEADERS[1:])
+PROFILE_HEADERS = (
+    "Stream ID",
+    "Task ID",
+    "Name",
+    "Type",
+    "Start Time(us)",
+    "Duration(us)",
+    "Input Shapes",
+    "Output Shapes",
+    "Category",
+    "Full Name",
+    "Input Data Types",
+    "Output Data Types",
+    "Layer",
+    "Layer Type",
+)
 DEFAULT_HEADERS = ("默认计算利用率", "默认 HBM 利用率", "默认通信利用率")
 OVERRIDE_HEADERS = ("新计算利用率", "新 HBM 利用率", "新通信利用率")
 EFFICIENCY_HEADERS = DEFAULT_HEADERS + OVERRIDE_HEADERS
@@ -44,7 +60,9 @@ def _xlsx_path(path):
     return path
 
 
-def validate_workbook_options(input_path, output_path, performance_models):
+def validate_workbook_options(input_path, output_path, performance_models, match="invocation"):
+    if match == "operator" and input_path is None:
+        raise OpEfficiencyWorkbookError("--op-efficiency-match operator requires --op-efficiency-profile")
     if "analytic" not in performance_models:
         raise OpEfficiencyWorkbookError(
             "--op-efficiency-profile and --export-op-efficiency require --performance-model analytic"
@@ -70,7 +88,7 @@ def _read_overrides(path, sheet, key, override_cells, locations):
     return tuple(cell.value for cell in override_cells)
 
 
-def load_op_efficiency_profile(path, device):
+def load_op_efficiency_profile(path, device, *, match="invocation"):
     from zipfile import BadZipFile
 
     from openpyxl import load_workbook
@@ -80,6 +98,13 @@ def load_op_efficiency_profile(path, device):
     try:
         workbook = load_workbook(path, read_only=True, keep_links=False)
         try:
+            properties = workbook.custom_doc_props
+            if "RooflineDevice" not in properties.names or properties["RooflineDevice"].value != device:
+                raise ValueError(f"expected device {device!r}")
+            if OUTSIDE_SHEET not in workbook.sheetnames:
+                raise ValueError(f"missing {OUTSIDE_SHEET!r} worksheet")
+            if match == "operator":
+                return _read_operator_profile(workbook, path, device)
             return _read_layer_profile(workbook, path, device)
         finally:
             workbook.close()
@@ -96,15 +121,45 @@ def _data_rows(sheet, path, columns):
     return rows
 
 
+def _read_operator_profile(workbook, path, device):
+    overrides, cells = {}, {}
+    for sheet in workbook.worksheets:
+        if sheet.title == FULL_SHEET:
+            continue
+        outside = sheet.title == OUTSIDE_SHEET
+        for row in _data_rows(sheet, path, OUTSIDE_COLUMNS if outside else LAYER_COLUMNS):
+            if outside and row[13].value is not None:
+                continue
+            override_cells = row[9:12]
+            if all(cell.value is None for cell in override_cells):
+                continue
+            name_cell = row[1]
+            name = name_cell.value
+            if name_cell.data_type != "s" or not name:
+                raise ValueError(f"{sheet.title}!{name_cell.coordinate}: expected an operator name")
+            row_locations = {}
+            row_values = _read_overrides(path, sheet, name, override_cells, row_locations)
+            values = overrides.setdefault(name, [None] * len(EFFICIENCY_COMPONENTS))
+            for index, (component, value) in enumerate(zip(EFFICIENCY_COMPONENTS, row_values)):
+                if value is None:
+                    continue
+                field = (name, component)
+                location = row_locations[field]
+                if values[index] is not None and values[index] != value:
+                    raise ValueError(f"{location} conflicts with {cells[field]} for {name} {component} efficiency")
+                values[index] = value
+                cells.setdefault(field, location)
+    return OpEfficiencyProfile(
+        device, {name: tuple(values) for name, values in overrides.items()}, cells, match="operator"
+    )
+
+
 def _read_layer_profile(workbook, path, device):
-    properties = workbook.custom_doc_props
-    if "RooflineDevice" not in properties.names or properties["RooflineDevice"].value != device:
-        raise ValueError(f"{path}: expected device {device!r}")
-    omitted = json.loads(properties["RooflineOmittedOperators"].value)
-    if OUTSIDE_SHEET not in workbook.sheetnames:
-        raise ValueError(f"{path}: missing {OUTSIDE_SHEET!r} worksheet")
+    omitted = json.loads(workbook.custom_doc_props["RooflineOmittedOperators"].value)
     overrides, cells, seen = {}, {}, set()
     for sheet in workbook.worksheets:
+        if sheet.title == FULL_SHEET:
+            continue
         if sheet.title == OUTSIDE_SHEET:
             _read_outside_profile(sheet, path, overrides, cells)
             continue
@@ -186,12 +241,14 @@ class OpEfficiencyReport:
         self.device = device
         self._layers = {}
         self._outside = []
-        self._next_task_id = 0
+        self._outside_keys = set()
+        self._full_rows = []
+        self._offset_us = 0.0
 
     def observe(self, runtime):
         """Collect the timeline from a Runtime with analytic efficiency recording enabled."""
-        _, timings = runtime.event_timing("analytic")
-        for event, (_, duration_s) in zip(runtime.event_list, timings):
+        total_s, timings = runtime.event_timing("analytic")
+        for event, (start_s, duration_s) in zip(runtime.event_list, timings):
             info = event.op_invoke_info
             if not is_report_operator(info):
                 continue
@@ -199,9 +256,14 @@ class OpEfficiencyReport:
             key = info.op_efficiency_key
             layer, layer_type = getattr(info, "op_efficiency_layer", (None, None))
             signature = info.op_efficiency_signature
+            name, *shapes_and_dtypes = signature
+            start = self._offset_us + start_s * 1e6
             duration = duration_s * 1e6
-            task_id = self._next_task_id
-            self._next_task_id += 1
+            task_id = len(self._full_rows)
+            row = (event.stream_id, task_id, name, name.split(".")[0], start, duration)
+            self._full_rows.append(
+                (*row, *shapes_and_dtypes[:2], "analytic", name, *shapes_and_dtypes[2:], layer, layer_type)
+            )
             statistics = result.statistics[STAT_KEY]
             if layer is not None:
                 layer_key, ordinal = key
@@ -211,10 +273,13 @@ class OpEfficiencyReport:
                     self._layers[layer_key][2].append((ordinal, signature, duration, statistics))
                 if ordinal == 1:
                     self._outside.append((None, layer, layer_key, None, None, None))
+                # The full sheet omits zero-duration calls, so link to the first visible task.
                 if duration != 0 and self._outside[-1][0] is None:
                     self._outside[-1] = (task_id, layer, layer_key, None, None, None)
-            else:
+            elif duration != 0 and key not in self._outside_keys:
+                self._outside_keys.add(key)
                 self._outside.append((task_id, None, key, signature, duration, statistics))
+        self._offset_us += total_s * 1e6
 
     def export_xlsx(self, path):
         from openpyxl import Workbook
@@ -252,6 +317,17 @@ class OpEfficiencyReport:
         workbook.custom_doc_props.append(
             StringProperty(name="RooflineOutsideRows", value=layer_signature(OUTSIDE_LAYER_TYPE, sorted(identities)))
         )
+        full = workbook.create_sheet(FULL_SHEET)
+        full.append(PROFILE_HEADERS)
+        for row_number, row in enumerate((row for row in self._full_rows if row[5] != 0), start=2):
+            full.append(row)
+            for column in (3, 4, 7, 8, 9, 10, 11, 12, 13, 14):
+                cell = full.cell(row_number, column)
+                if cell.value is not None:
+                    cell.data_type = "s"
+        full.freeze_panes = "C2"
+        full.auto_filter.ref = full.dimensions
+        _format_headers(full[1], {3, 7, 8, 10, 14})
         _save_workbook(workbook, path)
 
     def _write_outside_sheet(self, workbook, layer_sheets):
@@ -273,8 +349,6 @@ class OpEfficiencyReport:
                 cell = sheet.cell(sheet.max_row, 16)
                 cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{layer_sheets[layer_key]}'!A4")
                 cell.font = Font(color="0563C1", underline="single")
-                continue
-            if duration == 0:
                 continue
             ordinal += 1
             identity = _outside_row_identity(layer_key, ordinal, signature)

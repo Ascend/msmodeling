@@ -2982,10 +2982,12 @@ def _estimate_default(
 register_op_estimator(None, None, supports_op_efficiency=True)(_estimate_default)
 
 
-@register_op_estimator(torch.ops.tensor_cast.dynamic_quantize_symmetric.default, None)
+@register_op_estimator(torch.ops.tensor_cast.dynamic_quantize_symmetric.default, None, supports_op_efficiency=True)
 def _estimate_dynamic_quantize_symmetric(
     op_invoke_info: OpInvokeInfo,
     device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     """Estimate dependent reduction and requantization work analytically.
 
@@ -3004,9 +3006,9 @@ def _estimate_dynamic_quantize_symmetric(
     else:
         dims = []
     if not dims:
-        return _estimate_default(op_invoke_info, device_profile)
+        return _estimate_default(op_invoke_info, device_profile, op_efficiency=op_efficiency)
 
-    result = _estimate_default(op_invoke_info, device_profile)
+    result = _estimate_default(op_invoke_info, device_profile, op_efficiency=op_efficiency)
     memory_time_s = result.statistics[StatsKey.MEMORY_ACCESS]
     compute_time_s = result.statistics[StatsKey.COMPUTE]
     if memory_time_s == 0 and compute_time_s == 0:
@@ -3059,21 +3061,21 @@ def _estimate_internal_multistream_anchor(
 @register_op_estimator(torch.ops.tensor_cast.reduce_scatter.default, None, supports_op_efficiency=True)
 @register_op_estimator(torch.ops.tensor_cast.all_to_all.default, None, supports_op_efficiency=True)
 def _estimate_collective_comm(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None, communication_context=None
 ) -> PerformanceModel.Result:
     from .comm_analytic import CommAnalyticModel
 
     result = _estimate_default_without_static_cost(op_invoke_info, device_profile, op_efficiency=op_efficiency)
-    comm_model = CommAnalyticModel(device_profile, op_efficiency=op_efficiency)
+    comm_model = CommAnalyticModel(device_profile, op_efficiency=communication_context or op_efficiency)
     comm_result = comm_model.process_op(op_invoke_info)
     result.combine(comm_result)
     result.execution_time_s += device_profile.static_cost.comm_op_cost_s
     return result
 
 
-@register_op_estimator(torch.ops.tensor_cast.moe_allgather_comm.default, None)
+@register_op_estimator(torch.ops.tensor_cast.moe_allgather_comm.default, None, supports_op_efficiency=True)
 def _estimate_moe_allgather_comm(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
 ) -> PerformanceModel.Result:
     """Bill the moe_allgather_token_threshold fast path (issue #660).
 
@@ -3095,7 +3097,7 @@ def _estimate_moe_allgather_comm(
         None,
         payload,
     )
-    gather_result = _estimate_collective_comm(gather_info, device_profile)
+    gather_result = _estimate_collective_comm(gather_info, device_profile, communication_context=op_efficiency)
     return PerformanceModel.Result(
         execution_time_s=gather_result.execution_time_s,
         statistics=_tag_statistics(gather_result.statistics, "moe_allgather"),
@@ -3252,8 +3254,10 @@ def _combine_linear_all_reduce_results(
     return result
 
 
-@register_op_estimator(torch.ops.tensor_cast.matmul_all_reduce.default, None)
-def _estimate_matmul_all_reduce(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
+@register_op_estimator(torch.ops.tensor_cast.matmul_all_reduce.default, None, supports_op_efficiency=True)
+def _estimate_matmul_all_reduce(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
     mat1 = op_invoke_info.args[0]
     mat2 = op_invoke_info.args[1]
     rank = op_invoke_info.args[3]
@@ -3265,7 +3269,7 @@ def _estimate_matmul_all_reduce(op_invoke_info: OpInvokeInfo, device_profile: De
         None,
         op_invoke_info.out,
     )
-    mm_result = _estimate_default(mm_info, device_profile)
+    mm_result = _estimate_default(mm_info, device_profile, op_efficiency=op_efficiency)
 
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
@@ -3273,7 +3277,7 @@ def _estimate_matmul_all_reduce(op_invoke_info: OpInvokeInfo, device_profile: De
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile)
+    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
 
     result = PerformanceModel.Result(mm_result.execution_time_s, dict(mm_result.statistics))
     result.combine(PerformanceModel.Result(comm_result.execution_time_s, dict(comm_result.statistics)))
@@ -3287,9 +3291,12 @@ def _estimate_matmul_all_reduce(op_invoke_info: OpInvokeInfo, device_profile: De
     return result
 
 
-@register_op_estimator(torch.ops.tensor_cast.static_quant_linear_all_reduce.default, None)
+@register_op_estimator(torch.ops.tensor_cast.static_quant_linear_all_reduce.default, None, supports_op_efficiency=True)
 def _estimate_static_quant_linear_all_reduce(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
+    op_invoke_info: OpInvokeInfo,
+    device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     (
         x,
@@ -3310,7 +3317,7 @@ def _estimate_static_quant_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile)
+    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
 
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
@@ -3318,7 +3325,7 @@ def _estimate_static_quant_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile)
+    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
 
     return _combine_linear_all_reduce_results(
         linear_result,
@@ -3329,9 +3336,14 @@ def _estimate_static_quant_linear_all_reduce(
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.static_quant_linear_int4_all_reduce.default, None)
+@register_op_estimator(
+    torch.ops.tensor_cast.static_quant_linear_int4_all_reduce.default, None, supports_op_efficiency=True
+)
 def _estimate_static_quant_linear_int4_all_reduce(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
+    op_invoke_info: OpInvokeInfo,
+    device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     (
         x,
@@ -3352,7 +3364,7 @@ def _estimate_static_quant_linear_int4_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile)
+    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
 
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
@@ -3360,7 +3372,7 @@ def _estimate_static_quant_linear_int4_all_reduce(
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile)
+    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
 
     return _combine_linear_all_reduce_results(
         linear_result,
@@ -3371,17 +3383,17 @@ def _estimate_static_quant_linear_int4_all_reduce(
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.hif8_linear.default, None)
-@register_op_estimator(torch.ops.tensor_cast.grouped_matmul_hif8.default, None)
-@register_op_estimator(torch.ops.tensor_cast.dynamic_quantize_hif8.default, None)
-@register_op_estimator(torch.ops.tensor_cast.quantize_hif8.default, None)
-def _estimate_hif8(info, device_profile):
+@register_op_estimator(torch.ops.tensor_cast.hif8_linear.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.grouped_matmul_hif8.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.dynamic_quantize_hif8.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.quantize_hif8.default, None, supports_op_efficiency=True)
+def _estimate_hif8(info, device_profile, *, op_efficiency=None):
     require_hif8_support(device_profile)
     for dtype, work in info.get_perf_properties().compute_ops.items():
         gp_peak = device_profile.gp_ops.get(dtype, 0)
         if work.gp_ops and (not math.isfinite(gp_peak) or gp_peak <= 0):
             raise ValueError(f"HIF8 simulation requires positive {dtype} GP throughput on {device_profile.name}")
-    result = _estimate_default(info, device_profile)
+    result = _estimate_default(info, device_profile, op_efficiency=op_efficiency)
     result.statistics.update(
         logical_format="hif8",
         storage_dtype="uint8",
@@ -3390,11 +3402,15 @@ def _estimate_hif8(info, device_profile):
     return result
 
 
-@register_op_estimator(torch.ops.tensor_cast.hif8_kv_cache_write.default, None)
-@register_op_estimator(torch.ops.tensor_cast.attention_hif8_kv.default, None)
-@register_op_estimator(torch.ops.tensor_cast.multihead_latent_attention_hif8_kv_with_lse.default, None)
-@register_op_estimator(torch.ops.tensor_cast.multihead_latent_attention_hif8_kv.default, None)
-def _estimate_hif8_kv(info, device_profile):
+@register_op_estimator(torch.ops.tensor_cast.hif8_kv_cache_write.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.attention_hif8_kv.default, None, supports_op_efficiency=True)
+@register_op_estimator(
+    torch.ops.tensor_cast.multihead_latent_attention_hif8_kv_with_lse.default, None, supports_op_efficiency=True
+)
+@register_op_estimator(
+    torch.ops.tensor_cast.multihead_latent_attention_hif8_kv.default, None, supports_op_efficiency=True
+)
+def _estimate_hif8_kv(info, device_profile, *, op_efficiency=None):
     # Storage-only quantization must not depend on HIF8 matrix throughput.
     if not math.isfinite(device_profile.compute_efficiency) or device_profile.compute_efficiency <= 0:
         raise ValueError("HIF8 KV simulation requires positive finite compute efficiency")
@@ -3403,7 +3419,7 @@ def _estimate_hif8_kv(info, device_profile):
             peak = rates.get(dtype, 0)
             if count and (not math.isfinite(peak) or peak <= 0):
                 raise ValueError(f"HIF8 KV simulation requires positive {dtype} throughput on {device_profile.name}")
-    result = _estimate_default(info, device_profile)
+    result = _estimate_default(info, device_profile, op_efficiency=op_efficiency)
     result.statistics.update(
         logical_format="hif8",
         storage_dtype="uint8",
@@ -3416,9 +3432,12 @@ def _estimate_hif8_kv(info, device_profile):
     return result
 
 
-@register_op_estimator(torch.ops.tensor_cast.fp8_linear_all_reduce.default, None)
+@register_op_estimator(torch.ops.tensor_cast.fp8_linear_all_reduce.default, None, supports_op_efficiency=True)
 def _estimate_fp8_linear_all_reduce(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
+    op_invoke_info: OpInvokeInfo,
+    device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     (
         x,
@@ -3437,7 +3456,7 @@ def _estimate_fp8_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile)
+    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
 
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
@@ -3445,7 +3464,7 @@ def _estimate_fp8_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile)
+    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
 
     return _combine_linear_all_reduce_results(
         linear_result,
@@ -3456,10 +3475,13 @@ def _estimate_fp8_linear_all_reduce(
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.w8a8_mxfp_linear_all_reduce.default, None)
-@register_op_estimator(torch.ops.tensor_cast.w4a4_mxfp_linear_all_reduce.default, None)
+@register_op_estimator(torch.ops.tensor_cast.w8a8_mxfp_linear_all_reduce.default, None, supports_op_efficiency=True)
+@register_op_estimator(torch.ops.tensor_cast.w4a4_mxfp_linear_all_reduce.default, None, supports_op_efficiency=True)
 def _estimate_mx_linear_all_reduce(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile
+    op_invoke_info: OpInvokeInfo,
+    device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     (
         x,
@@ -3484,7 +3506,7 @@ def _estimate_mx_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile)
+    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
 
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
@@ -3492,7 +3514,7 @@ def _estimate_mx_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile)
+    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
 
     return _combine_linear_all_reduce_results(
         linear_result,
@@ -3519,6 +3541,8 @@ _INT4_GMM_TARGETS = frozenset(
 def _compute_time_from_properties(
     properties: OpInvokeInfo.PerformanceProperties,
     device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
 ) -> float:
     """Extract FLOPs from op properties and compute time (no memory).
 
@@ -3526,16 +3550,21 @@ def _compute_time_from_properties(
     the compute component, ignoring memory access time.  Used by the DFC
     estimator to avoid double-counting intermediate activation HBM access.
     """
+    compute_efficiency = (
+        device_profile.compute_efficiency if op_efficiency is None else op_efficiency.compute_efficiency
+    )
     compute_time_s = 0.0
     for dtype, compute_ops in properties.compute_ops.items():
         device_mma_ops = _get_device_ops_for_dtype(device_profile.mma_ops, dtype)
         if compute_ops.mma_ops > 0 and device_mma_ops is not None:
-            device_mma_ops *= device_profile.compute_efficiency
+            device_mma_ops *= compute_efficiency
             compute_time_s += compute_ops.mma_ops / device_mma_ops
         device_gp_ops = _get_device_ops_for_dtype(device_profile.gp_ops, dtype)
         if compute_ops.gp_ops > 0 and device_gp_ops is not None:
-            device_gp_ops *= device_profile.compute_efficiency
+            device_gp_ops *= compute_efficiency
             compute_time_s += compute_ops.gp_ops / device_gp_ops
+    if op_efficiency is not None:
+        op_efficiency.compute_applied |= compute_time_s > 0
     return compute_time_s
 
 
@@ -3566,6 +3595,8 @@ def _estimate_dfc_common(
     gmm2_w_args: tuple,
     rank: int,
     rank_group,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
     """Core DFC estimator: T_dfc = max(T_compute, T_memory) + T_comm.
 
@@ -3605,7 +3636,7 @@ def _estimate_dfc_common(
     gmm1_out = gmm1_swiglu_target(*gmm1_full_args)
     gmm1_info = OpInvokeInfo(gmm1_swiglu_target, gmm1_full_args, None, gmm1_out)
     gmm1_props = gmm1_info.get_perf_properties()
-    gmm1_compute_s = _compute_time_from_properties(gmm1_props, device_profile)
+    gmm1_compute_s = _compute_time_from_properties(gmm1_props, device_profile, op_efficiency=op_efficiency)
 
     # --- GMM2 (down_proj) ---
     gmm2_first_w_list = gmm2_w_args[0]
@@ -3626,7 +3657,7 @@ def _estimate_dfc_common(
     gmm2_out = gmm2_target(*gmm2_full_args)
     gmm2_info = OpInvokeInfo(gmm2_target, gmm2_full_args, None, gmm2_out)
     gmm2_props = gmm2_info.get_perf_properties()
-    gmm2_compute_s = _compute_time_from_properties(gmm2_props, device_profile)
+    gmm2_compute_s = _compute_time_from_properties(gmm2_props, device_profile, op_efficiency=op_efficiency)
 
     total_compute_s = gmm1_compute_s + gmm2_compute_s
 
@@ -3654,8 +3685,11 @@ def _estimate_dfc_common(
         elif isinstance(a, torch.Tensor):
             memory_bytes += bytes_of_tensor(a)
 
-    memory_bandwidth = device_profile.memory_bandwidth_bytes_ps * device_profile.memory_efficiency
+    memory_efficiency = device_profile.memory_efficiency if op_efficiency is None else op_efficiency.memory_efficiency
+    memory_bandwidth = device_profile.memory_bandwidth_bytes_ps * memory_efficiency
     memory_time_s = memory_bytes / memory_bandwidth
+    if op_efficiency is not None:
+        op_efficiency.memory_applied |= memory_time_s > 0
 
     # --- Communication: 2 x all_to_all (dispatch + combine) ---
     # Comm runs on the ROUTED tensor (after init_routing_v2), not pre-routing x.
@@ -3697,10 +3731,13 @@ def _estimate_dfc_common(
                 None,
                 combine_payload,
             )
-            comm_time_s = (
-                _estimate_collective_comm(dispatch_info, device_profile).execution_time_s
-                + _estimate_collective_comm(combine_info, device_profile).execution_time_s
+            dispatch_result = _estimate_collective_comm(
+                dispatch_info, device_profile, communication_context=op_efficiency
             )
+            combine_result = _estimate_collective_comm(
+                combine_info, device_profile, communication_context=op_efficiency
+            )
+            comm_time_s = dispatch_result.execution_time_s + combine_result.execution_time_s
             comm_mode = "moe_allgather"
         else:
             comm_info = OpInvokeInfo(
@@ -3709,7 +3746,7 @@ def _estimate_dfc_common(
                 None,
                 routed_x,
             )
-            one_a2a_result = _estimate_collective_comm(comm_info, device_profile)
+            one_a2a_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
             comm_time_s = 2 * one_a2a_result.execution_time_s
 
     # --- Combine: max(compute, memory) + comm ---
@@ -3763,8 +3800,10 @@ def _build_grouped_gmm_args_for_estimator(gmm_target, dummy_x_list: list[torch.T
     return (dummy_x_list, *gmm_w_args)
 
 
-@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine.default, None)
-def _estimate_dfc_bf16(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
+@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine.default, None, supports_op_efficiency=True)
+def _estimate_dfc_bf16(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
     (x, expert_indices, gmm1_w, gmm1_bias, gmm2_w, gmm2_bias, rank, rank_group) = op_invoke_info.args
     return _estimate_dfc_common(
         op_invoke_info,
@@ -3777,11 +3816,14 @@ def _estimate_dfc_bf16(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfi
         gmm2_w_args=(gmm2_w, gmm2_bias),
         rank=rank,
         rank_group=rank_group,
+        op_efficiency=op_efficiency,
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_quant.default, None)
-def _estimate_dfc_quant(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
+@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_quant.default, None, supports_op_efficiency=True)
+def _estimate_dfc_quant(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
     (
         x,
         ei,
@@ -3809,11 +3851,14 @@ def _estimate_dfc_quant(op_invoke_info: OpInvokeInfo, device_profile: DeviceProf
         gmm2_w_args=(gmm2_w, gmm2_ws, gmm2_wo, gmm2_bias, gmm2_dt),
         rank=rank,
         rank_group=rg,
+        op_efficiency=op_efficiency,
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_quant_int4.default, None)
-def _estimate_dfc_quant_int4(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
+@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_quant_int4.default, None, supports_op_efficiency=True)
+def _estimate_dfc_quant_int4(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
     (
         x,
         ei,
@@ -3841,11 +3886,14 @@ def _estimate_dfc_quant_int4(op_invoke_info: OpInvokeInfo, device_profile: Devic
         gmm2_w_args=(gmm2_w, gmm2_ws, gmm2_wo, gmm2_bias, gmm2_dt),
         rank=rank,
         rank_group=rg,
+        op_efficiency=op_efficiency,
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_fp8.default, None)
-def _estimate_dfc_fp8(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
+@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_fp8.default, None, supports_op_efficiency=True)
+def _estimate_dfc_fp8(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
     (
         x,
         ei,
@@ -3873,11 +3921,14 @@ def _estimate_dfc_fp8(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfil
         gmm2_w_args=(gmm2_w, gmm2_ws, gmm2_xs, gmm2_bias, gmm2_dt),
         rank=rank,
         rank_group=rg,
+        op_efficiency=op_efficiency,
     )
 
 
-@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_mxfp4.default, None)
-def _estimate_dfc_mxfp4(op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile) -> PerformanceModel.Result:
+@register_op_estimator(torch.ops.tensor_cast.dispatch_ffn_combine_mxfp4.default, None, supports_op_efficiency=True)
+def _estimate_dfc_mxfp4(
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+) -> PerformanceModel.Result:
     (
         x,
         ei,
@@ -3906,6 +3957,7 @@ def _estimate_dfc_mxfp4(op_invoke_info: OpInvokeInfo, device_profile: DeviceProf
         gmm2_w_args=(gmm2_w, gmm2_ws, gmm2_xs, gmm2_bias, gmm2_dt),
         rank=rank,
         rank_group=rg,
+        op_efficiency=op_efficiency,
     )
 
 
