@@ -21,10 +21,15 @@
 
 |插件名称|类型|提供者|插件描述|插件目录|
 |---|---|---|---|---|
-|`custom_vllm`|服务框架（`-e`）|contrib 示例|通过 Docker + SSH 拉起本地与远端 vLLM 容器，演示自定义服务框架接入|`contrib/optix/vllm_msserviceprofiler/`|
-|`multihost_infer`|服务框架（`-e`）|小巧灵突击队|vLLM 多机混合部署插件，基于多节点 DP（Data Parallelism）+ headless 方案，node 主节点对外提供 API、work 节点仅作工作节点|`contrib/optix/multihost_infer/`|
-|`vllm_pd`|服务框架（`-e`）|小巧灵突击队|vLLM PD（Prefill-Decode）分离部署集群插件，通过 SSH 远程管理多节点启停与健康检查|`contrib/optix/vllm_pd_simulator/`|
-|`evalscopeperf`|测评工具（`-b`）|小巧灵突击队|封装 `evalscope perf` 命令作为测评工具，演示自定义测评工具接入|`contrib/optix/evalscopeplugin/`|
+|`custom_vllm`|服务框架（`-e`）|contrib 示例|通过 Docker + SSH 拉起本地与远端 vLLM 容器，演示自定义服务框架接入|[vllm_msserviceprofiler](../../../../contrib/optix/vllm_msserviceprofiler/)|
+|`multihost_infer`|服务框架（`-e`）|小巧灵突击队|vLLM 多机混合部署插件，基于多节点 DP（Data Parallelism）和 headless 方案，由主节点对外提供 API|[multihost_infer](../../../../contrib/optix/multihost_infer/)|
+|`vllm_pd`|服务框架（`-e`）|小巧灵突击队|vLLM PD（Prefill-Decode）分离部署集群插件，通过 SSH 远程管理多节点启停与健康检查|[vllm_pd_simulator](../../../../contrib/optix/vllm_pd_simulator/)|
+|`evalscopeperf`|测评工具（`-b`）|小巧灵突击队|封装 `evalscope perf` 命令作为测评工具，演示自定义测评工具接入|[evalscopeplugin](../../../../contrib/optix/evalscopeplugin/)|
+|`aisbench_auto`|测评工具（`-b`）|—|调用外部 AISBench 自动化工具，支持前缀预热和重复压测，取最后一次正式压测结果|[aisbench_auto](../../../../contrib/optix/aisbench_auto/)|
+
+扩展插件需安装到运行 OptiX 的同一 Python 环境。以 `aisbench_auto` 为例，在仓库根目录完成 `uv sync` 后，执行 `uv pip install --no-deps -e contrib/optix/aisbench_auto` 安装插件，再用 `uv run --no-sync msmodeling optix --help` 确认 `-b` 的可选值中有 `aisbench_auto`。
+
+使用 `-b aisbench_auto` 前，需准备外部工具的 `aisbench_test.py` 及其依赖，并在 `[aisbench_auto]` 中配置工具路径和专用输出目录。插件每轮压测前会清理该输出目录。配置方法见[标准寻优示例](../../../../contrib/optix/aisbench_auto/config.example.toml)和[插件使用说明](../../../../contrib/optix/aisbench_auto/README.md)。
 
 > 插件通过 Python entry points 注册，自定义插件开发与使用请参见[插件开发操作步骤](../msmodeling_optix_plugin_user_guide.md)。
 
