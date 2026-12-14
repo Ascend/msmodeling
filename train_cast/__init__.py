@@ -16,10 +16,8 @@
 
 """Training-side memory estimation and capacity planning.
 
-This batch lands the package foundation and the caching-allocator replay
-(``train_cast.allocator``). The allocator is pure Python with no torch
-dependency, so the installed wheel imports standalone. Tracker, report
-and model-driver modules arrive in follow-up batches.
+The allocator is pure Python and can be imported without torch.
+Model drivers use FakeTensor to capture reference training steps on CPU.
 """
 
 __version__ = "0.1.0.dev0"

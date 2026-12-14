@@ -138,6 +138,10 @@ def main() -> int:
         add_help=False,
     )
 
+    training_parser = subparsers.add_parser("training", help="Training simulation commands")
+    training_sub = training_parser.add_subparsers(dest="training_command", parser_class=SpecArgumentParser)
+    training_sub.add_parser("memory-estimate", help="Estimate training memory on CPU", add_help=False)
+
     args, remaining = parser.parse_known_args()
 
     if args.command == "optix":
@@ -147,6 +151,14 @@ def main() -> int:
 
     if args.command == "inference":
         return _handle_inference_command(args, remaining, inference_parser)
+
+    if args.command == "training":
+        if args.training_command == "memory-estimate":
+            from cli.training.memory_estimate import main as memory_estimate_main
+
+            return _dispatch(memory_estimate_main, remaining)
+        training_parser.print_help()
+        return 0
 
     parser.print_help()
     return 0

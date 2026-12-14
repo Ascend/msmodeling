@@ -21,11 +21,11 @@ that defines all CLI parameters for that module.
 """
 
 from cli.registry.modules.image_generate import SPEC as IMAGE_GENERATE_SPEC
+from cli.registry.modules.memory_estimate import SPEC as MEMORY_ESTIMATE_SPEC
+from cli.registry.modules.template_graph import BUILD_SPEC, CAPTURE_SPEC, GENERATE_SPEC
 from cli.registry.modules.text_generate import SPEC as TEXT_GENERATE_SPEC
 from cli.registry.modules.throughput_optimizer import SPEC as THROUGHPUT_OPTIMIZER_SPEC
 from cli.registry.modules.video_generate import SPEC as VIDEO_GENERATE_SPEC
-
-from cli.registry.modules.template_graph import CAPTURE_SPEC, BUILD_SPEC, GENERATE_SPEC
 
 # Registry of all module specs
 MODULE_SPECS = {
@@ -36,6 +36,7 @@ MODULE_SPECS = {
     "throughput_optimizer": THROUGHPUT_OPTIMIZER_SPEC,
     "video_generate": VIDEO_GENERATE_SPEC,
     "image_generate": IMAGE_GENERATE_SPEC,
+    "memory_estimate": MEMORY_ESTIMATE_SPEC,
 }
 
 
