@@ -19,10 +19,15 @@ Measured serving optimization supports user-defined search parameter configurati
 
 | Plugin Name | Type | Provider | Plugin Description | Plugin Directory |
 | --- | --- | --- | --- | --- |
-| custom_vllm | Serving framework (`-e`) | contrib example | Starts local and remote vLLM containers through Docker + SSH to demonstrate custom serving framework integration. | contrib/optix/vllm_msserviceprofiler/ |
-| multihost_infer | Serving framework (`-e`) | Slim & agile commando steam | vLLM multi-node hybrid deployment plugin based on the multi-node Data Parallel (DP) plus headless solution. The master node provides APIs externally, and worker nodes only act as worker nodes. | contrib/optix/multihost_infer/ |
-| vllm_pd | Serving framework (`-e`) | Slim & agile commando steam | vLLM Prefill-Decode (PD) disaggregated deployment cluster plugin. It manages multi-node start and stop and health checks remotely through SSH. | contrib/optix/vllm_pd_simulator/ |
-| evalscopeperf | Benchmark tool (`-b`) | Slim & agile commando steam | Wraps the `evalscope perf` command as a benchmark tool to demonstrate custom benchmark tool integration. | contrib/optix/evalscopeplugin/ |
+| custom_vllm | Serving framework (`-e`) | contrib example | Starts local and remote vLLM containers through Docker + SSH to demonstrate custom serving framework integration. | [vllm_msserviceprofiler](../../../../contrib/optix/vllm_msserviceprofiler/) |
+| multihost_infer | Serving framework (`-e`) | Slim & agile commando steam | Deploys vLLM across nodes using data parallelism (DP) and headless workers. The master node exposes the API. | [multihost_infer](../../../../contrib/optix/multihost_infer/) |
+| vllm_pd | Serving framework (`-e`) | Slim & agile commando steam | vLLM Prefill-Decode (PD) disaggregated deployment cluster plugin. It manages multi-node start and stop and health checks remotely through SSH. | [vllm_pd_simulator](../../../../contrib/optix/vllm_pd_simulator/) |
+| evalscopeperf | Benchmark tool (`-b`) | Slim & agile commando steam | Wraps the `evalscope perf` command as a benchmark tool to demonstrate custom benchmark tool integration. | [evalscopeplugin](../../../../contrib/optix/evalscopeplugin/) |
+| aisbench_auto | Benchmark tool (`-b`) | — | Runs an external AISBench automation tool, supports prefix warmup and repeated benchmark runs, and uses the final measured run. Supports standard optimization, single-side PD searches, and full-service load fine-tuning. | [aisbench_auto](../../../../contrib/optix/aisbench_auto/) |
+
+Install extensions in the same Python environment as OptiX. For example, after running `uv sync` from the repository root, run `uv pip install --no-deps -e contrib/optix/aisbench_auto`. Run `uv run --no-sync msmodeling optix --help` and check that `aisbench_auto` appears among the `-b` choices.
+
+Before using `-b aisbench_auto`, set up the external `aisbench_test.py` script and its dependencies, then configure the tool path and a dedicated output directory in `[aisbench_auto]`. The plugin clears that directory before each benchmark run. See the [standard optimization example](../../../../contrib/optix/aisbench_auto/config.example.toml) and the [PD disaggregation example](../../../../contrib/optix/aisbench_auto/config.pd.example.toml).
 
 > Plugins are registered through Python entry points. For details about custom plugin development and usage, see [Procedure for Developing the Custom Plugin](../msmodeling_optix_plugin_user_guide.md).
 
