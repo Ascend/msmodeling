@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
@@ -301,6 +302,72 @@ class TestAisBenchInit(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="error")
         with pytest.raises(ValueError, match="execution failed"):
             AisBench(config=mock_config)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # Existing value is flipped to True
+        ("generation_kwargs=dict(ignore_eos=False, temperature=0.5)", "ignore_eos=True"),
+        # Missing key is inserted for dict(...), including multi-line form
+        ("generation_kwargs=dict(\n    temperature=0.5,\n)", "ignore_eos=True"),
+        # Empty dict
+        ("generation_kwargs=dict()", "ignore_eos=True"),
+        # Dict literal uses a string key
+        ('generation_kwargs={"temperature": 0.5}', '"ignore_eos": True'),
+        # Dict literal with existing False is flipped too (quoted key + colon separator)
+        ('generation_kwargs={"ignore_eos": False, "temperature": 0.5}', '"ignore_eos": True'),
+    ],
+)
+def test_ais_bench_before_run_forces_ignore_eos(tmp_path, source, expected):
+    model_file = tmp_path / "model.py"
+    model_file.write_text(f"models = [dict({source})]\n", encoding="utf-8")
+    bench = object.__new__(AisBench)
+    bench.config = SimpleNamespace(output_path=str(tmp_path / "out"))
+    bench.model_config_path = model_file
+    bench.env = {}
+    bench.command = []
+    bench.work_path = tmp_path
+    bench._runtime_ctx = None
+    bench.before_run(())
+    text = model_file.read_text(encoding="utf-8")
+    assert expected in text
+    assert "ignore_eos=False" not in text
+    assert '"ignore_eos": False' not in text
+    compile(text, "<models>", "exec")
+
+
+def _run_before_run(tmp_path, source):
+    model_file = tmp_path / "model.py"
+    model_file.write_text(source, encoding="utf-8")
+    bench = object.__new__(AisBench)
+    bench.config = SimpleNamespace(output_path=str(tmp_path / "out"))
+    bench.model_config_path = model_file
+    bench.env = {}
+    bench.command = []
+    bench.work_path = tmp_path
+    bench._runtime_ctx = None
+    bench.before_run(())
+    return model_file.read_text(encoding="utf-8")
+
+
+def test_ignore_eos_ignores_similar_names(tmp_path):
+    # my_ignore_eos must not be treated as an ignore_eos assignment; the real
+    # generation_kwargs still receives an inserted ignore_eos=True.
+    text = _run_before_run(
+        tmp_path,
+        "my_ignore_eos = False\nmodels = [dict(generation_kwargs=dict(temperature=0.5))]\n",
+    )
+    assert "my_ignore_eos = False" in text  # untouched
+    assert "ignore_eos=True" in text  # inserted into generation_kwargs
+    compile(text, "<models>", "exec")
+
+
+def test_ignore_eos_raises_when_not_rewritable(tmp_path):
+    # No generation_kwargs and no ignore_eos assignment: cannot guarantee True,
+    # so fail loudly instead of silently running with EOS truncation.
+    with pytest.raises(ValueError):
+        _run_before_run(tmp_path, "models = [dict(type=object)]\n")
 
 
 class TestAisBenchGetPerformanceMetric(unittest.TestCase):
@@ -603,7 +670,8 @@ class TestAisBenchBeforeRun(unittest.TestCase):
         tmp_dir = tempfile.mkdtemp()
         config_file = os.path.join(tmp_dir, "config.py")
         with open(config_file, "w", encoding="utf-8") as f:
-            f.write("request_rate = 10,\nbatch_size = 100,\n")
+            # generation_kwargs is required by before_run's forced ignore_eos logic
+            f.write("request_rate = 10,\nbatch_size = 100,\nmodels = [dict(generation_kwargs=dict(temperature=0.5))]\n")
 
         # Create a proper AisBench mock by patching __init__
         with patch.object(AisBench, "__init__", lambda self, **kwargs: None):
@@ -655,6 +723,8 @@ class TestAisBenchBeforeRun(unittest.TestCase):
             content = f.read()
         assert "batch_size = 64," in content
         assert "request_rate = 5.0," in content
+        assert "ignore_eos=True" in content
+        compile(content, str(config_file), "exec")
 
 
 class TestAisBenchBackup(unittest.TestCase):

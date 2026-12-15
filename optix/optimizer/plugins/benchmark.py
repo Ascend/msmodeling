@@ -85,6 +85,13 @@ def parse_result(res):
 class AisBench(BenchmarkInterface):
     required_executable = "ais_bench"
 
+    # Matches a literal ``ignore_eos`` assignment (``=`` or ``:`` separator, optionally
+    # quoted keys) with a True/False/None value, word-bounded so ``my_ignore_eos`` and
+    # ``ignore_eos_field`` are excluded.
+    _IGNORE_EOS_ASSIGN_RE = re.compile(
+        r"(?P<prefix>(?<![\w'\"])(?:['\"]ignore_eos['\"]|ignore_eos)(?![\w])\s*[:=]\s*)(?:True|False|None)"
+    )
+
     def __init__(self, *args, config: Optional[AisBenchConfig] = None, **kwargs):
         if config:
             self.config = config
@@ -322,6 +329,23 @@ class AisBench(BenchmarkInterface):
                     if concurrency is None:
                         concurrency = 1000
                     lines[i] = lines[i].replace(_res.group(), f"batch_size = {concurrency},")
+
+        # Force ignore_eos=True: otherwise generation stops at EOS early, making the actual
+        # output length shorter than max_out_len and TPOT/throughput incomparable across candidates
+        text = "".join(lines)
+        text, flipped = self._IGNORE_EOS_ASSIGN_RE.subn(r"\g<prefix>True", text)
+        if flipped == 0:
+            # No assignment yet: insert into every generation_kwargs literal
+            # (dict(...) takes a keyword, a {} literal takes a string key).
+            before = text
+            text = re.sub(r"(generation_kwargs\s*=\s*dict\()", r"\g<1>ignore_eos=True, ", text)
+            text = re.sub(r"(generation_kwargs\s*=\s*\{)", r'\g<1>"ignore_eos": True, ', text)
+            if text == before:
+                raise ValueError(
+                    f"{self.model_config_path}: cannot force ignore_eos=True; "
+                    "no rewritable generation_kwargs literal or ignore_eos assignment found"
+                )
+        lines = text.splitlines(keepends=True)
 
         # Write the modified content back to the file
         with open_file(self.model_config_path, "w", encoding="utf-8") as f:

@@ -1056,7 +1056,11 @@ def test_aisbench_restores_original_config_bytes_after_refinement(tmp_path):
     from optix.optimizer.plugins.benchmark import AisBench
 
     config = tmp_path / "model.py"
-    original = b"models = [dict(model='old', host_ip='old', host_port=8900, batch_size=4, request_rate=0,)]\r\n"
+    # generation_kwargs is required by before_run's forced ignore_eos logic.
+    original = (
+        b"models = [dict(model='old', host_ip='old', host_port=8900, batch_size=4, "
+        b"request_rate=0, generation_kwargs=dict(temperature=0.5,))]\r\n"
+    )
     config.write_bytes(original)
     benchmark = AisBench.__new__(AisBench)
     benchmark.config = SimpleNamespace(output_path=tmp_path / "output")
@@ -1067,6 +1071,7 @@ def test_aisbench_restores_original_config_bytes_after_refinement(tmp_path):
             benchmark.before_run(tuple(load_fields()))
         bound = config.read_text()
         assert "192.0.2.10" in bound and "8000" in bound and "demo" in bound
+        assert "ignore_eos=True" in bound
     finally:
         benchmark.restore_service_endpoint()
     assert config.read_bytes() == original
