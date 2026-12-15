@@ -457,6 +457,11 @@ def main():
             for idx, trial in enumerate(read_json(path).get("trials", [])):
                 if trial.get("early_exit") or (trial.get("performance") or {}).get("early_exit"):
                     continue
+                if (trial.get("metadata") or {}).get("source") == "engine-baseline":
+                    # The mirrored baseline round-0 record serves statistics tools only;
+                    # it has no candidate archive or PD context of its own, so it must
+                    # never compete for best-config export.
+                    continue
                 fitness = trial.get("fitness")
                 if trial.get("error") is not None or not isinstance(fitness, (int, float)) or not isfinite(fitness):
                     continue

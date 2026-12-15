@@ -26,6 +26,9 @@ Agent mode runs exactly one candidate per round (rounds ≡ trials), so the two
 gates are equivalent and the larger one effectively wins. Only successful
 trials (``error is None`` and finite ``fitness``) count, matching
 ``AgentOptimizer._scan_completed_rounds``.
+Trials mirrored from the engine baseline (``metadata.source ==
+"engine-baseline"``) are excluded: they serve statistics tools only and must
+not satisfy convergence gates.
 
 This module is intentionally stdlib-only so it can be unit-tested hermetically.
 """
@@ -52,7 +55,11 @@ def _load_trials(run_dir: Path) -> List[Dict[str, Any]]:
             data = json.loads(results_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        trials.extend(t for t in data.get("trials", []) if _is_successful_trial(t))
+        trials.extend(
+            t
+            for t in data.get("trials", [])
+            if _is_successful_trial(t) and (t.get("metadata") or {}).get("source") != "engine-baseline"
+        )
     return trials
 
 

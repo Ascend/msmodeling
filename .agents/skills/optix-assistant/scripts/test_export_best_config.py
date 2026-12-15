@@ -149,6 +149,38 @@ def test_speculative_container_merge_and_atomicity():
     assert "--speculative-config" not in argv_off
 
 
+def test_export_skips_mirrored_baseline_round0(tmp_path, monkeypatch):
+    # round-0 基线镜像只服务统计工具：即便它 fitness 最低且无 SLO 合规候选，
+    # 导出也不得选中它（无候选归档与 PD 上下文，选中会归档报错）。
+    config = tmp_path / "config.toml"
+    config.write_text('[vllm.command]\nmodel="model path"\nserved_model_name="served"\nhost="10.0.0.1"\nport="9000"\n')
+    archive_context(tmp_path, config, {"tp": 8})
+    (tmp_path / "results.round-0.json").write_text(
+        json.dumps(
+            {
+                "round": 0,
+                "trials": [
+                    {
+                        "candidate_id": "baseline",
+                        "params": {"tp": 999},
+                        "fitness": 0.5,
+                        "error": None,
+                        "performance": {"throughput": 200},
+                        "metadata": {"round_id": 0, "trial_type": "optimization", "source": "engine-baseline"},
+                    }
+                ],
+            }
+        )
+    )
+    (tmp_path / "results.round-1.json").write_text(
+        json.dumps({"trials": [{"candidate_id": "r1-a", "params": {"tp": 8}, "fitness": 1.0, "slo_violated": True}]})
+    )
+    monkeypatch.setattr(sys, "argv", ["export_best_config.py", "--run-dir", str(tmp_path)])
+    load_module().main()
+    handoff = json.loads((tmp_path / "optimizer_config_handoff.json").read_text())
+    assert handoff["recommended_params"]["tp"] == 8
+
+
 def test_export_uses_archived_context_config(tmp_path, monkeypatch):
     config = tmp_path / "config.toml"
     config.write_text(

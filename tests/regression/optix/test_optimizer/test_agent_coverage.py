@@ -18,6 +18,7 @@
 
 import contextlib
 import json
+import pathlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -270,3 +271,317 @@ def test_pd_single_round_failure_still_reports_no_trials(tmp_path, monkeypatch):
     joined = '\n'.join(records)
     assert 'no successful trials' in joined
     assert 'Agent optimization complete' not in joined
+
+
+def test_baseline_mirrored_to_results_round0(tmp_path):
+    """ISSUE-024: baseline must be readable by tools that only scan results.round-*.json."""
+    perf = PerformanceIndex(
+        generate_speed=100,
+        time_to_first_token=0.5,
+        time_per_output_token=0.02,
+        success_rate=1,
+        throughput=200,
+    )
+    pso = SimpleNamespace(
+        default_res=perf,
+        default_fitness=1.0,
+        scheduler=SimpleNamespace(simulate_run_info=[SimpleNamespace(name='tp', value=8)]),
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    optimizer._write_baseline_results_round0()
+
+    path = tmp_path / 'results.round-0.json'
+    assert path.exists()
+    payload = json.loads(path.read_text(encoding='utf-8'))
+    assert payload['round'] == 0
+    trial = payload['trials'][0]
+    assert trial['candidate_id'] == 'baseline'
+    assert trial['fitness'] == 1.0
+    assert trial['params'] == {'tp': 8}
+    assert trial['metadata']['round_id'] == 0
+    assert trial['metadata']['source'] == 'engine-baseline'
+    assert trial['performance']['generate_speed'] == 100
+
+    before = path.read_text(encoding='utf-8')
+    optimizer._write_baseline_results_round0()
+    assert path.read_text(encoding='utf-8') == before
+
+
+def test_baseline_mirrored_from_checkpoint_round0(tmp_path):
+    """ISSUE-024: checkpoint-resumed runs must also expose the baseline in results.round-0.json."""
+    perf_payload = {
+        "generate_speed": 100,
+        "time_to_first_token": 0.5,
+        "time_per_output_token": 0.02,
+        "success_rate": 1,
+        "throughput": 200,
+    }
+    (tmp_path / 'baseline.json').write_text(json.dumps({"fitness": 1.0, "performance": perf_payload}), encoding='utf-8')
+    pso = SimpleNamespace(
+        default_res=None,
+        default_fitness=float('inf'),
+        scheduler=SimpleNamespace(simulate_run_info=[SimpleNamespace(name='tp', value=8)]),
+        prepare_plugin=lambda: None,
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    optimizer._ensure_baseline()
+
+    assert getattr(pso, '_baseline_from_checkpoint') is True
+    path = tmp_path / 'results.round-0.json'
+    assert path.exists()
+    payload = json.loads(path.read_text(encoding='utf-8'))
+    trial = payload['trials'][0]
+    assert trial['candidate_id'] == 'baseline'
+    assert trial['fitness'] == 1.0
+    # 镜像统一发生在插件准备之后（prepare_plugin 装配 simulate_run_info），
+    # params 不再是 checkpoint 恢复路径下的空字典。
+    assert trial['params'] == {'tp': 8}
+
+
+def test_baseline_mirror_pd_checkpoint_params_fallback(tmp_path):
+    """PD checkpoint 恢复时插件字段缺失，params 必须回退 baseline.json 的 pd_parameters。"""
+    perf_payload = {
+        'generate_speed': 100,
+        'time_to_first_token': 0.5,
+        'time_per_output_token': 0.02,
+        'success_rate': 1,
+        'throughput': 200,
+    }
+    (tmp_path / 'baseline.json').write_text(
+        json.dumps(
+            {
+                'fitness': 1.0,
+                'performance': perf_payload,
+                'pd_launch_plan': {'layout': {}},
+                'pd_parameters': {'tp': 4, 'dp': 2},
+            }
+        ),
+        encoding='utf-8',
+    )
+    scheduler = SimpleNamespace(
+        engine='vllm_pd',
+        simulate_run_info=[],
+        pd_trial_purpose='resume',
+        pd_agent_context={'roles': {}},
+    )
+    pso = SimpleNamespace(
+        default_res=None,
+        default_fitness=float('inf'),
+        scheduler=scheduler,
+        prepare_plugin=lambda: None,
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    optimizer._ensure_baseline()
+
+    trial = json.loads((tmp_path / 'results.round-0.json').read_text(encoding='utf-8'))['trials'][0]
+    assert trial['params'] == {'tp': 4, 'dp': 2}
+
+
+def test_baseline_mirror_non_pd_checkpoint_params_fallback(tmp_path):
+    """非 PD checkpoint 恢复时，镜像同样必须回读通用参数快照。"""
+    perf_payload = {
+        'generate_speed': 100,
+        'time_to_first_token': 0.5,
+        'time_per_output_token': 0.02,
+        'success_rate': 1,
+        'throughput': 200,
+    }
+    (tmp_path / 'baseline.json').write_text(
+        json.dumps({'fitness': 1.0, 'performance': perf_payload, 'parameters': {'tp': 8}}),
+        encoding='utf-8',
+    )
+    pso = SimpleNamespace(
+        default_res=PerformanceIndex(**perf_payload),
+        default_fitness=1.0,
+        scheduler=SimpleNamespace(engine='vllm', simulate_run_info=[]),
+        prepare_plugin=lambda: None,
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    optimizer._ensure_baseline()
+
+    payload = json.loads((tmp_path / 'baseline.json').read_text(encoding='utf-8'))
+    assert payload['parameters'] == {'tp': 8}
+    trial = json.loads((tmp_path / 'results.round-0.json').read_text(encoding='utf-8'))['trials'][0]
+    assert trial['params'] == {'tp': 8}
+
+
+def test_baseline_mirror_rewrites_existing_empty_params(tmp_path):
+    """旧版本留下的空 params 镜像必须补写，不能因文件存在而永久跳过。"""
+    perf_payload = {
+        'generate_speed': 100,
+        'time_to_first_token': 0.5,
+        'time_per_output_token': 0.02,
+        'success_rate': 1,
+        'throughput': 200,
+    }
+    (tmp_path / 'baseline.json').write_text(
+        json.dumps({'fitness': 1.0, 'performance': perf_payload, 'pd_parameters': {'tp': 4}}),
+        encoding='utf-8',
+    )
+    results_path = tmp_path / 'results.round-0.json'
+    results_path.write_text(
+        json.dumps(
+            {
+                'round': 0,
+                'trials': [
+                    {
+                        'candidate_id': 'baseline',
+                        'params': {},
+                        'fitness': 1.0,
+                        'metadata': {'source': 'engine-baseline'},
+                    }
+                ],
+            }
+        ),
+        encoding='utf-8',
+    )
+    pso = SimpleNamespace(
+        default_res=PerformanceIndex(**perf_payload),
+        default_fitness=1.0,
+        scheduler=SimpleNamespace(engine='vllm_pd', simulate_run_info=[]),
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    optimizer._write_baseline_results_round0()
+
+    trial = json.loads(results_path.read_text(encoding='utf-8'))['trials'][0]
+    assert trial['params'] == {'tp': 4}
+
+
+def test_baseline_mirror_skips_without_default_res(tmp_path):
+    """ISSUE-024: nothing to mirror when the engine produced no baseline result."""
+    pso = SimpleNamespace(
+        default_res=None,
+        default_fitness=float('inf'),
+        scheduler=SimpleNamespace(simulate_run_info=[]),
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+
+    optimizer._write_baseline_results_round0()
+
+    assert not (tmp_path / 'results.round-0.json').exists()
+
+
+def test_baseline_mirror_failure_logs_warning(tmp_path, monkeypatch):
+    """ISSUE-024: mirroring failures must be reported without aborting the run."""
+    perf = PerformanceIndex(
+        generate_speed=100,
+        time_to_first_token=0.5,
+        time_per_output_token=0.02,
+        success_rate=1,
+        throughput=200,
+    )
+    pso = SimpleNamespace(
+        default_res=perf,
+        default_fitness=1.0,
+        scheduler=SimpleNamespace(simulate_run_info=[SimpleNamespace(name='tp', value=8)]),
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+    records = []
+    handler_id = logger.add(lambda message: records.append(message.record['message']), level='WARNING')
+    broken_write_text = Mock(side_effect=OSError('disk full'))
+    monkeypatch.setattr(pathlib.Path, 'write_text', broken_write_text)
+    try:
+        optimizer._write_baseline_results_round0()
+    finally:
+        logger.remove(handler_id)
+
+    broken_write_text.assert_called_once()
+    assert not (tmp_path / 'results.round-0.json').exists()
+    assert any('Failed to mirror baseline' in message for message in records)
+
+
+def test_coverage_excludes_mirrored_baseline_from_convergence(tmp_path):
+    """基线镜像只服务统计工具：不得计入收敛门槛（否则 4 轮门槛 3 轮就提前停止）。"""
+    baseline_trial = {
+        'candidate_id': 'baseline',
+        'params': {'tp': 8},
+        'fitness': 1.0,
+        'error': None,
+        'metadata': {'round_id': 0, 'trial_type': 'optimization', 'source': 'engine-baseline'},
+    }
+    (tmp_path / 'results.round-0.json').write_text(json.dumps({'round': 0, 'trials': [baseline_trial]}))
+    for round_id in range(1, 4):
+        (tmp_path / f'results.round-{round_id}.json').write_text(
+            json.dumps(
+                {
+                    'round': round_id,
+                    'trials': [
+                        {
+                            'candidate_id': f'r{round_id}-a',
+                            'params': {'tp': 8},
+                            'fitness': 1.2,
+                            'error': None,
+                            'metadata': {'round_id': round_id},
+                        }
+                    ],
+                }
+            )
+        )
+
+    coverage = search_space_coverage(tmp_path, min_rounds=4, min_trials=4)
+
+    assert coverage['rounds_done'] == 3
+    assert coverage['trials_done'] == 3
+    assert coverage['ok'] is False
+
+    (tmp_path / 'results.round-4.json').write_text(
+        json.dumps(
+            {
+                'round': 4,
+                'trials': [
+                    {
+                        'candidate_id': 'r4-a',
+                        'params': {'tp': 8},
+                        'fitness': 1.2,
+                        'error': None,
+                        'metadata': {'round_id': 4},
+                    }
+                ],
+            }
+        )
+    )
+
+    coverage = search_space_coverage(tmp_path, min_rounds=4, min_trials=4)
+
+    assert coverage['ok'] is True
+
+
+def test_baseline_mirror_atomic_failure_cleans_up_and_recovers(tmp_path, monkeypatch):
+    """半写失败不得留下损坏的 results.round-0.json：失败清理临时文件，恢复后可重新补写。"""
+    perf = PerformanceIndex(
+        generate_speed=100,
+        time_to_first_token=0.5,
+        time_per_output_token=0.02,
+        success_rate=1,
+        throughput=200,
+    )
+    pso = SimpleNamespace(
+        default_res=perf,
+        default_fitness=1.0,
+        scheduler=SimpleNamespace(simulate_run_info=[SimpleNamespace(name='tp', value=8)]),
+    )
+    optimizer = AgentOptimizer(pso=pso, agent_config=AgentOptimizerConfig(), run_dir=tmp_path)
+    records = []
+    handler_id = logger.add(lambda message: records.append(message.record['message']), level='WARNING')
+    broken_replace = Mock(side_effect=OSError('disk full'))
+    try:
+        with monkeypatch.context() as m:
+            m.setattr('optix.optimizer.agentic.orchestrator.os.replace', broken_replace)
+            optimizer._write_baseline_results_round0()
+    finally:
+        logger.remove(handler_id)
+
+    broken_replace.assert_called_once()
+    assert not (tmp_path / 'results.round-0.json').exists()
+    assert not (tmp_path / 'results.round-0.json.tmp').exists()
+    assert any('Failed to mirror baseline' in message for message in records)
+
+    optimizer._write_baseline_results_round0()
+
+    mirrored = json.loads((tmp_path / 'results.round-0.json').read_text(encoding='utf-8'))
+    assert mirrored['trials'][0]['candidate_id'] == 'baseline'
