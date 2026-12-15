@@ -34,12 +34,13 @@ Outputs results/op_comparison.json with per-kernel-type rows:
 import argparse
 import csv
 import json
+import logging
+import math
 import os
 from collections import defaultdict
 from typing import Any
 
 import yaml
-
 
 DEFAULT_DATA_DIR = (
     "tensor_cast/performance_model/profiling_database/data"
@@ -49,6 +50,7 @@ DEFAULT_DATA_DIR = (
 TRACE_DIR = "docs/perf_database/forward_pass_traces"
 
 TC_UNMODELED_STATUS = "TC\u672a\u5efa\u6a21"
+NO_PROF_SAMPLE_STATUS = "无prof样本"
 SCENARIO_SEPARATOR = "\u2014"
 TC_LATENCY_HEADER = "TC(\u03bcs)"
 TC_COUNT_HEADER = "TC\u6b21\u6570"
@@ -108,17 +110,31 @@ def parse_profiling_by_type(trace_csv: str) -> dict[str, dict[str, Any]]:
     take max(duration) per group (parallel HCCL + AICPU streams).
     Non-hcom kernels are summed directly.
     """
-    stats: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"total_us": 0.0, "count": 0}
-    )
+    stats: dict[str, dict[str, Any]] = defaultdict(lambda: {"total_us": 0.0, "count": 0})
     hcom_groups: dict[tuple[int, str], float] = {}
+    missing_counts: dict[str, int] = defaultdict(int)
 
     with open(trace_csv, encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             kt = row.get("Type", "").strip()
             if not kt:
                 continue
-            dur = float(row.get("Duration(us)", 0))
+            raw_dur = row.get("Duration(us)")
+            if raw_dur is None or not str(raw_dur).strip():
+                # 空单元格或缺列：表示该条记录未采集到时长（被中断、导出截断等）。
+                # 不能按 0μs 计入 count，否则缺测样本会被当成一次真实调用，污染 prof_count。
+                # 逐行证据记在 missing_counts 里，读完 CSV 后按算子聚合告警，避免刷屏。
+                missing_counts[kt] += 1
+                continue
+            try:
+                dur = float(str(raw_dur).strip())
+            except ValueError:
+                # 非空但非数值：说明 CSV 格式异常，跳过该行，不中断整次对比
+                missing_counts[kt] += 1
+                continue
+            if not math.isfinite(dur) or dur < 0:
+                missing_counts[kt] += 1
+                continue
 
             if kt.startswith("hcom_"):
                 start_str = row.get("Start Time(us)", "0").strip()
@@ -137,6 +153,18 @@ def parse_profiling_by_type(trace_csv: str) -> dict[str, dict[str, Any]]:
     for (_, kt), dur in hcom_groups.items():
         stats[kt]["total_us"] += dur
         stats[kt]["count"] += 1
+
+    if missing_counts:
+        log = logging.getLogger(__name__)
+        log.warning(
+            "Skipped %d row(s) with missing or invalid Duration(us): %s",
+            sum(missing_counts.values()),
+            ", ".join(f"{kernel} x{count}" for kernel, count in sorted(missing_counts.items())),
+        )
+        log.warning(
+            "Reported latency/count only cover measured rows; missing samples may inflate the "
+            "reported error ratio for the kernels listed above",
+        )
 
     return dict(stats)
 
@@ -171,9 +199,7 @@ def is_zero_cost(func_name: str, op_mapping: dict) -> bool:
     return bool(entry.get("zero_cost")) if entry else False
 
 
-def extract_tc_from_chrome_trace(
-    trace_path: str, op_mapping: dict
-) -> dict[str, dict[str, Any]]:
+def extract_tc_from_chrome_trace(trace_path: str, op_mapping: dict) -> dict[str, dict[str, Any]]:
     """Extract per-kernel-type TC stats from chrome trace.
 
     The chrome trace contains one event per process_op call across all
@@ -206,14 +232,11 @@ def extract_tc_from_chrome_trace(
             import sys
 
             print(
-                f"Warning: profiling PID not found by name in {trace_path}, "
-                f"using sole PID {profiling_pid}",
+                f"Warning: profiling PID not found by name in {trace_path}, using sole PID {profiling_pid}",
                 file=sys.stderr,
             )
         else:
-            raise ValueError(
-                f"Cannot identify profiling PID in {trace_path}. Found PIDs: {pids}"
-            )
+            raise ValueError(f"Cannot identify profiling PID in {trace_path}. Found PIDs: {pids}")
 
     stats: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
@@ -257,10 +280,7 @@ def extract_tc_from_chrome_trace(
                 except (ValueError, SyntaxError):
                     skd = None
                 # Guard: must be list of (name, dur) pairs
-                if not (
-                    isinstance(skd, list)
-                    and all(isinstance(x, (list, tuple)) and len(x) == 2 for x in skd)
-                ):
+                if not (isinstance(skd, list) and all(isinstance(x, (list, tuple)) and len(x) == 2 for x in skd)):
                     skd = None
 
             if skd:
@@ -363,16 +383,17 @@ def build_comparison(scenario: dict, op_mapping: dict) -> list[dict]:
         prof_per_fwd_us = prof_info["total_us"] / n_fwd if n_fwd > 0 else 0
         prof_count = prof_info["count"] / n_fwd if n_fwd > 0 else 0
 
-        error_pct = (
-            (tc_total_us - prof_per_fwd_us) / prof_per_fwd_us * 100
-            if prof_per_fwd_us > 0
-            else 0
-        )
-        count_error_pct = (
-            (tc_count - prof_count) / prof_count * 100 if prof_count > 0 else 0
-        )
+        # 是否有样本看 count（解析器会保留显式 Duration(us)=0.0 的记录）；
+        # 能否算相对误差才看时长是否为正，否则保留 None，而不是算成 0%
+        has_prof_sample = prof_count > 0
+        can_compute_error = prof_per_fwd_us > 0
+        error_pct = (tc_total_us - prof_per_fwd_us) / prof_per_fwd_us * 100 if can_compute_error else None
+        count_error_pct = (tc_count - prof_count) / prof_count * 100 if prof_count > 0 else None
 
         status = tc_info["status"] if kt in tc_stats else TC_UNMODELED_STATUS
+        if not has_prof_sample and kt in tc_stats:
+            # TC 有该 kernel 但 profiling 侧无有效样本：单独标记，避免和 TC 未建模混淆
+            status = NO_PROF_SAMPLE_STATUS
 
         rows.append(
             {
@@ -381,9 +402,9 @@ def build_comparison(scenario: dict, op_mapping: dict) -> list[dict]:
                 "tc_total_us": round(tc_total_us, 1),
                 "tc_count": tc_count,
                 "prof_per_fwd_us": round(prof_per_fwd_us, 1),
-                "prof_count": int(round(prof_count)),
-                "error_pct": round(error_pct, 1),
-                "count_error_pct": round(count_error_pct, 1),
+                "prof_count": round(prof_count),
+                "error_pct": round(error_pct, 1) if error_pct is not None else None,
+                "count_error_pct": (round(count_error_pct, 1) if count_error_pct is not None else None),
                 "status": status,
             }
         )
@@ -396,16 +417,11 @@ def build_comparison(scenario: dict, op_mapping: dict) -> list[dict]:
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Generate per-operator TC vs Profiling comparison data"
-    )
+    parser = argparse.ArgumentParser(description="Generate per-operator TC vs Profiling comparison data")
     parser.add_argument(
         "--trace-dir",
         default=TRACE_DIR,
-        help=(
-            "Directory with forward-pass trace CSVs "
-            "(default: docs/perf_database/forward_pass_traces)"
-        ),
+        help=("Directory with forward-pass trace CSVs (default: docs/perf_database/forward_pass_traces)"),
     )
     parser.add_argument(
         "--data-dir",
@@ -448,17 +464,19 @@ def main():
         print("-" * 115)
         for r in rows[:15]:
             pf_pct = r["prof_per_fwd_us"] / total_prof * 100 if total_prof > 0 else 0
+            latency_err = "-" if r["error_pct"] is None else f"{r['error_pct']:.1f}%"
+            count_err = "-" if r["count_error_pct"] is None else f"{r['count_error_pct']:.1f}%"
             print(
                 f"{r['kernel_type']:<35} {r['tc_total_us']:>12.1f} "
                 f"{r['tc_count']:>7d} "
                 f"{r['prof_per_fwd_us']:>12.1f} {r['prof_count']:>8.0f} "
-                f"{r['error_pct']:>8.1f}% {r['count_error_pct']:>8.1f}% "
+                f"{latency_err:>9} {count_err:>9} "
                 f"{pf_pct:>7.1f}% {r['status']:<6}"
             )
         print(f"{'TOTAL':<35} {total_tc:>12.1f} {'':>7} {total_prof:>12.1f}")
 
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
-    with open(args.output, "w") as f:
+    with open(args.output, "w", encoding="utf-8") as f:
         json.dump(all_results, f, indent=2, ensure_ascii=False)
     print(f"\nSaved to {args.output}")
 

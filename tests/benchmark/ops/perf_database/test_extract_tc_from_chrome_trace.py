@@ -341,6 +341,145 @@ class TestParseProfilingByType:
         assert stats["RmsNorm"]["total_us"] == pytest.approx(10.0)
         assert stats["RmsNorm"]["count"] == 1
 
+    def test_empty_duration_cell_skips_row_without_counting(self, tmp_path):
+        """空 Duration(us) 不中断解析，但也不得当成 0μs 样本计入 count。"""
+        csv_path = tmp_path / "prof.csv"
+        csv_path.write_text(
+            "Type,Duration(us),Start Time(us),Input Shapes"
+            + chr(10)
+            + 'MatMulV2,2.5,1000.0,""'
+            + chr(10)
+            + 'Add,,1500.0,""'
+            + chr(10)
+            + 'hcom_allReduce_,,2000.0,""'
+            + chr(10),
+        )
+        from generate_op_comparison import parse_profiling_by_type
+
+        stats = parse_profiling_by_type(str(csv_path))
+        assert stats["MatMulV2"]["total_us"] == pytest.approx(2.5)
+        assert stats["MatMulV2"]["count"] == 1
+        # 缺测行被跳过，不会以 0μs 的形式出现在统计里
+        assert "Add" not in stats
+        assert "hcom_allReduce_" not in stats
+
+    def test_missing_duration_column_skips_rows(self, tmp_path):
+        """整列缺失时不中断，但也不产出伪造的 0μs 样本。"""
+        csv_path = tmp_path / "prof.csv"
+        csv_path.write_text("Type,Start Time(us)" + chr(10) + "MatMulV2,1000.0" + chr(10))
+        from generate_op_comparison import parse_profiling_by_type
+
+        stats = parse_profiling_by_type(str(csv_path))
+        assert stats == {}
+
+    def test_non_numeric_duration_warns_and_skips_row(self, tmp_path, caplog):
+        """非空但非数值的 Duration(us) 应告警并跳过该行，而不是静默归零计数。"""
+        csv_path = tmp_path / "prof.csv"
+        csv_path.write_text(
+            "Type,Duration(us),Start Time(us)"
+            + chr(10)
+            + 'MatMulV2,"12.5 us",1000.0'
+            + chr(10)
+            + "RmsNorm,10.0,2000.0"
+            + chr(10)
+        )
+        from generate_op_comparison import parse_profiling_by_type
+
+        with caplog.at_level("WARNING", logger="generate_op_comparison"):
+            stats = parse_profiling_by_type(str(csv_path))
+
+        assert "MatMulV2 x1" in caplog.text
+        assert "Skipped 1 row(s)" in caplog.text
+        assert "MatMulV2" not in stats
+        assert stats["RmsNorm"]["total_us"] == pytest.approx(10.0)
+
+    @pytest.mark.parametrize("bad_value", ["nan", "inf", "-5"])
+    def test_non_finite_or_negative_duration_skips_row(self, tmp_path, bad_value, caplog):
+        """nan/inf/负数时长同样不能当成有效样本。"""
+        csv_path = tmp_path / "prof.csv"
+        csv_path.write_text(
+            "Type,Duration(us),Start Time(us)"
+            + chr(10)
+            + f"MatMulV2,{bad_value},1000.0"
+            + chr(10)
+            + "RmsNorm,10.0,2000.0"
+            + chr(10)
+        )
+        from generate_op_comparison import parse_profiling_by_type
+
+        with caplog.at_level("WARNING", logger="generate_op_comparison"):
+            stats = parse_profiling_by_type(str(csv_path))
+
+        assert "MatMulV2 x1" in caplog.text
+        assert "MatMulV2" not in stats
+        assert stats["RmsNorm"]["count"] == 1
+
+    def test_partially_missing_kernel_warns_once_with_skip_count(self, tmp_path, caplog):
+        """同一算子部分记录缺耗时：只统计有效行，并按算子聚合告警（不逐行刷屏）。"""
+        csv_path = tmp_path / "prof.csv"
+        csv_path.write_text(
+            "Type,Duration(us),Start Time(us)"
+            + chr(10)
+            + "MatMulV2,20,1000.0"
+            + chr(10)
+            + "MatMulV2,,2000.0"
+            + chr(10)
+            + "RmsNorm,10.0,3000.0"
+            + chr(10)
+        )
+        from generate_op_comparison import parse_profiling_by_type
+
+        with caplog.at_level("WARNING", logger="generate_op_comparison"):
+            stats = parse_profiling_by_type(str(csv_path))
+
+        # 只统计有效行：缺测行既不计次数也不按 0μs 参与均值
+        assert stats["MatMulV2"]["total_us"] == pytest.approx(20.0)
+        assert stats["MatMulV2"]["count"] == 1
+        assert stats["RmsNorm"]["count"] == 1
+        # 按算子聚合，一条告警说明缺了几行
+        assert "MatMulV2 x1" in caplog.text
+        assert "Skipped 1 row(s)" in caplog.text
+        assert len([r for r in caplog.records if "MatMulV2 x1" in r.getMessage()]) == 1
+
+    def test_main_in_process_marks_missing_sample_as_dash(self, tmp_path, monkeypatch, capsys):
+        """CLI 入口：算子在 profiling 里没有样本时，误差列应显示 "-" 而不是 0.0%。"""
+        (tmp_path / "results").mkdir()
+        (tmp_path / "results" / "qwen3_prefill_m6.json").write_text('{"n_forward_passes":1}', encoding="utf-8")
+        (tmp_path / "results" / "qwen3_pf_trace.json").write_text(
+            json.dumps({"traceEvents": [_x_event("aten.mm", 20, kernel_type="MatMulV2", pid=0)]}),
+            encoding="utf-8",
+        )
+        (tmp_path / "traces").mkdir()
+        # 只有表头：该算子在 CSV 里没有实测样本
+        (tmp_path / "traces" / "qwen3-32b_pf_4112tok.csv").write_text(
+            "Type,Duration(us),Start Time(us)" + chr(10), encoding="utf-8"
+        )
+        out = tmp_path / "out.json"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "generate_op_comparison.py",
+                "--trace-dir",
+                "traces",
+                "--data-dir",
+                "database",
+                "--output",
+                str(out),
+            ],
+        )
+        from generate_op_comparison import main
+
+        main()
+
+        printed = capsys.readouterr().out
+        rows = json.loads(out.read_text(encoding="utf-8"))["Qwen3 PF"]
+        assert rows[0]["kernel_type"] == "MatMulV2"
+        assert rows[0]["error_pct"] is None
+        assert "MatMulV2" in printed
+        assert "-" in printed
+
     def test_aicpu_skipped(self, tmp_path):
         csv_path = tmp_path / "prof.csv"
         csv_path.write_text(
@@ -494,3 +633,73 @@ class TestBuildComparison:
         mm_row = next(r for r in rows if r["kernel_type"] == "MatMulV2")
         assert mm_row["tc_total_us"] == pytest.approx(20.0)
         assert mm_row["prof_per_fwd_us"] == pytest.approx(50.0)
+
+    def test_kernel_without_profiling_sample_is_not_reported_as_zero_error(self, tmp_path):
+        """某类 kernel 的 Duration 全部为空时，不能输出 0% 误差，应标记为无 prof 样本。"""
+        from generate_op_comparison import NO_PROF_SAMPLE_STATUS, build_comparison
+
+        m6_path = tmp_path / "m6.json"
+        m6_path.write_text(json.dumps({"m6_ratio": 0.95}))
+        tc_path = tmp_path / "tc.json"
+        tc_path.write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        _x_event("aten.mm", 20, kernel_type="MatMulV2", source="MEASURED"),
+                        _x_event("aten.add", 5, kernel_type="Add", source="MEASURED"),
+                    ]
+                }
+            )
+        )
+        prof_path = tmp_path / "prof.csv"
+        prof_path.write_text(
+            "Type,Duration(us),Start Time(us)" + chr(10) + "MatMulV2,50.0,1000.0" + chr(10) + "Add,,2000.0" + chr(10)
+        )
+        rows = build_comparison(
+            {
+                "name": "test",
+                "m6": str(m6_path),
+                "tc_trace": str(tc_path),
+                "trace_csv": str(prof_path),
+            },
+            OP_MAPPING,
+        )
+        add_row = next(r for r in rows if r["kernel_type"] == "Add")
+        assert add_row["prof_count"] == 0
+        assert add_row["error_pct"] is None
+        assert add_row["count_error_pct"] is None
+        assert add_row["status"] == NO_PROF_SAMPLE_STATUS
+
+    def test_zero_duration_sample_is_still_a_sample(self, tmp_path):
+        """显式 Duration(us)=0.0 是「测到 0」而非「未测到」：prof_count 应保留，状态不能是无 prof 样本。"""
+        from generate_op_comparison import NO_PROF_SAMPLE_STATUS, build_comparison
+
+        m6_path = tmp_path / "m6.json"
+        m6_path.write_text(json.dumps({"m6_ratio": 0.95}))
+        tc_path = tmp_path / "tc.json"
+        tc_path.write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        _x_event("aten.mm", 20, kernel_type="MatMulV2", source="MEASURED"),
+                    ]
+                }
+            )
+        )
+        prof_path = tmp_path / "prof.csv"
+        prof_path.write_text("Type,Duration(us),Start Time(us)" + chr(10) + "MatMulV2,0.0,1000.0" + chr(10))
+        rows = build_comparison(
+            {
+                "name": "test",
+                "m6": str(m6_path),
+                "tc_trace": str(tc_path),
+                "trace_csv": str(prof_path),
+            },
+            OP_MAPPING,
+        )
+        row = next(r for r in rows if r["kernel_type"] == "MatMulV2")
+        assert row["prof_count"] == 1
+        assert row["prof_per_fwd_us"] == 0.0
+        assert row["error_pct"] is None
+        assert row["count_error_pct"] == pytest.approx((1 - 1) / 1 * 100)
+        assert row["status"] != NO_PROF_SAMPLE_STATUS
