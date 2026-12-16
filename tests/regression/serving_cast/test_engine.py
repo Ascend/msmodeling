@@ -14,17 +14,43 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import serving_cast.profiler as profiler_package
+from serving_cast import engine as engine_module
+from serving_cast import kv_cache_manager as kv_cache_manager_module
 from serving_cast.engine import BatchScheduler
 from serving_cast.instance import Instance
 from serving_cast.kv_cache_manager import KVCacheManager
 from serving_cast.request import Request, RequestState
 
+PROFILER_INTERFACE_MODULE = "serving_cast.profiler.profiler_interface"
+
 
 class TestBatchScheduler(unittest.TestCase):
+    def setUp(self):
+        # Profiling support depends on the optional CANN stack being importable.
+        # When it is, KVCacheManager consults the global Config singleton, which
+        # these unit tests never build. Pin the hook off so the tests do not
+        # depend on whether ms_service_profiler happens to be installed.
+        #
+        # Patch the module objects that engine/kv_cache_manager imported, not
+        # the ``serving_cast.profiler.profiler_interface`` sys.modules entry:
+        # test_profiler_modules.py imports a fresh copy of that module, which
+        # leaves the package attribute (and sys.modules) pointing at a new
+        # object while production code keeps calling the original one.
+        for interface in (
+            engine_module.profiler_interface,
+            kv_cache_manager_module.profiler_interface,
+        ):
+            patcher = patch.object(interface, "is_profiling_ready", return_value=False)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     @staticmethod
     def _scheduler() -> BatchScheduler:
         scheduler = object.__new__(BatchScheduler)
@@ -147,17 +173,15 @@ class TestBatchScheduler(unittest.TestCase):
         profiler.domain.return_value = profiler
         profiler.span_start.return_value = profiler
 
+        interface = engine_module.profiler_interface
         with (
             patch("serving_cast.engine.Config.get_instance", return_value=SimpleNamespace(enable_profiling=True)),
-            patch("serving_cast.engine.profiler_interface.is_profiling_ready", return_value=True),
-            patch("serving_cast.engine.profiler_interface.Level", SimpleNamespace(INFO="INFO")),
-            patch("serving_cast.engine.profiler_interface.SimProfiler", return_value=profiler),
-            patch(
-                "serving_cast.engine.profiler_interface.get_iter_size_info",
-                return_value=[{"iter_size": 0}],
-            ),
-            patch("serving_cast.engine.profiler_interface.get_batch_type", return_value="Prefill"),
-            patch("serving_cast.engine.profiler_interface.queue_profiler") as queue_profiler,
+            patch.object(interface, "is_profiling_ready", return_value=True),
+            patch.object(interface, "Level", SimpleNamespace(INFO="INFO")),
+            patch.object(interface, "SimProfiler", return_value=profiler),
+            patch.object(interface, "get_iter_size_info", return_value=[{"iter_size": 0}]),
+            patch.object(interface, "get_batch_type", return_value="Prefill"),
+            patch.object(interface, "queue_profiler") as queue_profiler,
             self.assertRaisesRegex(RuntimeError, "stop scheduling loop"),
         ):
             scheduler._scheduling_loop()
@@ -170,6 +194,45 @@ class TestBatchScheduler(unittest.TestCase):
         self.assertEqual(waiting_after, [])
         self.assertIsNot(running_before, running_after)
         self.assertIsNot(waiting_before, waiting_after)
+
+
+class TestProfilingPatchesFollowImportedModule(unittest.TestCase):
+    """Stubs must target the module objects production code actually calls.
+
+    ``test_profiler_modules.py`` imports a fresh copy of
+    ``serving_cast.profiler.profiler_interface`` and drops the old sys.modules
+    entry.  A string target such as
+    ``serving_cast.profiler.profiler_interface.is_profiling_ready`` resolves
+    through the package attribute and would then patch that fresh copy, while
+    ``engine`` and ``kv_cache_manager`` keep calling the object they imported at
+    startup.  This reproduces the reload and checks that patching through those
+    module objects still intercepts the call, so the tests do not depend on
+    collection order.
+    """
+
+    def test_patch_object_survives_interface_module_reload(self):
+        reloaded = types.ModuleType(PROFILER_INTERFACE_MODULE)
+        reloaded.is_profiling_ready = lambda: True
+
+        interface = kv_cache_manager_module.profiler_interface
+        self.assertIs(engine_module.profiler_interface, interface)
+
+        with (
+            patch.dict(sys.modules, {PROFILER_INTERFACE_MODULE: reloaded}),
+            patch.object(profiler_package, "profiler_interface", reloaded, create=True),
+            patch.object(interface, "is_profiling_ready", return_value=False) as hook,
+            patch(f"{PROFILER_INTERFACE_MODULE}.is_profiling_ready", return_value=True) as string_target,
+        ):
+            # The string target lands on the reloaded module, which production
+            # code never calls; the module object it does call keeps our stub.
+            self.assertIs(sys.modules[PROFILER_INTERFACE_MODULE].is_profiling_ready, string_target)
+            self.assertIsNot(interface.is_profiling_ready, string_target)
+
+            manager = KVCacheManager(num_blocks=2, block_size=16)
+            manager.allocate_slots(1, 4)
+
+        hook.assert_called_once_with()
+        string_target.assert_not_called()
 
 
 class TestInstanceHandleKvHandoff(unittest.TestCase):

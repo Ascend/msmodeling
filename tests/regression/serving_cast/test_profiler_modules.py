@@ -20,6 +20,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+import serving_cast.profiler as profiler_package
 
 PROFILER_INTERFACE_MODULE = "serving_cast.profiler.profiler_interface"
 PROFILER_STIME_MODULE = "serving_cast.profiler.profiler_stime"
@@ -344,13 +345,20 @@ class TestProfilerInterface(unittest.TestCase):
         fake_utils.queue_profiler = fake_queue_profiler
         fake_utils.record_kv_cache_free_blocks = fake_record_kv_cache_free_blocks
 
-        with patch.dict(
-            sys.modules,
-            {
-                "serving_cast.profiler.profiler_stime": fake_stime,
-                "serving_cast.profiler.profiler_utils": fake_utils,
-            },
-            clear=False,
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "serving_cast.profiler.profiler_stime": fake_stime,
+                    "serving_cast.profiler.profiler_utils": fake_utils,
+                },
+                clear=False,
+            ),
+            # ``from serving_cast.profiler import profiler_utils`` resolves through
+            # the parent package attribute, which still names the real module once
+            # another test imported it (the engine imports profiler_interface), so
+            # the sys.modules entry above is not enough on its own.
+            patch.object(profiler_package, "profiler_utils", fake_utils, create=True),
         ):
             module = fresh_import(PROFILER_INTERFACE_MODULE)
             module.init_profiling()
