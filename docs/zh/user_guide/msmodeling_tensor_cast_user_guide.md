@@ -409,6 +409,8 @@ FP8、MXFP4 和 MXFP8 线性层量化按 `DeviceProfile.mma_ops` 中的计算能
 
 A5 的 `W4A8_MXFP` 使用 MXFP4 权重、动态 MXFP8 E4M3 激活，两侧每 32 个元素使用一个 E8M0 scale。Linear 与专家分组矩阵乘按实际载荷和 scale 计访存，矩阵计算采用 FP8 MMA 峰值。该解析近似假设片上权重转换与计算重叠，未独立标定转换耗时。
 
+指定目标设备画像时，如果 `op_mapping.yaml` 声明的设备与目标设备不匹配，初始化会报错。请选择在目标设备上采集的数据库，或改用 `analytic` 模型。如果设备声明缺失或为空，程序会向标准错误输出告警并继续加载数据库，跳过设备身份校验。不传入目标设备画像时，仍可离线检查数据库。
+
 对于 VL 模型，可同时设置 `--image-batch-size`、`--image-height` 和 `--image-width` 来描述输入图像数量与分辨率；纯文本模型可省略这些参数。
 
 运行 `python -m cli.inference.text_generate --help` 查看详情。

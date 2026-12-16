@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 import torch
-from tensor_cast.device import CommGrid, InterconnectTopology
+from tensor_cast.device import CommGrid, InterconnectTopology, TEST_DEVICE
 from tensor_cast.model_config import ParallelConfig
 from tensor_cast.performance_model.profiling_database.data_source import QuerySource
 from tensor_cast.performance_model.profiling_database.interpolating_data_source import InterpolatingDataSource
@@ -2204,6 +2204,7 @@ def tiered_comm_dir(tmp_path):
     data_dir = tmp_path / "tiered_comm"
     data_dir.mkdir()
     op_mapping = (
+        f"device: {TEST_DEVICE.name}\n"
         'version: "test"\n'
         "operator_mappings:\n"
         '  "tensor_cast.all_reduce.default":\n'
@@ -2220,6 +2221,7 @@ def tier0_only_comm_dir(tmp_path):
     data_dir = tmp_path / "tier0_only"
     data_dir.mkdir()
     op_mapping = (
+        f"device: {TEST_DEVICE.name}\n"
         'version: "test"\n'
         "operator_mappings:\n"
         '  "tensor_cast.all_reduce.default":\n'
@@ -2236,6 +2238,7 @@ def no_tier_col_comm_dir(tmp_path):
     data_dir = tmp_path / "no_tier_col"
     data_dir.mkdir()
     op_mapping = (
+        f"device: {TEST_DEVICE.name}\n"
         'version: "test"\n'
         "operator_mappings:\n"
         '  "tensor_cast.all_reduce.default":\n'
@@ -2279,6 +2282,7 @@ def test_get_topology_tier_multi_rank_inter():
 def _make_device_profile_with_comm_grid(comm_grid):
     """Wrap a CommGrid in a mock DeviceProfile for ProfilingDataSource."""
     mock_dp = MagicMock()
+    mock_dp.name = TEST_DEVICE.name
     mock_dp.comm_grid = comm_grid
     return mock_dp
 
@@ -3043,7 +3047,7 @@ def test_mlapo_composite_not_rejected():
 
     op_mapping = {
         "version": "test",
-        "device": "TEST",
+        "device": TEST_DEVICE.name,
         "operator_mappings": {
             "tensor_cast.mlapo.default": {
                 "composite": True,
@@ -3056,7 +3060,7 @@ def test_mlapo_composite_not_rejected():
         with open(os.path.join(tmpdir, "op_mapping.yaml"), "w", encoding="utf-8") as f:
             yaml.dump(op_mapping, f)
 
-        ds = ProfilingDataSource(tmpdir, device_profile=MagicMock())
+        ds = ProfilingDataSource(tmpdir, device_profile=TEST_DEVICE)
 
         mock_op = MagicMock()
         mock_op.func = "torch.ops.tensor_cast.mlapo.default"
@@ -3085,7 +3089,7 @@ def test_miss_reason_respects_tc_input_count():
 
     op_mapping = {
         "version": "test",
-        "device": "TEST",
+        "device": TEST_DEVICE.name,
         "operator_mappings": {
             "tensor_cast.quantize.default": {
                 "kernel_type": "AscendQuantV2",
@@ -3112,7 +3116,7 @@ def test_miss_reason_respects_tc_input_count():
         )
         csv_data.to_csv(os.path.join(tmpdir, "AscendQuantV2.csv"), index=False)
 
-        ds = ProfilingDataSource(tmpdir, device_profile=MagicMock())
+        ds = ProfilingDataSource(tmpdir, device_profile=TEST_DEVICE)
 
         mock_op = MagicMock()
         mock_op.func = "torch.ops.tensor_cast.quantize.default"

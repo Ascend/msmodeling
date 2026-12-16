@@ -405,6 +405,8 @@ Local TP collective shapes assume equal token counts across ranks in each group.
 | --analytic-calibration-stack         | Options | Optional | Specifies the actual software stack of a multi-stack analytic profile. A single-stack profile is selected automatically.<br>1. Type: Str.<br>2. Value range: software stack name.<br>3. Default: `None`, selected automatically. |
 | --export-empirical-metrics           | Options | Optional | Exports the M1-M5 metrics JSON for offline M6 calculation.<br>1. Type: Str.<br>2. Value range: JSON file path.<br>3. Default: `None`.<br>4. For development and debugging only. Requires `--performance-model profiling`. |
 
+When a target device profile is specified, initialization fails if the device declared in `op_mapping.yaml` differs from the target. Select a database collected on the target device or use the `analytic` model. If the device declaration is missing or empty, a warning is written to stderr and the database is loaded without device verification. Offline inspection without a target device profile remains supported.
+
 Remove the old flag `--enable-shared-expert-tp` from existing commands. In-device shared experts use global TP by default. A separately configured dense MLP TP size applies only to dense FFNs.
 
 FP8, MXFP4 and MXFP8 linear quantization is validated using `DeviceProfile.mma_ops`: FP8 and MXFP8 require a finite, positive `DTYPE_FP8` peak rate; MXFP4 requires a finite, positive `DTYPE_FP4` peak rate. Built-in A5 profiles provide these rates. Custom and derived profiles only need the corresponding compute capability. MXFP8 uses fixed groups of 32 elements.

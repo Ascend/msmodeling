@@ -24,10 +24,90 @@ visible. The check runs inside ``ProfilingDataSource.__init__`` so every
 construction path is covered.
 """
 
+import pytest
+import torch
+
+from tensor_cast.core.model_runner import ModelRunner
+from tensor_cast.core.user_config import UserInputConfig
+from tensor_cast.device import DeviceProfile
+from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo
+from tensor_cast.performance_model.profiling_database.data_source import QuerySource
 from tensor_cast.performance_model.profiling_database.profiling_data_source import (
     _check_profiling_database,
     ProfilingDataSource,
 )
+
+
+@pytest.fixture
+def device_database(tmp_path):
+    (tmp_path / "op_mapping.yaml").write_text(
+        "device: ATLAS_800_A3_752T_128G_DIE\noperator_mappings:\n  aten.mm.default:\n    kernel_type: MatMulV2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "MatMulV2.csv").write_text(
+        "Input Shapes,Input Data Types,Input Formats,Output Shapes,"
+        "Output Data Types,Output Formats,Duration(us)\n"
+        '"100,64;64,256","DT_BF16;DT_BF16","ND;ND","100,256","DT_BF16","ND",42\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def _matmul_op():
+    left = torch.empty((100, 64), dtype=torch.bfloat16, device="meta")
+    right = torch.empty((64, 256), dtype=torch.bfloat16, device="meta")
+    return OpInvokeInfo(torch.ops.aten.mm.default, (left, right), {}, left @ right)
+
+
+@pytest.mark.parametrize("disable_interpolation", [False, True])
+def test_model_runner_rejects_database_from_another_device(device_database, disable_interpolation):
+    user_config = UserInputConfig(
+        performance_model="profiling",
+        profiling_database=str(device_database),
+        disable_profiling_interpolation=disable_interpolation,
+    )
+    device = DeviceProfile.all_device_profiles["ATLAS_800_A2_376T_64G"]
+    with pytest.raises(ValueError, match="Profiling database device") as error:
+        ModelRunner.create_performance_models(user_config, device)
+    assert device.name in str(error.value)
+    assert "ATLAS_800_A3_752T_128G_DIE" in str(error.value)
+    assert str(device_database) in str(error.value)
+
+
+@pytest.mark.parametrize("disable_interpolation", [False, True])
+def test_matching_database_retains_measured_latency(device_database, disable_interpolation):
+    user_config = UserInputConfig(
+        performance_model="profiling",
+        profiling_database=str(device_database),
+        disable_profiling_interpolation=disable_interpolation,
+    )
+    device = DeviceProfile.all_device_profiles["ATLAS_800_A3_752T_128G_DIE"]
+    model = ModelRunner.create_performance_models(user_config, device)[0]
+    op = _matmul_op()
+    assert model.data_source.lookup(op).source == QuerySource.MEASURED
+    assert model.process_op(op).execution_time_s == pytest.approx(42e-6)
+
+
+@pytest.mark.parametrize("device_field", ["", "device: null\n", "device: ''\n"])
+def test_database_without_device_warns_and_loads(device_database, device_field, capsys):
+    mapping = device_database / "op_mapping.yaml"
+    mapping.write_text(
+        device_field + "operator_mappings:\n  aten.mm.default:\n    kernel_type: MatMulV2\n",
+        encoding="utf-8",
+    )
+    device = DeviceProfile.all_device_profiles["ATLAS_800_A2_376T_64G"]
+    source = ProfilingDataSource(device_database, device)
+    assert source.lookup(_matmul_op()).source == QuerySource.MEASURED
+    warning = capsys.readouterr().err
+    assert "[WARNING]" in warning
+    assert "does not declare a device" in warning
+    assert device.name in warning
+    assert str(mapping) in warning
+
+
+def test_database_inspection_without_target_device_still_loads(device_database):
+    source = ProfilingDataSource(device_database)
+    assert source.lookup(_matmul_op()).source == QuerySource.MEASURED
 
 
 class TestCheckProfilingDatabase:

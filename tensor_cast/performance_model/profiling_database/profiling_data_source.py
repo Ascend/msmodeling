@@ -2360,6 +2360,20 @@ class ProfilingDataSource(DataSourcePerformanceModel):
         self.ep_size = parallel_config.expert_parallel_size if parallel_config else None
         self.tp_size = parallel_config.tensor_parallel_size if parallel_config else None
         self._op_mapping = self._load_op_mapping()
+        database_device = self._op_mapping.get("device")
+        if device_profile is not None:
+            if not database_device:
+                print(
+                    f"[WARNING] Profiling database in {self.data_dir / 'op_mapping.yaml'} does not declare a device. "
+                    f"Loading without verifying that it matches target device {device_profile.name!r}.",
+                    file=sys.stderr,
+                )
+            elif database_device != device_profile.name:
+                raise ValueError(
+                    f"Profiling database device {database_device!r} in {self.data_dir / 'op_mapping.yaml'} "
+                    f"does not match target device {device_profile.name!r}. "
+                    "Use a profiling database collected on the target device, or select the analytic performance model."
+                )
         self._backend_projector = CANNBackendProjector(
             self._op_mapping,
             tensor_parallel_size=self.tp_size,
