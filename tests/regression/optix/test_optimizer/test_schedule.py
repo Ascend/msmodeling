@@ -459,6 +459,9 @@ class TestSchedulerRunMethods(unittest.TestCase):
         self.performance_index = PerformanceIndex()
         self.performance_index.throughput = 100.0
         self.benchmark.get_performance_index.return_value = self.performance_index
+        # Keep the mock simulator "alive" so monitoring_status does not treat it as
+        # an exited subprocess when vllm/mindie happens to be installed (is_vllm()).
+        self.simulator.process.poll.return_value = None
 
     def test_benchmark_run_count_must_be_positive(self):
         with self.assertRaisesRegex(ValueError, "benchmark_run_count"):
@@ -1015,6 +1018,9 @@ class TestSchedulerRunMethods(unittest.TestCase):
 class TestSchedulerRunWithRequestRate(unittest.TestCase):
     def setUp(self):
         self.simulator = _make_health_simulator()
+        # Keep the mock simulator "alive" so monitoring_status does not treat it as
+        # an exited subprocess when vllm/mindie happens to be installed (is_vllm()).
+        self.simulator.process.poll.return_value = None
         self.benchmark = MagicMock()
         self.data_storage = MagicMock()
         self.scheduler = Scheduler(

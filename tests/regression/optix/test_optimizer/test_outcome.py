@@ -69,6 +69,9 @@ class TestSchedulerRunOutcome(unittest.TestCase):
     def setUp(self):
         self.scheduler = Scheduler(MagicMock(), MagicMock(), MagicMock())
         self.scheduler.simulator.check_success = MagicMock(return_value=True)
+        # Keep the mock simulator "alive" so monitoring_status does not treat it as
+        # an exited subprocess when vllm/mindie happens to be installed (is_vllm()).
+        self.scheduler.simulator.process.poll.return_value = None
 
     @patch("time.time", return_value=1000.0)
     @patch("time.sleep")
