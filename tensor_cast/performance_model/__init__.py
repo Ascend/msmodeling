@@ -2970,6 +2970,13 @@ def _estimate_default(
     result = _estimate_default_without_static_cost(op_invoke_info, device_profile, op_efficiency=op_efficiency)
     if result.execution_time_s == 0:
         return result
+    # A measured efficiency already includes the operator's static cost.
+    if op_efficiency is not None and (
+        (op_efficiency.compute_source == "override" and result.statistics[StatsKey.COMPUTE] > 0)
+        or (op_efficiency.memory_source == "override" and result.statistics[StatsKey.MEMORY_ACCESS] > 0)
+    ):
+        result.statistics["static_cost_time_s"] = 0.0
+        return result
     perf_properties = op_invoke_info.get_perf_properties()
     static_cost_time_s = _estimate_static_cost(perf_properties, device_profile) * (
         1 + perf_properties.extra_static_cost_count
@@ -3066,10 +3073,16 @@ def _estimate_collective_comm(
     from .comm_analytic import CommAnalyticModel
 
     result = _estimate_default_without_static_cost(op_invoke_info, device_profile, op_efficiency=op_efficiency)
-    comm_model = CommAnalyticModel(device_profile, op_efficiency=communication_context or op_efficiency)
+    context = communication_context or op_efficiency
+    comm_model = CommAnalyticModel(device_profile, op_efficiency=context)
     comm_result = comm_model.process_op(op_invoke_info)
     result.combine(comm_result)
-    result.execution_time_s += device_profile.static_cost.comm_op_cost_s
+    if not (
+        context is not None
+        and context.communication_override is not None
+        and comm_result.statistics.get("message_size_bytes", 0) > 0
+    ):
+        result.execution_time_s += device_profile.static_cost.comm_op_cost_s
     return result
 
 
@@ -3162,10 +3175,10 @@ def _estimate_pipeline_send_recv(
     transfer_time_s = 0.0
     latency_s = 0.0
     if payload_bytes > 0:
-        latency_s = topology.latency_s
-        transfer_time_s = (
-            getattr(device_profile.static_cost, "comm_op_cost_s", 0.0) + latency_s + payload_bytes / bandwidth_bytes_ps
-        )
+        transfer_time_s = payload_bytes / bandwidth_bytes_ps
+        if op_efficiency is None or op_efficiency.communication_override is None:
+            latency_s = topology.latency_s
+            transfer_time_s += device_profile.static_cost.comm_op_cost_s + latency_s
 
     return PerformanceModel.Result(
         execution_time_s=transfer_time_s,

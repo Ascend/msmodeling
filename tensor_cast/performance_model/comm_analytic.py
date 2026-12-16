@@ -104,14 +104,17 @@ class CommAnalyticModel(PerformanceModel):
         topology_idx = self._get_topology_idx_for_group(group)
         topology = self.comm_grid.topologies[topology_idx]
         efficiency = topology.comm_efficiency
+        latency = topology.latency_s
         if self.op_efficiency is not None:
             efficiency = self.op_efficiency.communication_efficiency(efficiency, payload_bytes)
+            if payload_bytes > 0 and self.op_efficiency.communication_override is not None:
+                latency = 0.0
         effective_bandwidth = topology.bandwidth_bytes_ps * efficiency
         if topology.type == InterconnectType.FULL_MESH:
             group_size = len(group)
             max_group_size = math.prod(self.comm_grid.grid.shape[topology_idx:])
             effective_bandwidth *= (group_size - 1) / (max_group_size - 1)
-        return effective_bandwidth, topology.latency_s, topology_idx
+        return effective_bandwidth, latency, topology_idx
 
     @override
     def process_op(self, op_invoke_info: OpInvokeInfo) -> PerformanceModel.Result:
