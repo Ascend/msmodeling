@@ -309,6 +309,42 @@ def test_deepseek_v41_reuses_mlp_only_and_deduplicates_language_layers(monkeypat
     assert all(isinstance(layer.mlp, CopyLayerWrapper) for layer in layers[1:])
 
 
+@pytest.mark.parametrize("first_use_rope", [False, True])
+def test_reuse_splits_layers_by_attention_use_rope(monkeypatch, first_use_rope):
+    class FakeAttention(torch.nn.Module):
+        def __init__(self, use_rope):
+            super().__init__()
+            self.use_rope = use_rope
+
+    class FakeLayer(torch.nn.Module):
+        def __init__(self, use_rope):
+            super().__init__()
+            self.self_attn = FakeAttention(use_rope)
+
+    flags = [first_use_rope] * 3 + [not first_use_rope] + [first_use_rope] * 3 + [not first_use_rope]
+    layers = torch.nn.ModuleList([FakeLayer(use_rope) for use_rope in flags])
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(enable_repetition=True),
+        is_vl_model=False,
+        _inner=None,
+        unwrap=lambda: SimpleNamespace(layers=layers),
+    )
+    monkeypatch.setattr("tensor_cast.transformers.transformations.get_visual_layers", lambda _model: None)
+
+    maybe_reuse_layers(model)
+
+    representatives = [layer for layer in layers if isinstance(layer, RegionMarkerWrapper)]
+    assert sorted(layer.repeat_count for layer in representatives) == [2, 6]
+    assert isinstance(layers[0], RegionMarkerWrapper)
+    assert isinstance(layers[3], RegionMarkerWrapper)
+    assert layers[0].repeat_count == 6
+    assert layers[3].repeat_count == 2
+    for index in (1, 2, 4, 5, 6, 7):
+        assert isinstance(layers[index], CopyLayerWrapper)
+        expected = layers[0] if flags[index] == first_use_rope else layers[3]
+        assert layers[index].representative is expected
+
+
 class RepetitionTestMixin:
     _model_cache: dict = {}
 

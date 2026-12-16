@@ -383,6 +383,8 @@ pytest tests/regression/tensor_cast/test_runtime.py tests/regression/tensor_cast
 
 ## 15. 提交检查清单
 
+重复层复用需要同时考虑模块结构与执行分支。Attention 通过 `self_attn.use_rope` 区分 RoPE/NoPE 的模型会按该标志分别复用代表层；验证新模型时，应对照 `--no-repetition` 检查关键算子调用次数，避免只检查总层数。
+
 提交新适配前请确认：
 
 - **不提交任何中间过程文件**：`reports/` 下的 command.txt、doctor.json、verify.json、failure.log、st_cases 等工作产物一律留在本地（目录已在 `.gitignore` 中），供开发过程和下游精度对齐流程在仓库外使用。

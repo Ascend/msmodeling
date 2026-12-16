@@ -383,6 +383,8 @@ If the adaptation touches a specific model family, run the closest model or benc
 
 ## 15. Submission Checklist
 
+Layer reuse must preserve execution branches as well as module structure. For models whose attention distinguishes RoPE/NoPE through `self_attn.use_rope`, representative layers are grouped by this flag. Compare key operator counts against `--no-repetition` when validating a new model, rather than checking only the total layer count.
+
 Before submitting a new adaptation:
 
 - **Do not commit any intermediate process files**: Working artifacts under `reports/`, such as `command.txt`, `doctor.json`, `verify.json`, `failure.log`, and `st_cases`, all stay local (the directory is already in `.gitignore`) for use by the development process and the downstream precision alignment workflow outside the repository.

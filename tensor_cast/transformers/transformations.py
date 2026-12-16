@@ -342,6 +342,9 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         submodule_types = []
         self_attn = getattr(module, "self_attn", None)
         if self_attn is not None:
+            # RoPE and NoPE attention can share module structure but execute different ops.
+            if hasattr(self_attn, "use_rope"):
+                submodule_types.append(f"attention_use_rope:{bool(self_attn.use_rope)}")
             layer_idx = getattr(self_attn, "layer_idx", None)
             skip_topk = getattr(self_attn, "skip_topk", False)
             next_skip_topk = getattr(self_attn, "next_skip_topk", False)
