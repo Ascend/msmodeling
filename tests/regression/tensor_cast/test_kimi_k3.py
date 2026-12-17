@@ -1998,5 +1998,24 @@ class TestKdaMemoryAccounting(unittest.TestCase):
         self.assertEqual(_k3_kda_state_bytes_per_layer(model, batch_size=8), 8 * one_sequence)
 
 
+@pytest.mark.parametrize(
+    ("device", "expert_action"),
+    (
+        ("ATLAS_950_486T_128G", QuantizeLinearAction.W4A4_MXFP),
+        ("ATLAS_800_A3_560T_128G_DIE", QuantizeLinearAction.W4A8_DYNAMIC),
+    ),
+)
+def test_kimi_k3_fused_prefill_config(device, expert_action):
+    """Check fused prefill configuration migration in the ordinary CI suite."""
+    test_case = TestKimiK3()
+    test_case.setUp()
+    config = test_case._fused_prefill_user_input(device, expert_action, QuantizeLinearAction.W4A8_DYNAMIC)
+
+    assert config.enable_dispatch_ffn_combine
+    assert config.tp_size == 16
+    assert config.shared_expert_tp_size == 1
+    assert config.quantize_linear_action is expert_action
+
+
 if __name__ == "__main__":
     unittest.main()

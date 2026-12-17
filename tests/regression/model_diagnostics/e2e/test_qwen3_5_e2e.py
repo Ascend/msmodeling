@@ -138,7 +138,8 @@ def test_qwen35_capture_organize_and_compare(
         pytest.param(_QWEN3_NEXT, id="next"),
     ),
 )
-def test_qwen35_tp2_parallel_shapes_compare(model_name: str) -> None:
+@pytest.mark.parametrize("quantization", ("DISABLED", "W8A8_DYNAMIC"))
+def test_qwen35_tp2_parallel_shapes_compare(model_name: str, quantization: str) -> None:
     """Validate rank-local full/linear attention head sharding under TP=2."""
 
     # Qwen3.5-MoE / Qwen3-Next are MoE models: diagnostics requires
@@ -155,6 +156,7 @@ def test_qwen35_tp2_parallel_shapes_compare(model_name: str) -> None:
         query_length=3,
         context_length=None,
         parallel=parallel,
+        quantization=quantization,
     )
     env = build_theory_env(artifact.run_context)
     model_config = artifact.run_context.model_config

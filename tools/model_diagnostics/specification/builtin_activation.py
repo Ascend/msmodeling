@@ -248,6 +248,30 @@ class Qwen35MoeFfnActivation:
         return request.context.model_config.get("model_type") in {"qwen3_5_moe_text", "qwen3_next"}
 
 
+class Qwen35MergedSharedGateActivation(Qwen35MoeFfnActivation):
+    """Compiled unquantized global TP merges the router and shared input projections."""
+
+    policy_id = "qwen3_5_merged_shared_gate"
+
+    def is_active(self, request: OperatorActivationRequest) -> bool:
+        config = request.context.model_config
+        return (
+            super().is_active(request)
+            and config.get("shared_expert_global_tp", False)
+            and "compiled" in config.get("features", ())
+            and request.context.quantization_config.get("action", "DISABLED") == "DISABLED"
+        )
+
+
+class Qwen35SeparateSharedGateActivation(Qwen35MergedSharedGateActivation):
+    """Keep separate router and shared input projections for the other layouts."""
+
+    policy_id = "qwen3_5_separate_shared_gate"
+
+    def is_active(self, request: OperatorActivationRequest) -> bool:
+        return not super().is_active(request)
+
+
 class Qwen35LinearGdnActivation:
     """Qwen3.5 and Qwen3-Next expand GatedDeltaNet into projection/rule/output stages."""
 
@@ -285,5 +309,7 @@ def create_builtin_operator_activation_registry() -> OperatorActivationRegistry:
     registry.register(MoEFusedTopkActivation())
     registry.register(Qwen35DenseFfnActivation())
     registry.register(Qwen35MoeFfnActivation())
+    registry.register(Qwen35MergedSharedGateActivation())
+    registry.register(Qwen35SeparateSharedGateActivation())
     registry.register(Qwen35LinearGdnActivation())
     return registry

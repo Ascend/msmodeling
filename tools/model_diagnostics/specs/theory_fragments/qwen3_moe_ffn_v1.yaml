@@ -21,11 +21,19 @@ stages:
   - id: moe_gate
     modules:
       - name: moe_gate_linear
+        activation: qwen3_5_separate_shared_gate
         tensors:
           # Gate-internal top-k: router input stays model ACT dtype, not LINEAR_IN.
           # MOE_GATE_TOKENS accounts for the gate token domain (Tmoe or full T).
           INPUT[0]: {shape: "[MOE_GATE_TOKENS, H]", dtype: ACT}
           OUTPUT[0]: {shape: "[MOE_GATE_TOKENS, E]", dtype: ACT}
+      - name: moe_gate_linear
+        activation: qwen3_5_merged_shared_gate
+        tensors:
+          # Router, TP-local shared gate/up and the replicated shared gate
+          # consume the same input and merge into one compiled projection.
+          INPUT[0]: {shape: "[MOE_GATE_TOKENS, H]", dtype: ACT}
+          OUTPUT[0]: {shape: "[MOE_GATE_TOKENS, E + 2 * FsharedLocal + 1]", dtype: ACT}
       - name: topk
         tensors:
           INPUT[0]: {shape: "[MOE_GATE_TOKENS, E]", dtype: float32}
@@ -109,20 +117,24 @@ stages:
     activation: qwen3_5_moe_ffn
     modules:
       - name: mm
+        activation: qwen3_5_separate_shared_gate
         tensors:
-          INPUT[0]: {shape: "[Tmoe, H]", dtype: LINEAR_IN}
+          INPUT[0]: {shape: "[Tshared, H]", dtype: LINEAR_IN}
           # Qwen3.5 / Qwen3-Next shared expert appends a 1-wide gating logit
           # to gate/up.
-          OUTPUT[0]: {shape: "[Tmoe, 2 * Fshared + 1]", dtype: OUT}
+          OUTPUT[0]: {shape: "[Tshared, 2 * FsharedLocal + 1]", dtype: OUT}
       - name: swiglu
         tensors:
-          OUTPUT[0]: {shape: "[Tmoe, Fshared]", dtype: ACT}
+          INPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
+          INPUT[1]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
+          OUTPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
       - name: mm
         tensors:
-          INPUT[0]: {shape: "[Tmoe, Fshared]", dtype: LINEAR_IN}
-          OUTPUT[0]: {shape: "[Tmoe, H]", dtype: OUT}
+          INPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: LINEAR_IN}
+          OUTPUT[0]: {shape: "[Tshared, H]", dtype: OUT}
     runtime:
-      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, w4a4_mxfp_linear]
+      # When gate/up merged into moe_gate, shared FFN starts at its activation.
+      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, w4a4_mxfp_linear, swiglu]
       ignored_operator_groups: [norm_math_with_add, sigmoid_scaffold, quantization, dtype_cast, slice_select, cat_split, collective_communication, rms_norm_kernels, layout_permute, shape_views, tensor_storage, broadcast_shapes]
       ignored_operators:
         - index

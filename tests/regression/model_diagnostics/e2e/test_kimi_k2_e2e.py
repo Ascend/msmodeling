@@ -297,6 +297,8 @@ def test_kimi_k25_compatible_parallel_shapes_compare(
     )
 
     env = build_theory_env(artifact.run_context)
-    assert_parallel_contract(env, parallel, raw_logits_gate=False)
+    assert_parallel_contract(
+        env, parallel, raw_logits_gate=artifact.run_context.model_config["shared_expert_global_tp"]
+    )
     assert_diagnostics_passed(result)
     assert result.summary.overall_status is FindingStatus.PASS

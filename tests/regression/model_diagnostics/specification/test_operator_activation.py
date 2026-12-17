@@ -16,6 +16,8 @@
 
 """Semantic operator activation policy tests."""
 
+from dataclasses import replace
+
 import pytest
 
 from tools.model_diagnostics.domain import (
@@ -41,6 +43,8 @@ from tools.model_diagnostics.specification.builtin_activation import (
     Qwen35DenseFfnActivation,
     Qwen35LinearGdnActivation,
     Qwen35MoeFfnActivation,
+    Qwen35MergedSharedGateActivation,
+    Qwen35SeparateSharedGateActivation,
     VisionPrefillActivation,
 )
 from tools.model_diagnostics.specification.errors import SpecificationLoadError
@@ -317,6 +321,27 @@ def test_qwen35_linear_stage_activation(
     )
 
     assert Qwen35LinearGdnActivation().is_active(request) is gdn
+
+
+@pytest.mark.parametrize("model_type", ("qwen3_5_moe_text", "qwen3_next", "qwen3_moe"))
+@pytest.mark.parametrize("shared_global_tp", (False, True))
+@pytest.mark.parametrize("compiled", (False, True))
+@pytest.mark.parametrize("action", ("DISABLED", "W8A8_DYNAMIC"))
+def test_qwen_shared_gate_activation(model_type, shared_global_tp, compiled, action) -> None:
+    request = _request(
+        phase=ExecutionPhase.PREFILL,
+        query_length=3,
+        num_mtp_tokens=0,
+        model_config={
+            "model_type": model_type,
+            "shared_expert_global_tp": shared_global_tp,
+            "features": ("compiled",) if compiled else (),
+        },
+    )
+    request = replace(request, context=replace(request.context, quantization_config={"action": action}))
+    merged = model_type in {"qwen3_5_moe_text", "qwen3_next"} and shared_global_tp and compiled and action == "DISABLED"
+    assert Qwen35MergedSharedGateActivation().is_active(request) is merged
+    assert Qwen35SeparateSharedGateActivation().is_active(request) is not merged
 
 
 @pytest.mark.parametrize("invalid", (-1, True, "2"))
