@@ -27,6 +27,7 @@ from optix.config.config import (
     field_to_param,
     map_param_with_value,
 )
+from optix.failure import ProcessRole
 from optix.optimizer.optimizer import (
     PSOOptimizer,
     adapter_target_field,
@@ -868,7 +869,6 @@ class TestRefineOptimizationCandidates:
             manage_simulator_lifecycle=manage_simulator_lifecycle,
         )
         opt.scheduler.data_storage.config.pso_top_k = 0
-        opt.scheduler.run_start_timestamp = None
         opt.scheduler.simulate_run_info = ()
         opt.scheduler.bak_path = None
         opt.scheduler.del_log = False
@@ -1435,3 +1435,18 @@ class TestOptimizerMain:
             opt.scheduler.data_storage.config.store_dir,
             filter_field={REAL_EVALUATION: True},
         )
+
+
+def test_refinement_entry_points_name_the_process_they_drive():
+    """The fallback role follows the entry point, so a reused service cannot be mislabelled."""
+    from optix.optimizer.scheduler import Scheduler
+
+    opt = _make_pso_optimizer(scheduler=Scheduler(MagicMock(), MagicMock(), MagicMock()))
+
+    assert opt._driven_role(opt.scheduler.run) is ProcessRole.SERVICE
+    assert opt._driven_role(opt.scheduler.run_with_request_rate) is ProcessRole.SERVICE
+    assert opt._driven_role(opt._run_complete_evaluation) is ProcessRole.SERVICE
+    # A benchmark-only rerun, including the PD probe path master added, drives the benchmark.
+    assert opt._driven_role(opt.scheduler.run_benchmark_only) is ProcessRole.BENCHMARK
+    assert opt._driven_role(opt.scheduler.rerun_benchmark_only) is ProcessRole.BENCHMARK
+    assert opt._driven_role(opt._run_benchmark_only_without_service_monitor) is ProcessRole.BENCHMARK

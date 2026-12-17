@@ -13,7 +13,6 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
-import subprocess  # nosec B404
 import time
 import os
 from contextlib import contextmanager
@@ -40,7 +39,14 @@ from ..config.config import (
     map_param_with_value,
 )
 from ..config.constant import MULTIHOST_INFER_ENGINE, Stage
-from ..logging import LogStage, format_subprocess_failure
+from ..logging import LogStage, format_evaluation_failure, format_failure_report
+from ..failure import (
+    EvaluationTimeout,
+    ProcessError,
+    ProcessRole,
+    capture_process_failure,
+    with_failure,
+)
 from ..optimizer.errors import ConcurrencySweepError, OptimizerError
 from ..optimizer.health_check import (
     BenchmarkHealthCheckHook,
@@ -63,6 +69,11 @@ from ..optimizer.early_exit import (
 )
 from ..optimizer.outcome import RunOutcome, RunStatus
 from .early_exit_context import SUPPORTED_ENGINES, metrics_endpoint, reference_scope, safe_metrics_url
+from ..optimizer.evaluation_timing import (
+    RUNTIME_BASELINE_WARN_RATIO,
+    EvaluationKind,
+    EvaluationTiming,
+)
 from ..optimizer.multihost_adapter import run_multihost_trial
 from ..optimizer.performance_tunner import PerformanceTuner
 from ..optimizer.plugins.simulate import Simulator
@@ -129,8 +140,9 @@ class Scheduler:
         self.performance_index = None
         self._error_info = None
         self.last_outcome: Optional[RunOutcome] = None
-        self.run_start_timestamp = None
-        self.first_duration = None
+        # Runtime bookkeeping of the evaluation in flight: start time, first-duration
+        # baseline and the once-per-evaluation warning flag live together here.
+        self.timing = EvaluationTiming()
         self.del_log = None
         self.current_phase = EarlyExitPhase.EVALUATION
         self.early_exit_controller = None
@@ -145,6 +157,21 @@ class Scheduler:
         self.service_checks = ServiceHealthCheckHook()
         self.benchmark_checks = BenchmarkHealthCheckHook()
         self._register_default_checks()
+
+    @property
+    def first_duration(self) -> Optional[float]:
+        """Duration of the first completed full evaluation, the baseline for later ones."""
+        return self.timing.first_duration
+
+    def _observe_timing(self) -> Optional[float]:
+        """Record the finished evaluation; only a complete run may become a baseline.
+
+        An evaluation cut short by an early exit measures a shorter workload than the
+        next one will, so it must not define the baseline the polling loops warn
+        against.  Every finish site goes through here so the rule cannot drift apart.
+        """
+        completed = not self.error_info and not getattr(self.performance_index, "early_exit", False)
+        return self.timing.observe(succeeded=completed)
 
     @property
     def error_info(self):
@@ -173,11 +200,12 @@ class Scheduler:
             elapsed_time=elapsed,
         )
 
-    def _handle_error(self, error_context: ErrorContext) -> None:
-        """Raise different exceptions based on error type"""
+    def _handle_error(self, error_context: ErrorContext, role: ProcessRole) -> None:
+        """Raise different exceptions based on error type, carrying the failing role."""
+        failure = capture_process_failure(getattr(self, role.target_attr, None), role)
         if error_context.severity == ErrorSeverity.FATAL:
-            raise FatalError(error_context.message)
-        raise RetryableError(error_context.message)
+            raise with_failure(FatalError(error_context.message), failure)
+        raise with_failure(RetryableError(error_context.message), failure)
 
     @contextmanager
     def disable_early_exit(self):
@@ -407,9 +435,7 @@ class Scheduler:
         if self.early_exit_info is not None:
             return
         performance_index = decision.performance
-        decision_elapsed = None
-        if self.run_start_timestamp is not None:
-            decision_elapsed = max(0.0, time.time() - self.run_start_timestamp)
+        decision_elapsed = self.timing.elapsed()
         performance_index.would_early_exit = decision.would_early_exit
         performance_index.early_exit = decision.early_exit
         performance_index.early_exit_reason = decision.reason
@@ -534,17 +560,6 @@ class Scheduler:
         performance_index.estimated_time_saved_seconds = estimated_saved
         performance_index.estimated_time_saved_ratio = estimated_saved / duration
 
-    def _simulator_failure_message(self, return_code: int | None = None) -> str:
-        command = list(getattr(self.simulator, "command", None) or [])
-        log_path = getattr(self.simulator, "run_log", None)
-        if return_code is None and hasattr(self.simulator, "process") and self.simulator.process is not None:
-            return_code = self.simulator.process.returncode
-        log_tail = None
-        get_last_log = getattr(self.simulator, "get_last_log", None)
-        if callable(get_last_log):
-            log_tail = get_last_log(10)
-        return format_subprocess_failure(command, return_code, log_path, log_tail=log_tail)
-
     def set_backup_phase(self, phase: Optional[str], iter_num: int):
         """Set the current backup phase and iteration index, used to create pso_N / refine_N / default_N top-level dirs under back_up.
 
@@ -620,15 +635,11 @@ class Scheduler:
                             )
                         continue
                     elif res.stage in (Stage.stop, Stage.error):
-                        return_code = None
-                        if hasattr(self.simulator, "process") and self.simulator.process is not None:
-                            return_code = self.simulator.process.returncode
                         logger.debug(
-                            "Simulator subprocess exited during startup stage={} return_code={}",
+                            "Simulator subprocess exited during startup stage={}",
                             res.stage,
-                            return_code,
                         )
-                        raise subprocess.SubprocessError(self._simulator_failure_message(return_code))
+                        raise ProcessError(capture_process_failure(self.simulator, ProcessRole.SERVICE))
                     else:
                         logger.warning(f" Unknown Status. status: {res.stage}. info: {res.info}")
                 else:
@@ -640,15 +651,15 @@ class Scheduler:
                     logger.success(f"Successfully started the {self.simulator.process} process.")
                     return
             else:
-                self._handle_error(result.error_context)
+                self._handle_error(result.error_context, ProcessRole.SERVICE)
         # Timeout must carry evidence: a bare number (e.g. "1800") gives the
         # failure classifier and the agent nothing to act on — the real root
         # cause (e.g. Mamba cache blocks exceeded) stayed invisible until
         # someone read the service log manually.
-        timeout_detail = self._simulator_failure_message()
-        raise TimeoutError(
+        raise EvaluationTimeout(
             f"service not ready within {self.wait_time}s of startup polling — "
-            f"last known state below; full log at the path listed\n{timeout_detail}"
+            f"last known state below; full log at the path listed",
+            (ProcessRole.SERVICE, self.simulator),
         )
 
     def run_simulate(self, params: np.ndarray, params_field: tuple[OptimizerConfigField]):
@@ -707,57 +718,72 @@ class Scheduler:
         if isinstance(self.benchmark, SupportsHealth):
             res = self.benchmark.health()
             if res.stage == Stage.error:
-                proc = getattr(self.benchmark, "process", None)
-                rc = getattr(proc, "returncode", None) if proc is not None else None
-                raise subprocess.SubprocessError(
-                    f"Benchmark subprocess failed exit_code={rc} "
-                    f"log={getattr(self.benchmark, 'run_log', None)} "
-                    f"info={getattr(res, 'info', None)}"
+                raise ProcessError(
+                    capture_process_failure(self.benchmark, ProcessRole.BENCHMARK),
+                    note=getattr(res, "info", None),
                 )
             return res.stage != Stage.running
         raise RuntimeError(
             f"No actionable method found. the expected is check_success or health. benchmark: {type(self.benchmark)}"
         )
 
-    def _warn_if_runtime_exceeds_baseline(self) -> None:
-        if self.run_start_timestamp and self.first_duration:
-            duration = time.time() - self.run_start_timestamp
-            if duration > 2 * self.first_duration:
-                logger.warning("The current runtime is more than twice the duration of the first run.")
+    def _warn_if_slow(self) -> None:
+        """Warn at most once per evaluation, and only against a comparable baseline.
+
+        The polling loops call this every second, so an unthrottled warning repeats for
+        the whole ``particles_time_out`` window.  Benchmark-only evaluations reuse an
+        already started service, so the first full-evaluation duration is not a
+        meaningful reference for them; they compare against their own mode's samples.
+        """
+        duration = self.timing.check_runtime()
+        if duration is None:
+            return
+        logger.warning(
+            "Evaluation runtime exceeds {}x the baseline: case_id={} duration={:.2f}s baseline={:.2f}s",
+            RUNTIME_BASELINE_WARN_RATIO,
+            self.current_case_id,
+            duration,
+            self.timing.baseline,
+        )
 
     def _monitor_benchmark_only(self) -> None:
+        timeout = get_settings().particles_time_out
         start_time = time.time()
-        for _ in range(get_settings().particles_time_out):
+        for _ in range(timeout):
             self._check_workflow_time()
             elapsed = time.time() - start_time
             context = self._create_check_context(elapsed)
             benchmark_result = self.benchmark_checks.run(BenchmarkHookPoint.RUNTIME_MONITOR, context)
             if not benchmark_result.is_healthy:
-                self._handle_error(benchmark_result.error_context)
+                self._handle_error(benchmark_result.error_context, ProcessRole.BENCHMARK)
             self._check_early_exit()
             if self._benchmark_finished():
                 return
-            self._warn_if_runtime_exceeds_baseline()
+            self._warn_if_slow()
             time.sleep(1)
 
-        raise TimeoutError(f"{get_settings().particles_time_out}")
+        raise EvaluationTimeout(
+            f"benchmark did not finish within {timeout}s",
+            (ProcessRole.BENCHMARK, self.benchmark),
+        )
 
     def monitoring_status(self, monitor_service: bool = True):
         if not monitor_service:
             self._monitor_benchmark_only()
             return
 
+        timeout = get_settings().particles_time_out
         start_time = time.time()
-        for _ in range(get_settings().particles_time_out):
+        for _ in range(timeout):
             self._check_workflow_time()
             elapsed = time.time() - start_time
             context = self._create_check_context(elapsed)
             service_result = self.service_checks.run(ServiceHookPoint.RUNTIME_MONITOR, context)
             if not service_result.is_healthy:
-                self._handle_error(service_result.error_context)
+                self._handle_error(service_result.error_context, ProcessRole.SERVICE)
             benchmark_result = self.benchmark_checks.run(BenchmarkHookPoint.RUNTIME_MONITOR, context)
             if not benchmark_result.is_healthy:
-                self._handle_error(benchmark_result.error_context)
+                self._handle_error(benchmark_result.error_context, ProcessRole.BENCHMARK)
             self._check_early_exit()
             if isinstance(self.simulator, SupportsCheckSuccess):
                 if is_mindie() or is_vllm():
@@ -766,7 +792,7 @@ class Scheduler:
                             "Simulator subprocess exited during runtime monitor return_code={}",
                             self.simulator.process.returncode,
                         )
-                        raise subprocess.SubprocessError(self._simulator_failure_message())
+                        raise ProcessError(capture_process_failure(self.simulator, ProcessRole.SERVICE))
                 if self._benchmark_finished():
                     return
             if isinstance(self.simulator, SupportsHealth):
@@ -777,13 +803,17 @@ class Scheduler:
                             "Simulator health non-running during runtime monitor stage={}",
                             res.stage,
                         )
-                        raise subprocess.SubprocessError(self._simulator_failure_message())
+                        raise ProcessError(capture_process_failure(self.simulator, ProcessRole.SERVICE))
                 if self._benchmark_finished():
                     return
-            self._warn_if_runtime_exceeds_baseline()
+            self._warn_if_slow()
             time.sleep(1)
 
-        raise TimeoutError(f"{get_settings().particles_time_out}")
+        raise EvaluationTimeout(
+            f"service and benchmark did not finish within {timeout}s",
+            (ProcessRole.SERVICE, self.simulator),
+            (ProcessRole.BENCHMARK, self.benchmark),
+        )
 
     def run_target_server(self, params: np.ndarray, params_field: tuple[OptimizerConfigField]):
         """
@@ -791,6 +821,7 @@ class Scheduler:
         2. Start benchmark test
         3. Check mindie status, check benchmark status
         """
+        last_failure = None
         for attempt in range(self.retry_number):
             try:
                 self.run_simulate(params, params_field)
@@ -829,9 +860,15 @@ class Scheduler:
                     self.simulator.run_log,
                     self.simulator.get_last_log(),
                 )
+                # Keep the last attempt's evidence: retrying drops the exception object,
+                # and the bare ValueError below would otherwise report nothing about why.
+                last_failure = getattr(e, "failure", None)
                 self.stop_target_server(False)
                 continue
-        raise ValueError(f"Failed in run_target_server after {self.retry_number} attempts")
+        raise with_failure(
+            ValueError(f"Failed in run_target_server after {self.retry_number} attempts"),
+            last_failure,
+        )
 
     def stop_target_server(self, del_log: bool = False):
         cleanup_error = None
@@ -901,10 +938,8 @@ class Scheduler:
         if candidate_id and run_dir:
             self._persist_trial_log(candidate_id, run_dir)
         duration = None
-        if self.run_start_timestamp:
-            duration = time.time() - self.run_start_timestamp
-            if not self.first_duration:
-                self.first_duration = duration
+        if self.timing.started_at is not None:
+            duration = self._observe_timing()
         self._finalize_report_only_time_saving(self.performance_index, duration)
         if self.engine == "vllm_pd" and getattr(self, "pd_agent_context", None) is not None:
             import json
@@ -1055,7 +1090,7 @@ class Scheduler:
         with_request_rate: bool = False,
     ) -> PerformanceIndex:
         with logger.contextualize(stage=LogStage.EVALUATE.value):
-            self.run_start_timestamp = time.time()
+            self.timing.begin(EvaluationKind.FULL)
             logger.debug(
                 "evaluation start param_count={} values={}",
                 len(params),
@@ -1122,7 +1157,7 @@ class Scheduler:
                 self.del_log = False
             self._attach_warmup_summary(self.performance_index)
             status = RunStatus.FAILED if self._error_info else RunStatus.SUCCESS
-            duration = time.time() - self.run_start_timestamp if self.run_start_timestamp else None
+            duration = self.timing.elapsed()
             error_type = type(self._error_info).__name__ if self._error_info else "-"
             logger.debug(
                 "evaluation finished status={} duration={:.2f}s error_type={}",
@@ -1272,7 +1307,7 @@ class Scheduler:
             logger.warning("concurrency sweep called with empty levels; returning empty result")
             return []
         with logger.contextualize(stage=LogStage.EVALUATE.value):
-            self.run_start_timestamp = time.time()
+            self.timing.begin(EvaluationKind.FULL)
             self.set_back_up_path()
             self._sweep_fallback_back_path = None
             self.simulate_run_info = map_param_with_value(params, params_field)
@@ -1367,7 +1402,7 @@ class Scheduler:
                 self._attach_warmup_summary(self.performance_index)
             levels_ok = sum(1 for r in sweep_results if r.get("performance") is not None)
             status = RunStatus.SUCCESS if levels_ok else RunStatus.FAILED
-            duration = time.time() - self.run_start_timestamp if self.run_start_timestamp else 0.0
+            duration = self.timing.elapsed() or 0.0
             logger.debug(
                 "sweep done status={} duration={:.2f}s levels_ok={}/{}",
                 status.value,
@@ -1393,7 +1428,7 @@ class Scheduler:
         This is used by fine-tuning flows whose service-side parameters stay unchanged.
         """
         with logger.contextualize(stage=LogStage.EVALUATE.value):
-            self.run_start_timestamp = time.time()
+            self.timing.begin(EvaluationKind.BENCHMARK_ONLY)
             logger.debug(
                 "benchmark-only evaluation start param_count={} values={}",
                 len(params),
@@ -1447,7 +1482,7 @@ class Scheduler:
                 self.del_log = False
             self._attach_warmup_summary(self.performance_index)
             status = RunStatus.FAILED if self._error_info else RunStatus.SUCCESS
-            duration = time.time() - self.run_start_timestamp if self.run_start_timestamp else None
+            duration = self._observe_timing()
             error_type = type(self._error_info).__name__ if self._error_info else "-"
             logger.debug(
                 "benchmark-only evaluation finished status={} duration={:.2f}s error_type={}",
@@ -1475,7 +1510,9 @@ class Scheduler:
         Reuse the currently running simulator and rerun only the benchmark.
         """
         with logger.contextualize(stage=LogStage.BENCH_RUN.value):
-            self.run_start_timestamp = time.time()
+            self.timing.begin(
+                EvaluationKind.BENCHMARK_ONLY_CALIBRATED if with_request_rate else EvaluationKind.BENCHMARK_ONLY
+            )
             self.set_back_up_path()
             self.simulate_run_info = map_param_with_value(params, params_field, decode_context)
             self.current_case_id = self._new_case_id()
@@ -1529,11 +1566,21 @@ class Scheduler:
                 raise
             except Exception as e:
                 logger.error(
-                    "Failed rerun benchmark. bak path: {}. error: {}, simulator log: {}, benchmark log: {}",
-                    self.simulator.bak_path,
-                    e,
-                    self.simulator.run_log,
-                    self.benchmark.run_log,
+                    format_failure_report(
+                        format_evaluation_failure(
+                            self,
+                            e,
+                            fallback_role=ProcessRole.BENCHMARK,
+                        ),
+                        stage="benchmark-only rerun",
+                        params={field.name: field.value for field in self.simulate_run_info},
+                        artifacts=(
+                            ("simulator log", getattr(self.simulator, "run_log", None)),
+                            ("benchmark log", getattr(self.benchmark, "run_log", None)),
+                            ("bak path", self.current_back_path),
+                        ),
+                        reason=str(e) or type(e).__name__,
+                    )
                 )
                 self._error_info = e
                 self.del_log = False
@@ -1556,7 +1603,7 @@ class Scheduler:
                         )
             self._attach_warmup_summary(self.performance_index)
             status = RunStatus.FAILED if self._error_info else RunStatus.SUCCESS
-            duration = time.time() - self.run_start_timestamp if self.run_start_timestamp else None
+            duration = self._observe_timing()
             error_type = type(self._error_info).__name__ if self._error_info else "-"
             logger.debug(
                 "rerun benchmark finished status={} duration={:.2f}s error_type={}",

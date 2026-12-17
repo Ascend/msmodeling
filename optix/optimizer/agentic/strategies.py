@@ -26,6 +26,7 @@ from loguru import logger
 from ...config.constant import MULTIHOST_INFER_ENGINE
 
 from ...config.config import field_to_param
+from ...failure import classification_text
 from ..errors import ConcurrencySweepError
 from .candidates import Candidate, SearchResult, TrialResult, TrialFailure
 from .validation import SWEEP_TRIAL_TYPE, validate_candidate, classify_failure
@@ -358,12 +359,14 @@ class AgentCandidateStrategy:
             )
         position = field_to_param(tuple(resolved_field))
         start = time.monotonic()
+        classification_source: object = None
         try:
             # Decision-grade data: disable early exit so every trial produces
             # complete metrics (mirrors PSO _run_complete_evaluation).
             with scheduler.disable_early_exit():
                 perf = scheduler.run(position, tuple(resolved_field))
             error_info = scheduler.error_info or "Eval failed"
+            classification_source = error_info
             if scheduler.last_outcome and getattr(scheduler.last_outcome, "status", None) == "failed":
                 fitness, error = inf, error_info
                 slo_violated = None
@@ -380,12 +383,15 @@ class AgentCandidateStrategy:
             perf = getattr(scheduler, "performance_index", None)
             fitness, error = inf, str(exc)
             slo_violated = None
+            classification_source = exc
         elapsed = time.monotonic() - start
 
         # Classify failure
         failure = None
         if error:
-            failure_dict = classify_failure(error, getattr(scheduler, "last_outcome", None))
+            failure_dict = classify_failure(
+                classification_text(classification_source), getattr(scheduler, "last_outcome", None)
+            )
             if failure_dict:
                 failure = TrialFailure(
                     category=failure_dict["category"],
@@ -461,6 +467,7 @@ class AgentCandidateStrategy:
         error = None
         crashed = False
         sweep_results = []
+        classification_source: object = None
         try:
             levels = candidate_dict.get("concurrency_levels") or default_concurrency_levels(search_space_context)
             position = field_to_param(tuple(resolved_field))
@@ -478,9 +485,11 @@ class AgentCandidateStrategy:
             crashed = True
             sweep_results = list(exc.sweep_results)
             error = str(exc)
+            classification_source = exc
         except Exception as exc:
             logger.error("Sweep trial failed for candidate {}: {}", candidate_id, exc)
             error = str(exc)
+            classification_source = exc
         elapsed = time.monotonic() - start
 
         best = select_best_sweep_level(sweep_results, fitness_evaluator=self.fitness_evaluator)
@@ -513,7 +522,10 @@ class AgentCandidateStrategy:
 
         failure = None
         if error:
-            failure_dict = classify_failure(error, getattr(scheduler, "last_outcome", None))
+            failure_dict = classify_failure(
+                classification_text(classification_source if classification_source is not None else error),
+                getattr(scheduler, "last_outcome", None),
+            )
             if failure_dict:
                 failure = TrialFailure(
                     category=failure_dict["category"],

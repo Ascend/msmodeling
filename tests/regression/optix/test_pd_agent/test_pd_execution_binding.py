@@ -27,6 +27,7 @@ import pytest
 import tomlkit
 import run_pd_round as dispatch
 from tests.regression.optix.test_pd_agent.test_config_generation import experiment
+from optix.optimizer.evaluation_timing import EvaluationTiming
 from optix.optimizer.agentic.pd_execution import (
     validate_execution,
     validate_loaded_config,
@@ -336,7 +337,7 @@ def test_save_result_cannot_overwrite_previous_attempt(tmp_path):
     scheduler.current_case_id = "new-case"
     scheduler._persist_trial_log = lambda *a: None
     scheduler._finalize_report_only_time_saving = lambda *a: None
-    scheduler.run_start_timestamp = None
+    scheduler.timing = EvaluationTiming()
     scheduler.performance_index = S()
     scheduler.last_outcome = None
     scheduler._error_info = None

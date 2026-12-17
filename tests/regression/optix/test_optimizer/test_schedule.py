@@ -14,6 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 import unittest
+from math import inf
 from unittest.mock import MagicMock, call, patch
 
 import numpy as np
@@ -27,6 +28,7 @@ from optix.config.config import (
     PerformanceIndex,
 )
 from optix.config.constant import ProcessState, Stage
+from optix.failure import EvaluationTimeout, ProcessFailure, ProcessRole
 from optix.optimizer.health_check import (
     BenchmarkHookPoint,
     ErrorContext,
@@ -41,6 +43,7 @@ from optix.optimizer.early_exit import (
     MetricsUnavailableError,
     WarmupResult,
 )
+from optix.optimizer.evaluation_timing import RUNTIME_BASELINE_WARN_RATIO, EvaluationKind
 from optix.optimizer.scheduler import Scheduler
 
 # health()-path simulator mock. Omitting check_success avoids Python <3.12
@@ -59,6 +62,23 @@ _HEALTH_SIMULATOR_SPEC = (
 
 def _make_health_simulator() -> MagicMock:
     return MagicMock(spec=list(_HEALTH_SIMULATOR_SPEC))
+
+
+def _begin_full_evaluation(scheduler: Scheduler, started_at: float) -> None:
+    """Start a full evaluation at a fixed instant without consuming a patched clock."""
+    scheduler.timing.kind = EvaluationKind.FULL
+    scheduler.timing.started_at = started_at
+    scheduler.timing.warned = False
+
+
+def _seed_benchmark_baseline(scheduler: Scheduler, clock: list[float], duration: float) -> None:
+    """Record one successful benchmark-only sample, then start a new evaluation."""
+    started = clock[0]
+    scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+    clock[0] = started + duration
+    scheduler.timing.observe()
+    clock[0] = started
+    scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
 
 
 class TestScheduler(unittest.TestCase):
@@ -181,7 +201,7 @@ class TestScheduler(unittest.TestCase):
             message="OOM detected",
         )
         with self.assertRaises(FatalError) as cm:
-            self.scheduler._handle_error(error_context)
+            self.scheduler._handle_error(error_context, ProcessRole.SERVICE)
         self.assertEqual(str(cm.exception), "OOM detected")
 
     def test_handle_retryable_error(self):
@@ -192,7 +212,7 @@ class TestScheduler(unittest.TestCase):
             message="Network error",
         )
         with self.assertRaises(RetryableError) as cm:
-            self.scheduler._handle_error(error_context)
+            self.scheduler._handle_error(error_context, ProcessRole.SERVICE)
         self.assertEqual(str(cm.exception), "Network error")
 
     @patch("time.sleep")
@@ -318,7 +338,7 @@ class TestScheduler(unittest.TestCase):
 
     @patch("optix.optimizer.scheduler.time.time", side_effect=[130.0, 180.0])
     def test_report_only_early_exit_records_first_decision_elapsed(self, _):
-        self.scheduler.run_start_timestamp = 100.0
+        _begin_full_evaluation(self.scheduler, 100.0)
         first_decision = EarlyExitDecision(
             would_early_exit=True,
             early_exit=False,
@@ -767,7 +787,7 @@ class TestSchedulerRunMethods(unittest.TestCase):
     def test_save_result(self, mock_time):
         """Test save_result method"""
         mock_time.return_value = 1000.0
-        self.scheduler.run_start_timestamp = 999.0
+        _begin_full_evaluation(self.scheduler, 999.0)
         self.scheduler.performance_index = PerformanceIndex()
         self.scheduler.simulate_run_info = self.params_field
         self.scheduler.error_info = None
@@ -779,7 +799,7 @@ class TestSchedulerRunMethods(unittest.TestCase):
     def test_save_result_can_keep_service_running(self, mock_time):
         """Test save_result can persist metrics without stopping service."""
         mock_time.return_value = 1000.0
-        self.scheduler.run_start_timestamp = 999.0
+        _begin_full_evaluation(self.scheduler, 999.0)
         self.scheduler.performance_index = PerformanceIndex()
         self.scheduler.simulate_run_info = self.params_field
         self.scheduler.error_info = None
@@ -798,7 +818,7 @@ class TestSchedulerRunMethods(unittest.TestCase):
         from pathlib import Path
 
         mock_time.return_value = 1000.0
-        self.scheduler.run_start_timestamp = 999.0
+        _begin_full_evaluation(self.scheduler, 999.0)
         self.scheduler.performance_index = PerformanceIndex()
         self.scheduler.simulate_run_info = self.params_field
         self.scheduler.error_info = None
@@ -891,7 +911,7 @@ class TestSchedulerRunMethods(unittest.TestCase):
     @patch("time.time")
     def test_save_result_passes_del_log_flag(self, mock_time):
         mock_time.return_value = 1000.0
-        self.scheduler.run_start_timestamp = 999.0
+        _begin_full_evaluation(self.scheduler, 999.0)
         self.scheduler.performance_index = PerformanceIndex()
         self.scheduler.simulate_run_info = self.params_field
         self.scheduler.del_log = True
@@ -903,8 +923,7 @@ class TestSchedulerRunMethods(unittest.TestCase):
     def test_save_result_with_first_duration(self, mock_time):
         """Test save_result sets first_duration on first call"""
         mock_time.return_value = 1010.0
-        self.scheduler.run_start_timestamp = 1000.0
-        self.scheduler.first_duration = None
+        _begin_full_evaluation(self.scheduler, 1000.0)
         self.scheduler.performance_index = PerformanceIndex()
         self.scheduler.simulate_run_info = self.params_field
         self.scheduler.error_info = None
@@ -915,7 +934,7 @@ class TestSchedulerRunMethods(unittest.TestCase):
     @patch("time.time")
     def test_save_result_calculates_report_only_time_saving(self, mock_time):
         mock_time.return_value = 1000.0
-        self.scheduler.run_start_timestamp = 100.0
+        _begin_full_evaluation(self.scheduler, 100.0)
         self.scheduler.performance_index = PerformanceIndex(
             would_early_exit=True,
             early_exit=False,
@@ -934,7 +953,7 @@ class TestSchedulerRunMethods(unittest.TestCase):
     @patch("time.time")
     def test_save_result_does_not_estimate_saving_for_terminated_case(self, mock_time):
         mock_time.return_value = 1000.0
-        self.scheduler.run_start_timestamp = 100.0
+        _begin_full_evaluation(self.scheduler, 100.0)
         self.scheduler.performance_index = PerformanceIndex(
             would_early_exit=True,
             early_exit=True,
@@ -1149,27 +1168,234 @@ class TestSchedulerMonitoringStatus(unittest.TestCase):
         self.assertEqual(self.scheduler.benchmark_checks.run.call_count, 2)
         self.assertEqual(mock_sleep.call_count, 2)
 
-    @patch("time.time", return_value=100.0)
     @patch("time.sleep")
     @patch("optix.optimizer.scheduler.get_settings")
     @patch("optix.optimizer.scheduler.logger")
-    def test_benchmark_only_monitor_preserves_duration_warning(
+    def test_benchmark_only_monitor_warns_once_with_payload(
         self,
         mock_logger,
         mock_settings,
         mock_sleep,
-        mock_time,
     ):
-        mock_settings.return_value.particles_time_out = 3
-        self.scheduler._benchmark_finished = MagicMock(side_effect=[False, True])
-        self.scheduler.run_start_timestamp = 1.0
-        self.scheduler.first_duration = 1.0
+        """One warning per evaluation, carrying case_id, measured and baseline duration."""
+        mock_settings.return_value.particles_time_out = 12
+        self.scheduler._benchmark_finished = MagicMock(side_effect=[False] * 10 + [True])
+        self.scheduler.current_case_id = "case-slow"
+        clock = [0.0]
 
-        self.scheduler.monitoring_status(monitor_service=False)
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            _seed_benchmark_baseline(self.scheduler, clock, 1.0)
+            mock_sleep.side_effect = lambda _seconds: clock.__setitem__(0, clock[0] + 1.0)
+            self.scheduler.monitoring_status(monitor_service=False)
 
-        mock_logger.warning.assert_called_once_with(
-            "The current runtime is more than twice the duration of the first run."
-        )
+        self.assertEqual(mock_sleep.call_count, 10)
+        mock_logger.warning.assert_called_once()
+        message, ratio, case_id, duration, baseline = mock_logger.warning.call_args.args
+        self.assertIn("exceeds {}x the baseline", message)
+        self.assertEqual(ratio, RUNTIME_BASELINE_WARN_RATIO)
+        self.assertEqual(case_id, "case-slow")
+        self.assertGreater(duration, 2.0)
+        self.assertEqual(baseline, 1.0)
+
+    @patch("time.sleep")
+    @patch("optix.optimizer.scheduler.get_settings")
+    @patch("optix.optimizer.scheduler.logger")
+    def test_benchmark_only_ignores_first_duration_baseline(self, mock_logger, mock_settings, mock_sleep):
+        """Reusing a live service makes the first full-evaluation duration irrelevant."""
+        mock_settings.return_value.particles_time_out = 12
+        self.scheduler.timing.first_duration = 2.0
+        clock = [0.0]
+
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            _seed_benchmark_baseline(self.scheduler, clock, 50.0)
+            mock_sleep.side_effect = lambda _seconds: clock.__setitem__(0, clock[0] + 5.0)
+            self.scheduler._benchmark_finished = MagicMock(side_effect=[False] * 10 + [True])
+            self.scheduler.monitoring_status(monitor_service=False)
+
+            self.scheduler._benchmark_finished = MagicMock(side_effect=[False] * 10 + [True])
+            self.scheduler.monitoring_status(monitor_service=False)
+
+        # 50s of polling against a 50s benchmark baseline is not a regression, and the
+        # 2s full-evaluation duration must not turn both runs into warnings.
+        mock_logger.warning.assert_not_called()
+
+    @patch("optix.optimizer.scheduler.logger")
+    def test_full_evaluation_warning_warns_once_against_first_duration(self, mock_logger):
+        self.scheduler.timing.first_duration = 10.0
+        clock = [0.0]
+
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            self.scheduler.timing.begin(EvaluationKind.FULL)
+            clock[0] = 21.0
+            for _ in range(10):
+                self.scheduler._warn_if_slow()
+
+        mock_logger.warning.assert_called_once()
+        self.assertEqual(mock_logger.warning.call_args.args[4], 10.0)
+
+    def test_benchmark_only_baseline_recording_rules(self):
+        scheduler = self.scheduler
+        clock = [0.0]
+
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            clock[0] = 3.0
+            self.assertEqual(scheduler.timing.observe(succeeded=False), 3.0)
+            # A failed trial is not a lower bound for the next one.
+            self.assertIsNone(scheduler.timing.baseline)
+
+            # The first successful sample of a mode becomes that mode's baseline.
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            clock[0] = 13.0
+            scheduler.timing.observe()
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            clock[0] = 43.0
+            scheduler.timing.observe()
+            self.assertEqual(scheduler.timing.baseline, 10.0)
+
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY_CALIBRATED)
+            clock[0] = 73.0
+            scheduler.timing.observe()
+            self.assertEqual(scheduler.timing.baseline, 30.0)
+
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            self.assertEqual(scheduler.timing.baseline, 10.0)
+
+            # A new candidate invalidates the baselines measured against the old service.
+            scheduler.timing.begin(EvaluationKind.FULL)
+            self.assertIsNone(scheduler.timing.baseline)
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            self.assertIsNone(scheduler.timing.baseline)
+
+    def test_benchmark_only_does_not_define_first_duration(self):
+        scheduler = self.scheduler
+        scheduler.performance_index = PerformanceIndex()
+        scheduler.simulate_run_info = ()
+        scheduler.current_back_path = None
+        clock = [100.0]
+
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            clock[0] = 130.0
+            scheduler.save_result(fitness=1.0, stop_service=False)
+            self.assertIsNone(scheduler.first_duration)
+
+            scheduler.timing.begin(EvaluationKind.FULL)
+            clock[0] = 160.0
+            scheduler.save_result(fitness=1.0, stop_service=False)
+
+        self.assertEqual(scheduler.first_duration, 30.0)
+
+    def test_a_failed_full_evaluation_does_not_define_first_duration(self):
+        """A first trial that failed at 4s is not a lower bound for later evaluations."""
+        scheduler = self.scheduler
+        scheduler.performance_index = PerformanceIndex()
+        scheduler.simulate_run_info = ()
+        scheduler.current_back_path = None
+        clock = [100.0]
+
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            scheduler.timing.begin(EvaluationKind.FULL)
+            clock[0] = 104.0
+            scheduler._error_info = RuntimeError("service did not start")
+            scheduler.save_result(fitness=inf, stop_service=False)
+
+            self.assertIsNone(scheduler.first_duration)
+
+            scheduler._error_info = None
+            scheduler.timing.begin(EvaluationKind.FULL)
+            clock[0] = 113.0
+            scheduler.save_result(fitness=1.0, stop_service=False)
+
+        self.assertEqual(scheduler.first_duration, 9.0)
+
+    def test_an_early_exit_run_does_not_define_a_baseline(self):
+        """An early-exit run measures a shorter workload than the next one will."""
+        scheduler = self.scheduler
+        clock = [0.0]
+
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            for kind in (EvaluationKind.FULL, EvaluationKind.BENCHMARK_ONLY):
+                scheduler.performance_index = PerformanceIndex(early_exit=True)
+                scheduler.timing.begin(kind)
+                clock[0] += 3.0
+                scheduler._observe_timing()
+                self.assertIsNone(scheduler.timing.baseline, kind)
+
+            # The same run without an early exit is a valid sample.
+            scheduler.performance_index = PerformanceIndex()
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            clock[0] += 7.0
+            scheduler._observe_timing()
+            self.assertEqual(scheduler.timing.baseline, 7.0)
+
+    @patch("optix.optimizer.scheduler.logger")
+    def test_a_truncated_baseline_does_not_make_every_later_run_warn(self, mock_logger):
+        """A 3s early-exit baseline must not turn a normal 7s run into a warning."""
+        scheduler = self.scheduler
+        clock = [0.0]
+
+        with patch("optix.optimizer.scheduler.time.time", side_effect=lambda: clock[0]):
+            scheduler.performance_index = PerformanceIndex(early_exit=True)
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            clock[0] = 3.0
+            scheduler._observe_timing()
+
+            scheduler.performance_index = PerformanceIndex()
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            clock[0] = 10.0
+            scheduler._observe_timing()
+            scheduler.timing.begin(EvaluationKind.BENCHMARK_ONLY)
+            for _ in range(5):
+                scheduler._warn_if_slow()
+
+        mock_logger.warning.assert_not_called()
+
+    def test_run_target_server_keeps_the_last_retryable_evidence(self):
+        """Retrying drops the exception object; the exhaustion error must keep the evidence."""
+        scheduler = self.scheduler
+        scheduler.retry_number = 2
+        failure = ProcessFailure(role=ProcessRole.SERVICE, command=("vllm", "serve"), log_path="/tmp/service.log")
+        scheduler.run_simulate = MagicMock(side_effect=RetryableError("network unreachable"))
+        scheduler.run_simulate.side_effect.failure = failure
+        scheduler.stop_target_server = MagicMock()
+
+        with self.assertRaises(ValueError) as raised:
+            scheduler.run_target_server(np.array([1, 2, 3]), ("field1", "field2"))
+
+        self.assertIs(raised.exception.failure, failure)
+        self.assertEqual(scheduler.run_simulate.call_count, 2)
+
+    @patch("time.sleep")
+    @patch("optix.optimizer.scheduler.get_settings")
+    def test_monitoring_timeout_does_not_blame_a_healthy_service(self, mock_settings, mock_sleep):
+        """Both processes are watched, so a timeout cannot name one of them as failed.
+
+        Every way the loop can read the service is answered explicitly: whether
+        ``isinstance`` against the ``runtime_checkable`` protocols holds for a mock
+        depends on the interpreter version, so a bare ``MagicMock`` would raise a
+        ``ProcessError`` on Python 3.11 while passing on 3.14.
+        """
+        mock_settings.return_value.particles_time_out = 2
+        scheduler = self.scheduler
+        scheduler.simulator.run_log = "/tmp/service.log"
+        scheduler.simulator.get_last_log.return_value = "service: serving requests"
+        scheduler.simulator.process.poll.return_value = None
+        scheduler.simulator.health.return_value = ProcessState(stage=Stage.running)
+        scheduler.benchmark.run_log = "/tmp/benchmark.log"
+        scheduler.benchmark.get_last_log.return_value = "benchmark: 3/1000 requests done"
+        scheduler._benchmark_finished = MagicMock(return_value=False)
+        healthy = MagicMock(is_healthy=True)
+        scheduler.service_checks = MagicMock(run=MagicMock(return_value=healthy))
+        scheduler.benchmark_checks = MagicMock(run=MagicMock(return_value=healthy))
+
+        with self.assertRaises(EvaluationTimeout) as raised:
+            scheduler.monitoring_status(monitor_service=True)
+
+        message = str(raised.exception)
+        self.assertNotIn("subprocess failed", message)
+        self.assertIn("service log: /tmp/service.log", message)
+        self.assertIn("benchmark log: /tmp/benchmark.log", message)
 
 
 class TestWaitSimulateHealthBranches(unittest.TestCase):
@@ -1360,8 +1586,8 @@ class TestRunTargetServerRetry(unittest.TestCase):
     def test_save_result_with_backup(self, mock_sleep, mock_time):
         """Test save_result calls backup when bak_path is set"""
         mock_time.return_value = 1010.0
-        self.scheduler.run_start_timestamp = 1000.0
-        self.scheduler.first_duration = 5.0
+        _begin_full_evaluation(self.scheduler, 1000.0)
+        self.scheduler.timing.first_duration = 5.0
         self.scheduler.performance_index = PerformanceIndex()
         self.scheduler.simulate_run_info = ()
         self.scheduler.error_info = None

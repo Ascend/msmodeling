@@ -33,9 +33,11 @@ from ..config.base_config import (
     simulate_flag,
 )
 from ..config.config import DecodeContext, field_to_param, map_param_with_value
+from ..failure import ProcessRole
 from ..logging import (
     LogStage,
     format_evaluation_failure,
+    format_failure_report,
     resolve_log_level as resolve_optix_env_log_level,
     set_log_level,
 )
@@ -386,6 +388,61 @@ class PSOOptimizer(PerformanceTuner):
                 field.name: deepcopy(field.value) for field in measured_fields
             }
 
+    # Entry points that start the service themselves; every other one reuses a live one.
+    SERVICE_DRIVEN_ENTRY_POINTS = frozenset({"run", "run_with_request_rate", "_run_complete_evaluation"})
+
+    @staticmethod
+    def _driven_role(run_method) -> ProcessRole:
+        """The process a refinement entry point drives, so a caller cannot mislabel it."""
+        name = getattr(run_method, "__name__", "")
+        return ProcessRole.SERVICE if name in PSOOptimizer.SERVICE_DRIVEN_ENTRY_POINTS else ProcessRole.BENCHMARK
+
+    def _tunable_parameter_values(self, params) -> dict:
+        """Pair each tunable parameter with the value this trial used.
+
+        Names and values are resolved from one source, so they cannot drift apart the
+        way a positional ``zip`` of two independently derived sequences can.
+        """
+        resolved = map_param_with_value(np.asarray(params, dtype=float), self.target_field)
+        return {
+            field.name: field.value
+            for field in resolved
+            if field.constant is None and not isclose(field.min, field.max, rel_tol=1e-5)
+        }
+
+    def _log_refinement_exit(
+        self,
+        stage,
+        params,
+        error,
+        *,
+        fallback_role=ProcessRole.BENCHMARK,
+        evaluation=False,
+    ):
+        """Record why refinement stopped before save_result or cleanup remove the logs.
+
+        ``fallback_role`` is the process the caller knows drove this trial: fine-tuning
+        and benchmark-only refinement drive the benchmark, a full candidate evaluation
+        drives the service.  ``evaluation`` means the trial actually ran, so the error may
+        already name the process that failed.
+        """
+        reason = str(error) or type(error).__name__
+        headline = (
+            format_evaluation_failure(self.scheduler, error, fallback_role=fallback_role) if evaluation else reason
+        )
+        logger.error(
+            format_failure_report(
+                headline,
+                stage=stage,
+                params=self._tunable_parameter_values(params),
+                artifacts=(
+                    ("simulator log", getattr(self.scheduler.simulator, "run_log", None)),
+                    ("benchmark log", getattr(self.scheduler.benchmark, "run_log", None)),
+                ),
+                reason=reason,
+            )
+        )
+
     def _run_and_record_fine_tune_params(
         self,
         params,
@@ -395,18 +452,24 @@ class PSOOptimizer(PerformanceTuner):
         run_method=None,
         stop_service=True,
         force_run=False,
+        fallback_role=None,
     ):
         params_recorded = self.params_in_records(params, record_params)
         if params_recorded and not force_run:
             return None, None, False
         if run_method is None:
             run_method = self.scheduler.run
+        if fallback_role is None:
+            fallback_role = self._driven_role(run_method)
         try:
             result = run_method(params, self.target_field)
             if self.scheduler.last_outcome and self.scheduler.last_outcome.status == RunStatus.FAILED:
-                logger.error(
-                    "Runtime exception. error: {}, please check.",
-                    format_evaluation_failure(self.scheduler, self.scheduler.error_info),
+                self._log_refinement_exit(
+                    "fine-tune benchmark",
+                    params,
+                    self.scheduler.error_info,
+                    fallback_role=fallback_role,
+                    evaluation=True,
                 )
                 fitness = inf
                 self.scheduler.save_result(fitness=fitness, stop_service=stop_service)
@@ -417,9 +480,12 @@ class PSOOptimizer(PerformanceTuner):
                 return None, None, False
             fitness = self.minimum_algorithm(result)
         except Exception as e:
-            logger.error(
-                "Runtime exception. error: {}, please check.",
-                format_evaluation_failure(self.scheduler, e),
+            self._log_refinement_exit(
+                "fine-tune benchmark",
+                params,
+                e,
+                fallback_role=fallback_role,
+                evaluation=True,
             )
             fitness = inf
             self.scheduler.save_result(fitness=fitness, stop_service=stop_service)
@@ -446,7 +512,7 @@ class PSOOptimizer(PerformanceTuner):
                 try:
                     simulate_run_info = self.fine_tune.fine_tune_with_concurrency_and_request_rate(params, result)
                 except ValueError as e:
-                    logger.error("Failed in fine-tuning parameter. error: {}", e)
+                    self._log_refinement_exit("fine-tune parameter", params, e)
                     break
                 except StopFineTune:
                     break
@@ -477,7 +543,7 @@ class PSOOptimizer(PerformanceTuner):
             try:
                 probe_run_info = self.fine_tune.prepare_pd_disaggregation_probe(params)
             except ValueError as e:
-                logger.error("Failed in PD disaggregation probe setup. error: {}", e)
+                self._log_refinement_exit("PD disaggregation probe setup", params, e)
                 return
             probe_params = field_to_param(probe_run_info)
             probe_run_method = self.scheduler.run
@@ -500,7 +566,7 @@ class PSOOptimizer(PerformanceTuner):
             try:
                 fixed_request_rate = self.fine_tune.init_pd_disaggregation_request_rate(probe_result)
             except ValueError as e:
-                logger.error("Failed in PD disaggregation request rate setup. error: {}", e)
+                self._log_refinement_exit("PD disaggregation request rate setup", probe_params, e)
                 return
             logger.info("PD disaggregation fixed request rate: {}", fixed_request_rate)
 
@@ -510,10 +576,7 @@ class PSOOptimizer(PerformanceTuner):
                 try:
                     simulate_run_info = self.fine_tune.fine_tune_pd_disaggregation(params, result)
                 except ValueError as e:
-                    logger.error(
-                        "Failed in PD disaggregation fine-tuning parameter. error: {}",
-                        e,
-                    )
+                    self._log_refinement_exit("PD disaggregation fine-tune parameter", params, e)
                     break
                 except StopFineTune as e:
                     logger.info("PD disaggregation fine-tuning stopped: {}", e)
@@ -571,21 +634,28 @@ class PSOOptimizer(PerformanceTuner):
                 if self.manage_simulator_lifecycle
                 else self._run_complete_reused_simulator_evaluation
             )
+            refine_process_role = self._driven_role(run_method)
             try:
                 _res = run_method(params)
                 if self.scheduler.last_outcome and self.scheduler.last_outcome.status == RunStatus.FAILED:
-                    logger.error(
-                        "Runtime exception. error: {}, please check.",
-                        format_evaluation_failure(self.scheduler, self.scheduler.error_info),
+                    self._log_refinement_exit(
+                        "refine candidate evaluation",
+                        params,
+                        self.scheduler.error_info,
+                        fallback_role=refine_process_role,
+                        evaluation=True,
                     )
                     _fitness = inf
                     self.scheduler.save_result(fitness=_fitness, stop_service=self.manage_simulator_lifecycle)
                     continue
                 _fitness = self.minimum_algorithm(_res)
             except Exception as e:
-                logger.error(
-                    "Runtime exception. error: {}, please check.",
-                    format_evaluation_failure(self.scheduler, e),
+                self._log_refinement_exit(
+                    "refine candidate evaluation",
+                    params,
+                    e,
+                    fallback_role=refine_process_role,
+                    evaluation=True,
                 )
                 _fitness = inf
                 self.scheduler.save_result(fitness=_fitness, stop_service=self.manage_simulator_lifecycle)

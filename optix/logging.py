@@ -33,6 +33,14 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
+from .failure import (
+    ProcessFailure,
+    ProcessRole,
+    capture_process_failure,
+    render_process_failure,
+    supervised_target,
+)
+
 LOG_FORMAT_INFO = (
     "<green>{time:HH:mm:ss}</green> | "
     "<level>{level: <8}</level> | "
@@ -136,70 +144,64 @@ def format_subprocess_start(
     return "\n".join(lines)
 
 
-def format_subprocess_failure(
-    command: Sequence[str],
-    return_code: int | None,
-    log_path: str | Path | None,
+def format_failure_report(
+    headline: str,
     *,
-    log_tail: str | None = None,
+    stage: str,
+    params: object = None,
+    artifacts: Sequence[tuple[str, object]] = (),
+    reason: str | None = None,
 ) -> str:
-    """Single user-facing subprocess failure message without nested wrappers."""
-    exit_label = return_code if return_code is not None else "?"
-    lines = [
-        f"Service subprocess failed (exit={exit_label})",
-        f"  command: {format_command(command)}",
-    ]
-    if log_path:
-        lines.append(f"  log: {log_path}")
-    if log_tail is None and log_path:
-        log_tail = read_log_tail(log_path)
-    if log_tail:
-        lines.append("  log tail:")
-        lines.extend(f"    {line.strip()}" for line in log_tail.splitlines() if line.strip())
-    elif log_path:
-        path = Path(log_path)
-        if path.is_file() and path.stat().st_size == 0:
-            lines.append("  hint: log file is empty; service may still be starting or exited before writing output")
+    """Assemble the failure block every fine-tune and evaluation error site logs.
+
+    ``headline`` usually already carries the reason (a rendered process failure, or the
+    exception text), so ``reason`` is only appended when the headline does not contain
+    it; that keeps one reason in the output instead of two.
+    """
+    lines = [headline, f"  stage: {stage}"]
+    if params is not None:
+        lines.append(f"  params: {params}")
+    for label, value in artifacts:
+        if value:
+            lines.append(f"  {label}: {value}")
+    if reason and reason not in headline:
+        lines.append(f"  reason: {reason}")
     return "\n".join(lines)
 
 
-def format_evaluation_failure(scheduler: object, error: object) -> str:
-    """Build subprocess failure text while simulator logs are still readable."""
-    if isinstance(error, subprocess.SubprocessError) and error.args:
-        message = str(error.args[0])
-        if "Service subprocess failed" in message:
-            return message
+def format_evaluation_failure(
+    scheduler: object,
+    error: object,
+    *,
+    fallback_role: ProcessRole = ProcessRole.SERVICE,
+) -> str:
+    """Build failure text while the logs of the failed process are still readable.
 
-    simulator = getattr(scheduler, "simulator", None)
-    if simulator is None:
+    ``fallback_role`` is the process the caller knows was driving the evaluation, used
+    only when the error does not name one itself: a raised failure carries the role of
+    the process the raising loop was watching, so a service crash observed from a
+    benchmark-only rerun is still attributed to the service.
+
+    Only ``subprocess.SubprocessError`` is completed from ``fallback_role``.  A bare
+    ``TimeoutError`` is deliberately excluded: the repository also raises semantic
+    timeouts that say nothing about whether a process is alive (request drain after an
+    early exit, ``WorkflowBudgetExceeded``), and every genuine process timeout already
+    carries its own evidence or is an ``EvaluationTimeout``.
+    """
+    failure = getattr(error, "failure", None)
+    if not isinstance(failure, ProcessFailure) and isinstance(error, subprocess.SubprocessError):
+        failure = capture_process_failure(supervised_target(scheduler, fallback_role), fallback_role)
+    if failure is None:
         return str(error)
-
-    command = list(getattr(simulator, "command", None) or [])
-    log_path = getattr(simulator, "run_log", None)
-    return_code = None
-    process = getattr(simulator, "process", None)
-    if process is not None:
-        return_code = process.returncode
-
-    log_tail = None
-    get_last_log = getattr(simulator, "get_last_log", None)
-    if callable(get_last_log):
-        raw_tail = get_last_log(10)
-        if isinstance(raw_tail, str) and raw_tail.strip():
-            log_tail = raw_tail
-
-    if isinstance(error, subprocess.SubprocessError):
-        if log_tail or log_path or command:
-            return format_subprocess_failure(command, return_code, log_path, log_tail=log_tail)
-        return str(error)
-
-    if log_tail:
-        return format_subprocess_failure(command, return_code, log_path, log_tail=log_tail)
-
-    if isinstance(error, TimeoutError) and (log_path or command):
-        return format_subprocess_failure(command, return_code, log_path, log_tail=None)
-
-    return str(error)
+    rendered = render_process_failure(failure)
+    message = str(error)
+    if not message or message in rendered:
+        return rendered
+    # A caller that embedded the report kept extra context; prefer it over the bare render.
+    if rendered in message:
+        return message
+    # The raising site still knows something the evidence does not: keep both.
+    return f"{rendered}\n  reason: {message}"
 
 
 _stderr_handler_id: int | None = None
