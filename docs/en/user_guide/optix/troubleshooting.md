@@ -45,26 +45,52 @@ msmodeling optix -e vllm -b ais_bench
 
 ### 1.2 Log Levels and Log Viewing
 
-The optimization tool uses [loguru](https://github.com/Delgan/loguru) to output structured logs. Each console line contains context fields such as `run_id` and `stage`. Set the log level **before** you start the tool:
+The optimization tool uses [loguru](https://github.com/Delgan/loguru) to output structured logs. Set the log level **before** you start the tool:
 
 ```bash
 export OPTIX_LOG_LEVEL=DEBUG
-
 ```
+
+#### Console line format
+
+```text
+{time} | {level} | {stage} | i={cur}/{iters} p={cur}/{n_particles} | {message}
+```
+
+| Field | Meaning | When shown |
+| --- | --- | --- |
+| `stage` | Run stage: `init` / `baseline` / `search` / `fine_tune` / `evaluate` / `done`, etc. | When set; omitted when unset |
+| `i={cur}/{iters} p={cur}/{n_particles}` | Current PSO iter / total iters and particle / swarm size (**1-based**) | Set **before** each evaluation so service startup and evaluation paths align; omitted when unset. Example: `i=1/3 p=2/2` |
 
 | Level | Visible Content |
 | --- | --- |
-| `INFO` (default) | Milestones: baseline passed, service ready, iteration summary, and optimal result. Subprocess startup appears as multiple lines of `command:`/`log:`. |
-| `DEBUG` | Parameter and configuration details and subprocess I/O. Each line contains `file:line`. Uncaught exceptions contain the complete stack. |
+| `INFO` (default) | Milestones: baseline passed, service ready, iteration summary, optimal result, and `service_log` / `benchmark_log` paths. |
+| `DEBUG` | Parameter and configuration details, full subprocess commands, and subprocess I/O (`Popen`, log reading, benchmark CSV glob). Each line contains `file:line`. Uncaught exceptions contain the complete stack. |
 | `TRACE` | PSO particle-level details (fitness, particle position, and parameters of a single evaluation). Like DEBUG, it contains `file:line`. |
 
-vLLM/MindIE and benchmark logs are written to the result directory or `/tmp`. The startup log is in a multi-line readable format:
+Example (INFO):
 
 ```text
-Starting service subprocess
-  command: vllm serve model_path --host 127.0.0.1 --port 8080
-  log: /tmp/ms_serviceparam_optimizer__abc123
+13:09:13 | INFO     | evaluate | Successfully started the service process (pid=36284).
+13:09:14 | INFO     | evaluate | Successfully started the benchmark subprocess (pid=36644).
+13:09:47 | INFO     | evaluate | Evaluation paths:
+  service_log: /tmp/optix_service_f49fe7bd.log
+  benchmark_log: /tmp/optix_bench_f49fe7bd.log
 ```
+
+Full command / `Starting ... subprocess` lines are **DEBUG** only.
+
+**Logging Reference**
+
+| Log | Level | When | Content |
+| --- | --- | --- | --- |
+| `Starting service/benchmark subprocess` | DEBUG | Each Popen | Full `command:` / `log:` / `pid:` |
+| `Successfully started the service process (pid=N)` | INFO | Service health check passed | **No** Popen object, no full command |
+| `Successfully started the benchmark subprocess (pid=N)` | INFO | Bench process started | Same |
+| `Evaluation paths:` | INFO | **Each** real evaluation | `service_log` / `benchmark_log` |
+| `Baseline established` / `Optimization complete` / `Optimizer finished` | INFO / SUCCESS | Stage wrap-up | &nbsp; |
+
+vLLM/MindIE and benchmark logs are written to the result directory or `/tmp`.
 
 When the baseline fails, the CLI boundary outputs only one message containing `exit=`, `command:`, `log:`, and the last few lines of the log. Before the framework constructs a plugin, it checks `PATH` according to the `required_executable` declared by each type. If `-b` is missing, it throws `BenchmarkUnavailableError`. If `-e` is missing, it throws `SimulatorUnavailableError`. Both occur before optimization starts, and no subprocess is started and no output directory is cleared.
 
@@ -77,7 +103,7 @@ When the baseline fails, the CLI boundary outputs only one message containing `e
 | Exit code 1, with the message `No feasible solution found` | The fitness of the baseline or all PSO candidates is `inf`. | Check the `error` column of the CSV. Use `OPTIX_LOG_LEVEL=DEBUG`. Check the service and benchmark commands. |
 | `Optimizer aborted` with a stack | Fatal error not caught by `main()` | Fix the configuration, path, or health check rules according to the single boundary traceback. |
 | `BenchmarkResultError`/the AISBench CSV is not unique. | 0 or more than one `performances/*/*.csv` in the benchmark output directory | Clear the output directory. Ensure that each evaluation produces only one CSV. Terminate the entire optimization immediately. |
-| The console shows only `run_id` and `stage`, with few details. | The default `INFO` level does not print particle-level logs. | Set `OPTIX_LOG_LEVEL=TRACE` to view the PSO internals. |
+| The console shows only `stage` and `i/p`, with few details. | The default `INFO` level does not print particle-level logs. | Set `OPTIX_LOG_LEVEL=TRACE` to view the PSO internals. |
 | `BenchmarkUnavailableError` fails immediately at startup. | The CLI declared by the selected `-b` plugin is not in `PATH`. | Install the benchmark CLI or change `-b`. This occurs before optimization starts. |
 | `SimulatorUnavailableError` fails immediately at startup. | The CLI declared by the selected `-e` plugin is not in `PATH`. | Install the inference framework CLI or change `-e`. This occurs before optimization starts. |
 | `BaselineRunError` containing `exit=`/`log:` | The baseline subprocess failed. | First check the log at the end of the console. Open the complete log file when necessary. |

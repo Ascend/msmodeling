@@ -61,6 +61,7 @@ _HEALTH_SIMULATOR_SPEC = (
 
 
 def _make_health_simulator() -> MagicMock:
+    # Assign health explicitly so Python 3.12+ static Protocol checks can see it.
     return MagicMock(spec=list(_HEALTH_SIMULATOR_SPEC))
 
 
@@ -152,11 +153,32 @@ class TestScheduler(unittest.TestCase):
 
     @patch("time.sleep", return_value=None)
     def test_wait_simulate_timeout(self, mock_sleep):
+        # Prefer health() path via _make_health_simulator (avoids MagicMock Protocol trap).
         simulator = _make_health_simulator()
         simulator.health = MagicMock(return_value=ProcessState(stage=Stage.error))
+        simulator.process = MagicMock()
+        simulator.process.returncode = 1
+        simulator.command = ["vllm", "serve", "m"]
+        simulator.run_log = "/tmp/sim.log"
+        simulator.get_last_log = MagicMock(return_value="engine failed")
         self.scheduler.simulator = simulator
-        with self.assertRaises(Exception):
+        with self.assertRaises(Exception) as ctx:
             self.scheduler.wait_simulate()
+        self.assertIn("exit=1", str(ctx.exception))
+
+    @patch("time.sleep", return_value=None)
+    def test_wait_simulate_startup_timeout_message(self, mock_sleep):
+        """Timeout after wait_time should raise a descriptive TimeoutError string."""
+        simulator = _make_health_simulator()
+        simulator.health = MagicMock(return_value=ProcessState(stage=Stage.start))
+        simulator.run_log = "/tmp/startup.log"
+        self.scheduler.simulator = simulator
+        self.scheduler.wait_time = 2
+        with self.assertRaises(TimeoutError) as ctx:
+            self.scheduler.wait_simulate()
+        text = str(ctx.exception)
+        self.assertIn("service not ready within 2s of startup polling", text)
+        self.assertIn("/tmp/startup.log", text)
 
     @patch("time.sleep", return_value=None)
     def test_run_target_server_benchmark_error(self, _):
@@ -1132,13 +1154,14 @@ class TestSchedulerMonitoringStatus(unittest.TestCase):
         mock_settings.return_value.particles_time_out = 5
         # start_time=0, iter1: elapsed+context
         mock_time.side_effect = [0, 1, 1]
-        # Remove check_success to go directly to health path
-        del self.simulator.check_success
-        self.simulator.__class__ = type("OtherSim", (), {})
-        self.simulator.health = MagicMock(return_value=MagicMock(stage=Stage.running))
-        self.benchmark.health = MagicMock(return_value=MagicMock(stage=Stage.stop))
+        self.scheduler.simulator = _make_health_simulator()
+        self.scheduler.simulator.health = MagicMock(return_value=ProcessState(stage=Stage.running))
+        self.scheduler.benchmark = MagicMock(spec=["health"])
+        self.scheduler.benchmark.health = MagicMock(return_value=ProcessState(stage=Stage.stop))
 
         self.scheduler.monitoring_status()
+        self.scheduler.benchmark.health.assert_called_once_with()
+        mock_sleep.assert_not_called()
 
     @patch("time.time", return_value=1.0)
     @patch("time.sleep")
@@ -1538,26 +1561,45 @@ class TestMonitoringStatusBranches(unittest.TestCase):
         """Test monitoring_status raises when simulator.health() returns non-running"""
         import subprocess
 
-        from optix.config.constant import ProcessState
-
         mock_settings.return_value.particles_time_out = 5
-        # start_time=0, iter1: elapsed+context
         mock_time.side_effect = [0, 1, 1]
-        # Remove check_success to go to health path
-        del self.simulator.check_success
-        # Make simulator NOT an instance of Simulator
-        self.simulator.__class__ = type("OtherSim", (), {})
-        self.simulator.health = MagicMock(return_value=ProcessState(stage=Stage.error, info="crashed"))
-        self.simulator.command = ["vllm", "serve", "model"]
-        self.simulator.run_log = "/tmp/sim.log"
-        self.simulator.process.returncode = 1
+        simulator = _make_health_simulator()
+        self.scheduler.simulator = simulator
+        simulator.health = MagicMock(return_value=ProcessState(stage=Stage.error, info="crashed"))
+        simulator.command = ["vllm", "serve", "model"]
+        simulator.run_log = "/tmp/sim.log"
+        simulator.process.returncode = 1
 
         with self.assertRaises(subprocess.SubprocessError) as ctx:
             self.scheduler.monitoring_status()
+        simulator.health.assert_called_once_with()
         message = str(ctx.exception)
         self.assertIn("exit=1", message)
         self.assertIn("command:", message)
         self.assertNotIn("Failed in run simulator", message)
+
+    @patch("time.time")
+    @patch("time.sleep")
+    @patch("optix.optimizer.scheduler.get_settings")
+    def test_monitoring_timeout_raises(self, mock_settings, mock_sleep, mock_time):
+        """Test monitoring_status raises TimeoutError when timeout reached"""
+        mock_settings.return_value.particles_time_out = 2
+        mock_time.side_effect = list(range(10))
+        simulator = _make_health_simulator()
+        self.scheduler.simulator = simulator
+        simulator.health = MagicMock(return_value=ProcessState(stage=Stage.running))
+        simulator.run_log = "/tmp/sim.log"
+        self.benchmark.check_success = MagicMock(return_value=False)
+        self.benchmark.run_log = "/tmp/bench.log"
+
+        with self.assertRaises(EvaluationTimeout) as ctx:
+            self.scheduler.monitoring_status()
+        self.assertEqual(simulator.health.call_count, 2)
+        self.assertEqual(self.benchmark.check_success.call_count, 2)
+        text = str(ctx.exception)
+        self.assertIn("Benchmark/service runtime timed out after 2s", text)
+        self.assertIn("service log: /tmp/sim.log", text)
+        self.assertIn("benchmark log: /tmp/bench.log", text)
 
 
 class TestRunTargetServerRetry(unittest.TestCase):
@@ -1578,8 +1620,12 @@ class TestRunTargetServerRetry(unittest.TestCase):
         self.scheduler.monitoring_status = MagicMock(side_effect=RetryableError("keep failing"))
         self.scheduler.retry_number = 2
 
-        with self.assertRaises(ValueError, msg="Failed in run_target_server after 2 attempts"):
+        with self.assertRaises(ValueError) as ctx:
             self.scheduler.run_target_server(np.array([1.0]), (MagicMock(),))
+        text = str(ctx.exception)
+        self.assertIn("run_target_server failed after 2 attempts", text)
+        self.assertIn("last_error=", text)
+        self.assertIn("RetryableError", text)
 
     @patch("time.time")
     @patch("time.sleep")

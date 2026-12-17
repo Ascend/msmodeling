@@ -50,6 +50,10 @@ def prepare_plugin_for_run(
         plugin._process_stage = ProcessState(stage=Stage.stop)
     if not hasattr(plugin, "process"):
         plugin.process = None
+    if not hasattr(plugin, "bak_path"):
+        plugin.bak_path = None
+    if not hasattr(plugin, "run_log_offset"):
+        plugin.run_log_offset = None
 
 
 def make_mindie_simulator_config(

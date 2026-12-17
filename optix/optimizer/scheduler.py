@@ -39,7 +39,13 @@ from ..config.config import (
     map_param_with_value,
 )
 from ..config.constant import MULTIHOST_INFER_ENGINE, Stage
-from ..logging import LogStage, format_evaluation_failure, format_failure_report
+from ..logging import (
+    MATCHED_SNIPPET_PREFIX,
+    LogStage,
+    format_evaluation_failure,
+    format_failure_report,
+    format_subprocess_ready,
+)
 from ..failure import (
     EvaluationTimeout,
     ProcessError,
@@ -203,9 +209,15 @@ class Scheduler:
     def _handle_error(self, error_context: ErrorContext, role: ProcessRole) -> None:
         """Raise different exceptions based on error type, carrying the failing role."""
         failure = capture_process_failure(getattr(self, role.target_attr, None), role)
+        message = error_context.message
+        snippet = (error_context.details or {}).get("log_snippet")
+        if snippet:
+            snippet_text = str(snippet).strip()
+            if snippet_text:
+                message = f"{message}\n  {MATCHED_SNIPPET_PREFIX}:\n    {snippet_text}"
         if error_context.severity == ErrorSeverity.FATAL:
-            raise with_failure(FatalError(error_context.message), failure)
-        raise with_failure(RetryableError(error_context.message), failure)
+            raise with_failure(FatalError(message), failure)
+        raise with_failure(RetryableError(message), failure)
 
     @contextmanager
     def disable_early_exit(self):
@@ -560,6 +572,16 @@ class Scheduler:
         performance_index.estimated_time_saved_seconds = estimated_saved
         performance_index.estimated_time_saved_ratio = estimated_saved / duration
 
+    def _log_evaluation_paths(self):
+        """Log service and benchmark log paths for debugging."""
+        service_log = getattr(self.simulator, "run_log", None)
+        bench_log = getattr(self.benchmark, "run_log", None)
+        logger.info(
+            "Evaluation paths:\n  service_log: {}\n  benchmark_log: {}",
+            service_log if service_log not in (None, "", "-") else "N/A",
+            bench_log if bench_log not in (None, "", "-") else "N/A",
+        )
+
     def set_backup_phase(self, phase: Optional[str], iter_num: int):
         """Set the current backup phase and iteration index, used to create pso_N / refine_N / default_N top-level dirs under back_up.
 
@@ -613,6 +635,11 @@ class Scheduler:
                 raise WorkflowBudgetExceeded("PD workflow time budget exhausted")
 
     def wait_simulate(self):
+        """Poll until service is healthy, or raise with a descriptive timeout/error message.
+
+        On success logs INFO ``Successfully started the service process (pid=N)`` when pid is known.
+        Startup timeout raises ``TimeoutError`` with the startup polling duration and simulator failure detail.
+        """
         start_time = time.time()
         for _ in range(self.wait_time):
             time.sleep(1)
@@ -648,7 +675,12 @@ class Scheduler:
                         f"simulator: {type(self.simulator)}"
                     )
                 if started:
-                    logger.success(f"Successfully started the {self.simulator.process} process.")
+                    process = getattr(self.simulator, "process", None)
+                    pid = getattr(process, "pid", None) if process is not None else None
+                    if not isinstance(pid, int):
+                        pid = None
+                    # INFO (not SUCCESS): service healthy; no Popen / full command.
+                    logger.info("{}", format_subprocess_ready(role="service", pid=pid))
                     return
             else:
                 self._handle_error(result.error_context, ProcessRole.SERVICE)
@@ -768,6 +800,10 @@ class Scheduler:
         )
 
     def monitoring_status(self, monitor_service: bool = True):
+        """Monitor the benchmark and optionally the service until completion.
+
+        Service monitoring reports runtime timeouts with service/benchmark log paths.
+        """
         if not monitor_service:
             self._monitor_benchmark_only()
             return
@@ -810,18 +846,19 @@ class Scheduler:
             time.sleep(1)
 
         raise EvaluationTimeout(
-            f"service and benchmark did not finish within {timeout}s",
+            f"Benchmark/service runtime timed out after {timeout}s",
             (ProcessRole.SERVICE, self.simulator),
             (ProcessRole.BENCHMARK, self.benchmark),
         )
 
     def run_target_server(self, params: np.ndarray, params_field: tuple[OptimizerConfigField]):
+        """Start service and benchmark, then monitor both until done.
+
+        Steps: start simulation, start benchmark, poll status.
+        Retryable errors are retried; after exhaustion, raise ValueError including
+        the last error and its process evidence. Fatal errors raise immediately.
         """
-        1. Start mindie simulation
-        2. Start benchmark test
-        3. Check mindie status, check benchmark status
-        """
-        last_failure = None
+        last_error: Exception | None = None
         for attempt in range(self.retry_number):
             try:
                 self.run_simulate(params, params_field)
@@ -852,6 +889,7 @@ class Scheduler:
                 self.stop_target_server(False)
                 raise
             except RetryableError as e:
+                last_error = e
                 logger.debug(
                     "Retryable error in run_target_server (attempt {}/{}): {}, simulator log: {}, tail: {}",
                     attempt + 1,
@@ -860,15 +898,13 @@ class Scheduler:
                     self.simulator.run_log,
                     self.simulator.get_last_log(),
                 )
-                # Keep the last attempt's evidence: retrying drops the exception object,
-                # and the bare ValueError below would otherwise report nothing about why.
-                last_failure = getattr(e, "failure", None)
                 self.stop_target_server(False)
                 continue
+        last_summary = f"{type(last_error).__name__}: {last_error}" if last_error else "unknown"
         raise with_failure(
-            ValueError(f"Failed in run_target_server after {self.retry_number} attempts"),
-            last_failure,
-        )
+            ValueError(f"run_target_server failed after {self.retry_number} attempts; last_error={last_summary}"),
+            getattr(last_error, "failure", None),
+        ) from last_error
 
     def stop_target_server(self, del_log: bool = False):
         cleanup_error = None
@@ -1124,6 +1160,7 @@ class Scheduler:
                 else:
                     self.current_phase = EarlyExitPhase.EVALUATION
                 self.run_target_server(params, params_field)
+                self._log_evaluation_paths()
                 time.sleep(1)
                 if with_request_rate:
                     performance_index = self._attach_metrics_window_reference(self.benchmark.get_performance_index())
@@ -1155,6 +1192,8 @@ class Scheduler:
             except Exception as e:
                 self._error_info = e
                 self.del_log = False
+                # Still surface log paths for failed evaluations when processes were started.
+                self._log_evaluation_paths()
             self._attach_warmup_summary(self.performance_index)
             status = RunStatus.FAILED if self._error_info else RunStatus.SUCCESS
             duration = self.timing.elapsed()
@@ -1547,6 +1586,7 @@ class Scheduler:
                     self.current_phase = EarlyExitPhase.EVALUATION
                 self._reset_early_exit_window()
                 self.benchmark.run(tuple(self.simulate_run_info))
+                self._log_evaluation_paths()
                 time.sleep(1)
                 # monitoring_status runs health-check hooks on both the live simulator and benchmark.
                 self.monitoring_status(monitor_service=monitor_service)

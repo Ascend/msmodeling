@@ -209,7 +209,7 @@ class TestRunPlugin(unittest.TestCase):
 
         with self.assertRaisesRegex(NoFeasibleSolutionError, "No feasible solution found"):
             opt.run_plugin()
-        mock_pso_cls.return_value.optimize.assert_called_once_with(opt.op_func, iters=opt.iters)
+        mock_pso_cls.return_value.optimize.assert_called_once_with(opt.op_func, iters=opt.iters, verbose=False)
         opt.refine_optimization_candidates.assert_not_called()
 
     @patch("optix.optimizer.optimizer.enable_simulate")

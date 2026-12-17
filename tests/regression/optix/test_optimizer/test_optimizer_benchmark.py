@@ -398,13 +398,14 @@ class TestAisBenchGetPerformanceMetric(unittest.TestCase):
 
     @patch("optix.optimizer.plugins.benchmark.glob.glob")
     def test_get_performance_metric_no_csv(self, mock_glob):
+        from optix.optimizer.errors import BenchmarkResultError
         from optix.optimizer.plugins.benchmark import AisBench
 
         mock_glob.return_value = []
         bench = MagicMock()
         bench.config.output_path = "/output"
         bench.mindie_benchmark_perf_columns = ["average"]
-        with pytest.raises(ValueError, match="Not Found value"):
+        with pytest.raises(BenchmarkResultError, match="not unique"):
             AisBench.get_performance_metric(bench, "ttft", "average")
 
 
@@ -579,10 +580,22 @@ def test_aisbench_summary_concurrency(summary_keys, concurrency, expected):
         assert AisBench.get_best_concurrency(bench) == expected
 
 
+def test_aisbench_reports_missing_output_directory(tmp_path):
+    from optix.optimizer.errors import BenchmarkResultError
+
+    missing = tmp_path / "missing-results"
+    bench = SimpleNamespace(config=SimpleNamespace(output_path=str(missing)))
+
+    with pytest.raises(BenchmarkResultError, match="output directory not found") as exc:
+        AisBench.get_performance_index(bench)
+
+    assert str(missing) in str(exc.value)
+
+
 @pytest.mark.parametrize("summary_keys", [("total",), ("stable",), ("total", "stable")])
 @pytest.mark.parametrize("total_requests, success_requests", [(34, 34), (34, 30), (0, 0)])
 @pytest.mark.parametrize("input_throughput", [0.0, 1024.5])
-def test_aisbench_summary_performance(summary_keys, total_requests, success_requests, input_throughput):
+def test_aisbench_summary_performance(tmp_path, summary_keys, total_requests, success_requests, input_throughput):
     values = {
         "Total Requests": (total_requests, 100),
         "Success Requests": (success_requests, 50),
@@ -592,7 +605,7 @@ def test_aisbench_summary_performance(summary_keys, total_requests, success_requ
     }
     data = {metric: dict(zip(summary_keys, results)) for metric, results in values.items()}
     bench = MagicMock()
-    bench.config.output_path = "/output"
+    bench.config.output_path = str(tmp_path)
     bench.get_performance_metric.side_effect = [0.1, 0.05]
     with (
         patch("optix.optimizer.plugins.benchmark.glob.glob", return_value=["/output/result.csv"]),
@@ -614,7 +627,7 @@ def test_aisbench_summary_performance(summary_keys, total_requests, success_requ
 
 @pytest.mark.parametrize("summary_keys", [("total",), ("stable",), ("total", "stable")])
 @pytest.mark.parametrize("input_summary", [None, {}], ids=["missing_metric", "missing_summary"])
-def test_aisbench_allows_missing_input_throughput(summary_keys, input_summary):
+def test_aisbench_allows_missing_input_throughput(tmp_path, summary_keys, input_summary):
     values = {
         "Total Requests": 10,
         "Success Requests": 9,
@@ -625,7 +638,7 @@ def test_aisbench_allows_missing_input_throughput(summary_keys, input_summary):
     if input_summary is not None:
         data["Input Token Throughput"] = input_summary
     bench = MagicMock()
-    bench.config.output_path = "/output"
+    bench.config.output_path = str(tmp_path)
     bench.get_performance_metric.side_effect = [0.1, 0.05]
     with (
         patch("optix.optimizer.plugins.benchmark.glob.glob", return_value=["/output/result.csv"]),

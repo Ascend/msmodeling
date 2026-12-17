@@ -34,18 +34,25 @@ from ...config.config import (
 from ...config.custom_command import AisBenchCommand, VllmBenchmarkCommand
 from ...deploy_env import materialize_command
 from ...io_utils import open_file, walk_files
+from ...logging import SubprocessRole
 from ...optimizer.errors import BenchmarkResultError
 from ...optimizer.interfaces.benchmark import BenchmarkInterface
 from ...optimizer.utils import backup, remove_file
 
 
 def _require_unique_csv(output_path: Path) -> list[str]:
+    """Return the single AISBench performance CSV path or raise BenchmarkResultError.
+
+    Fails fast when zero or multiple ``*/performances/*/*.csv`` files exist so callers
+    never fall through to ambiguous metric lookups.
+    """
     csv_files = glob.glob(f"{output_path}/*/performances/*/*.csv")
     logger.debug("benchmark csv glob output_path={} matches={}", output_path, len(csv_files))
     if len(csv_files) != 1:
         raise BenchmarkResultError(
-            f"The ais bench result for csv files are not unique, result files {csv_files}; "
-            f"output path: {output_path}. please check"
+            f"AISBench performance CSV files are not unique: expected exactly 1, found {len(csv_files)} under "
+            f"'{output_path}/*/performances/*/*.csv'. files={csv_files}. "
+            f"Clean the output directory so each evaluation leaves a single CSV."
         )
     return csv_files
 
@@ -98,7 +105,7 @@ class AisBench(BenchmarkInterface):
         else:
             settings = get_settings()
             self.config = settings.ais_bench
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, subprocess_role=SubprocessRole.BENCHMARK, **kwargs)
         self.work_path = self.config.work_path
         self.update_command()
         self._load_model_config()
@@ -192,12 +199,7 @@ class AisBench(BenchmarkInterface):
 
     def get_performance_metric(self, metric_name: str, algorithm: str = "average", *, required: bool = True):
         output_path = Path(self.config.output_path)
-        result_files = glob.glob(f"{output_path}/*/performances/*/*.csv")
-        if len(result_files) != 1:
-            logger.error(
-                f"The ais bench result for csv files are not unique, result files {result_files}; "
-                f"output path: {output_path}. please check"
-            )
+        result_files = _require_unique_csv(output_path)
         metric_name = metric_name.lower().strip()
         algorithm = algorithm.strip().lower()
         if algorithm not in self.mindie_benchmark_perf_columns:
@@ -217,7 +219,10 @@ class AisBench(BenchmarkInterface):
                 continue
             return parse_result(_res)
         if required:
-            raise ValueError(f"Not Found value.  metric_name {metric_name}, algorithm: {algorithm}")
+            raise ValueError(
+                f"Metric not found in AISBench CSV. metric_name {metric_name}, algorithm={algorithm!r}, "
+                f"csv_files={result_files}"
+            )
         return None
 
     def get_best_concurrency(self):
@@ -246,7 +251,10 @@ class AisBench(BenchmarkInterface):
         output_path = Path(self.config.output_path)
         performance_index = PerformanceIndex()
         if not output_path.exists():
-            logger.error(f"the output of aisbench is not find: {output_path}")
+            raise BenchmarkResultError(
+                f"AISBench output directory not found: {output_path}. "
+                f"Check that the benchmark ran successfully and wrote results under this path."
+            )
         performance_index.time_to_first_token = self.get_performance_metric(
             self.config.performance_config.time_to_first_token.metric,
             self.config.performance_config.time_to_first_token.algorithm,
@@ -361,7 +369,7 @@ class VllmBenchMark(BenchmarkInterface):
         else:
             settings = get_settings()
             self.config = settings.vllm_benchmark
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, subprocess_role=SubprocessRole.BENCHMARK, **kwargs)
         self.update_command()
 
     def update_command(self):

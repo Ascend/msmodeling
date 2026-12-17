@@ -49,26 +49,52 @@ msmodeling optix -e vllm -b ais_bench
 
 ### 1.2 日志级别与查看
 
-寻优工具使用 [loguru](https://github.com/Delgan/loguru) 输出结构化日志。控制台每行包含 `run_id`、`stage` 等上下文字段。请在启动工具**之前**设置日志级别：
+寻优工具使用 [loguru](https://github.com/Delgan/loguru) 输出结构化日志，控制台每行格式为：
+
+```text
+{time} | {level} | {stage} | i={cur_iter}/{n_iters} p={cur_particle}/{n_particles} | {message}
+```
+
+| 字段 | 含义 | 显示时机 |
+| --- | --- | --- |
+| `stage` | 运行阶段：`init` / `baseline` / `search` / `fine_tune` / `evaluate` / `done` 等 | 已设置时显示，未设置时省略 |
+| `i={cur_iter}/{n_iters} p={cur_particle}/{n_particles}` | 当前 PSO 迭代 / 总迭代数与粒子 / 种群大小（**1-based**） | 在每次评测**之前**设置，使服务启动与评测路径日志对齐；未设置时省略，例如 `i=1/3 p=2/2` |
+
+请在启动工具**之前**设置日志级别：
 
 ```bash
 export OPTIX_LOG_LEVEL=DEBUG
-
 ```
 
 |级别|可见内容|
 |---|---|
-|`INFO`（默认）|里程碑：baseline 通过、服务就绪、迭代摘要、最优结果；子进程启动为多行 `command:` / `log:`|
-|`DEBUG`|参数与配置细节、子进程 I/O；每行含 `file:line`；未捕获异常含完整堆栈|
+|`INFO`（默认）|里程碑：baseline 通过、服务就绪、迭代摘要、最优结果；评测路径展示 `service_log` / `benchmark_log`|
+|`DEBUG`|参数与配置细节、子进程完整 command；子进程 I/O（`Popen`、读日志、benchmark CSV glob）；每行含 `file:line`；未捕获异常含完整堆栈|
 |`TRACE`|PSO 粒子级细节（fitness、粒子位置、单次测评参数）；与 DEBUG 相同含 `file:line`|
 
-vLLM/MindIE 及测评日志写入结果目录或 `/tmp`。启动日志为多行可读格式：
+示例（INFO）：
 
-```output
-Starting service subprocess
-  command: vllm serve model_path --host 127.0.0.1 --port 8080
-  log: /tmp/ms_serviceparam_optimizer__abc123
+```text
+13:09:13 | INFO     | evaluate | Successfully started the service process (pid=36284).
+13:09:14 | INFO     | evaluate | Successfully started the benchmark subprocess (pid=36644).
+13:09:47 | INFO     | evaluate | Evaluation paths:
+  service_log: /tmp/optix_service_f49fe7bd.log
+  benchmark_log: /tmp/optix_bench_f49fe7bd.log
 ```
+
+完整启动命令及 `Starting ... subprocess` 仅在 **DEBUG** 级别输出。
+
+**寻优过程追踪**
+
+| 日志 | 级别 | 频率 | 内容 |
+| --- | --- | --- | --- |
+| `Starting service/benchmark subprocess` | DEBUG | 每次 Popen | 含完整 `command:` / `log:` / `pid:` |
+| `Successfully started the service process (pid=N)` | INFO | 服务健康检查通过 | **无** Popen 对象、无完整 command |
+| `Successfully started the benchmark subprocess (pid=N)` | INFO | bench 进程已启动 | 同上 |
+| `Evaluation paths:` | INFO | **每次**真实评价 | `service_log` / `benchmark_log` |
+| `Baseline established` / `Optimization complete` / `Optimizer finished` | INFO / SUCCESS | 阶段性收尾 | &nbsp; |
+
+vLLM/MindIE 及测评日志写入结果目录或 `/tmp`。
 
 baseline 失败时 CLI 边界仅输出一次含 `exit=`、`command:`、`log:` 及日志末尾数行的消息。框架在构造插件前按各类声明的 `required_executable` 检查 `PATH`：`-b` 缺失时抛出 `BenchmarkUnavailableError`，`-e` 缺失时抛出 `SimulatorUnavailableError`，均发生在寻优开始前，不会拉起子进程或清理输出目录。
 
@@ -81,7 +107,7 @@ baseline 失败时 CLI 边界仅输出一次含 `exit=`、`command:`、`log:` �
 |退出码 `1`，提示 `No feasible solution found`|baseline 或 PSO 全部候选 fitness 为 `inf`|查看 CSV `error` 列；使用 `OPTIX_LOG_LEVEL=DEBUG`；检查服务与测评命令|
 |`Optimizer aborted` 并带堆栈|`main()` 未捕获的致命错误|根据边界单次 traceback 修复配置、路径或健康检查规则|
 |`BenchmarkResultError` / AISBench CSV 不唯一|测评输出目录下 0 个或多个 `performances/*/*.csv`|清理输出目录；确保每次测评只产生一份 CSV；立即终止整次寻优|
-|控制台仅有 `run_id`、`stage`，细节较少|默认 `INFO` 不打印粒子级日志|设置 `OPTIX_LOG_LEVEL=TRACE` 查看 PSO 内部|
+|控制台仅有 `stage`、`i/p`，细节较少|默认 `INFO` 不打印粒子级日志|设置 `OPTIX_LOG_LEVEL=TRACE` 查看 PSO 内部|
 |`BenchmarkUnavailableError` 启动即失败|所选 `-b` 插件声明的 CLI 不在 `PATH`|安装 benchmark CLI 或更换 `-b`；发生在寻优开始前|
 |`SimulatorUnavailableError` 启动即失败|所选 `-e` 插件声明的 CLI 不在 `PATH`|安装推理框架 CLI 或更换 `-e`；发生在寻优开始前|
 |`BaselineRunError` 含 `exit=` / `log:`|baseline 子进程失败|先看控制台末尾日志；需要时再打开完整日志文件|

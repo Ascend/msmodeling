@@ -1358,7 +1358,7 @@ class TestOptimizerMain:
         # -- assertions -------------------------------------------------
         opt.prepare_plugin.assert_called_once()
         _mock_pso_cls.assert_called_once()
-        _mock_optimizer.optimize.assert_called_once_with(opt.op_func, iters=opt.iters)
+        _mock_optimizer.optimize.assert_called_once_with(opt.op_func, iters=opt.iters, verbose=False)
 
     @patch("optix.optimizer.global_best_custom.CustomGlobalBestPSO")
     def test_run_plugin_retries_value_error_when_global_best_is_missing(self, _mock_pso_cls):

@@ -394,7 +394,7 @@ class VllmSimulator(SimulatorInterface):
                 psutil.wait_procs(alive, timeout=timeout)
 
                 if not self._is_vllm_running():
-                    logger.info(f"vllm process (pid={self.process.pid}) terminated via targeted stop")
+                    logger.debug(f"vllm process (pid={self.process.pid}) terminated via targeted stop")
                     return True
 
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError) as e:
@@ -412,7 +412,7 @@ class VllmSimulator(SimulatorInterface):
         for _attempt in range(1, max_attempts + 1):
             for signal in signals:
                 if not self._is_vllm_running():
-                    logger.info("vllm process has been terminated")
+                    logger.debug("vllm process has been terminated")
                     return True
 
                 try:
@@ -429,9 +429,8 @@ class VllmSimulator(SimulatorInterface):
                     logger.warning(f"Failed to send signal {signal} to vllm: {e}")
 
                 if self._wait_for_process_exit(timeout):
-                    logger.info(f"vllm process terminated after signal {signal}")
+                    logger.debug(f"vllm process terminated after signal {signal}")
                     return True
-
         if self._is_vllm_running():
             logger.error(f"Failed to stop vllm process after {max_attempts} attempts")
             self._log_residual_processes()

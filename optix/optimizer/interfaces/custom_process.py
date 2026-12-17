@@ -36,7 +36,7 @@ from ...config.base_config import (
 )
 from ...deploy_env import RuntimeContext, materialize_command, resolve_deploy_context
 from ...io_utils import open_file
-from ...logging import format_subprocess_start
+from ...logging import SubprocessRole, format_subprocess_ready, format_subprocess_start
 from ..utils import backup, close_file_fp, kill_children, kill_process, remove_file
 
 # Mapping from field name to CLI flag name(s), used to remove CLI flags when removing
@@ -77,6 +77,7 @@ class CustomProcess:
         process_name: str = "",
         runtime_ctx: Optional[RuntimeContext] = None,
         deploy_env: Optional[Mapping[str, str]] = None,
+        subprocess_role: SubprocessRole = SubprocessRole.SERVICE,
     ):
         self.command = command
         self.bak_path = bak_path
@@ -87,6 +88,8 @@ class CustomProcess:
         self.process = None
         self.print_log = print_log
         self.process_name = process_name
+        # SubprocessRole.SERVICE | SubprocessRole.BENCHMARK — controls start/ready log wording
+        self.subprocess_role = subprocess_role
         if (runtime_ctx is None) != (deploy_env is None):
             raise ValueError("runtime_ctx and deploy_env must be provided together")
         if runtime_ctx is None:
@@ -422,8 +425,20 @@ class CustomProcess:
             self.run_log_fp = None
             logger.debug("subprocess Popen failed command={} error={}", self.command, e)
             raise e
-        logger.info(format_subprocess_start(self.command, self.run_log, pid=self.process.pid))
-        logger.debug("subprocess started pid={}", self.process.pid)
+        role = self.subprocess_role
+        # Full command only at DEBUG. Service INFO ready is emitted after health
+        # check (scheduler.wait_simulate); benchmark is ready once Popen succeeds.
+        logger.debug(
+            "{}",
+            format_subprocess_start(
+                self.command,
+                self.run_log,
+                pid=self.process.pid,
+                role=role,
+            ),
+        )
+        if role == SubprocessRole.BENCHMARK:
+            logger.info("{}", format_subprocess_ready(role=role, pid=self.process.pid))
 
         try:
             if self.bak_path:
@@ -564,8 +579,8 @@ class CustomProcess:
         _process_state = self.process.poll()
         if _process_state is not None:
             self.process_stage = ProcessState(stage=Stage.stop)
-            logger.info(f"The program has exited. exit_code: {_process_state}")
-            logger.debug("subprocess already exited exit_code={}", _process_state)
+            # Normal exit is noisy at INFO; keep for DEBUG only.
+            logger.debug("The program has exited. exit_code: {}", _process_state)
             return
         try:
             children = psutil.Process(self.process.pid).children(recursive=True)

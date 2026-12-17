@@ -41,26 +41,88 @@ from .failure import (
     supervised_target,
 )
 
+
+# Subprocess role identifier for logging and formatting.
+# A str-Enum so members compare equal to their literal ("service"/"benchmark")
+# while still exposing SubprocessRole.SERVICE / .BENCHMARK as first-class values.
+class SubprocessRole(str, Enum):
+    SERVICE = "service"
+    BENCHMARK = "benchmark"
+
+
+# Prefix used for matched log snippets in error messages
+MATCHED_SNIPPET_PREFIX = "matched snippet"
+
+# Keep the visible columns aligned without counting the separator space after
+# each field.  The log levels emitted by OptiX currently top out at
+# ``WARNING``/``SUCCESS`` (7 characters), while ``baseline`` is the longest
+# stage in the normal optimizer lifecycle (8 characters).
+LOG_LEVEL_WIDTH = 7
+LOG_STAGE_WIDTH = 8
+
+
+def _is_unset_extra(value: object) -> bool:
+    """Return True when an optional format column should be omitted."""
+    return value in (None, "", "-")
+
+
+def _console_format(record) -> str:
+    """Build a loguru format string; omit stage / i/p segments when unset.
+
+    Until contextualize/bind sets a real value, optional columns are omitted.
+    """
+    extra = record["extra"]
+    stage = extra.get("stage", "-")
+    it = extra.get("iter", "-")
+    particle = extra.get("particle", "-")
+    show_stage = not _is_unset_extra(stage)
+    show_ip = not _is_unset_extra(it) or not _is_unset_extra(particle)
+
+    parts = [
+        "<green>{time:HH:mm:ss}</green> | ",
+        f"<level>{{level: <{LOG_LEVEL_WIDTH}}}</level> | ",
+    ]
+    if show_stage:
+        parts.append(f"<yellow>{{extra[stage]: <{LOG_STAGE_WIDTH}}}</yellow> | ")
+    if show_ip:
+        # Use inline rendering to avoid mutating record["extra"]
+        iter_display = "-" if _is_unset_extra(it) else it
+        particle_display = "-" if _is_unset_extra(particle) else particle
+        parts.append(f"i={iter_display} p={particle_display} | ")
+    if record["level"].name in {"DEBUG", "TRACE"}:
+        parts.append("<dim>{file.name}:{line}</dim> | ")
+    # loguru only auto-appends "{exception}" for str formats; a callable format
+    # must emit it explicitly or tracebacks from logger.exception() are dropped.
+    parts.append("{message}\n{exception}")
+    return "".join(parts)
+
+
+# String templates for tests / static sinks (include i/p placeholders).
 LOG_FORMAT_INFO = (
     "<green>{time:HH:mm:ss}</green> | "
-    "<level>{level: <8}</level> | "
-    "<cyan>{extra[run_id]}</cyan> | "
-    "<yellow>{extra[stage]}</yellow> | "
+    f"<level>{{level: <{LOG_LEVEL_WIDTH}}}</level> | "
+    f"<yellow>{{extra[stage]: <{LOG_STAGE_WIDTH}}}</yellow> | "
+    "i={extra[iter]} p={extra[particle]} | "
     "{message}"
 )
 
 LOG_FORMAT_DEBUG = (
     "<green>{time:HH:mm:ss}</green> | "
-    "<level>{level: <8}</level> | "
-    "<cyan>{extra[run_id]}</cyan> | "
-    "<yellow>{extra[stage]}</yellow> | "
+    f"<level>{{level: <{LOG_LEVEL_WIDTH}}}</level> | "
+    f"<yellow>{{extra[stage]: <{LOG_STAGE_WIDTH}}}</yellow> | "
+    "i={extra[iter]} p={extra[particle]} | "
     "<dim>{file.name}:{line}</dim> | "
     "{message}"
 )
 
 LOG_FORMAT = LOG_FORMAT_INFO
 
-DEFAULT_LOG_EXTRA = {"run_id": "-", "stage": "-", "engine": "-"}
+DEFAULT_LOG_EXTRA = {
+    "stage": "-",
+    "engine": "-",
+    "iter": "-",
+    "particle": "-",
+}
 
 
 class LogStage(Enum):
@@ -90,11 +152,14 @@ def resolve_log_level() -> str:
     return "INFO"
 
 
-def resolve_log_format(level: str) -> str:
-    """Return log format with file:line for DEBUG/TRACE, plain format otherwise."""
-    if level.upper() in {"DEBUG", "TRACE"}:
-        return LOG_FORMAT_DEBUG
-    return LOG_FORMAT_INFO
+def resolve_log_format(level: str):
+    """Return console format callable (omits unset stage/iter/particle columns).
+
+    Static LOG_FORMAT_INFO / LOG_FORMAT_DEBUG strings remain available for tests
+    that need a fixed template including i/p placeholders.
+    """
+    del level  # level-specific file:line is decided per-record in _console_format
+    return _console_format
 
 
 def format_command(command: Sequence[str]) -> str:
@@ -132,16 +197,185 @@ def format_subprocess_start(
     log_path: str | Path,
     *,
     pid: int | None = None,
+    role: str | SubprocessRole = SubprocessRole.SERVICE,
 ) -> str:
-    """Multiline INFO message for subprocess startup."""
+    """Multiline DEBUG message for subprocess startup (includes full command).
+
+    ``role`` is "service" or "benchmark" for distinct wording.
+    """
+    if role == "service":
+        kind = "service"
+    elif role == "benchmark":
+        kind = "benchmark"
+    else:
+        raise ValueError(f"Unknown subprocess role: {role}")
     lines = [
-        "Starting service subprocess",
+        f"Starting {kind} subprocess",
         f"  command: {format_command(command)}",
         f"  log: {log_path}",
     ]
     if pid is not None:
         lines.append(f"  pid: {pid}")
     return "\n".join(lines)
+
+
+def format_subprocess_ready(*, role: str | SubprocessRole = SubprocessRole.SERVICE, pid: int | None = None) -> str:
+    """Single-line INFO message when a subprocess is ready (no Popen / no command)."""
+    if role == "benchmark":
+        label = "benchmark subprocess"
+    elif role == "service":
+        label = "service process"
+    else:
+        raise ValueError(f"Unknown subprocess role: {role}")
+
+    if pid is not None:
+        return f"Successfully started the {label} (pid={pid})."
+    return f"Successfully started the {label}."
+
+
+def _append_log_section(
+    lines: list[str],
+    log_path: str | Path | None,
+    log_tail: str | None,
+) -> None:
+    """Append log path / tail / empty-log hint to a failure message block."""
+    if log_path:
+        lines.append(f"  log: {log_path}")
+    if log_tail is None and log_path:
+        log_tail = read_log_tail(log_path)
+    if log_tail:
+        lines.append("  log tail:")
+        lines.extend(f"    {line.strip()}" for line in log_tail.splitlines() if line.strip())
+    elif log_path:
+        path = Path(log_path)
+        if path.is_file() and path.stat().st_size == 0:
+            lines.append("  hint: log file is empty; service may still be starting or exited before writing output")
+
+
+def _format_reason_block(reason: str) -> list[str]:
+    """Parse reason text into formatted lines with snippet indentation state machine."""
+    reason_lines = [ln.rstrip() for ln in str(reason).splitlines() if ln.strip()]
+    if not reason_lines:
+        return []
+
+    lines = [f"  reason: {reason_lines[0].strip()}"]
+    in_snippet = False
+    for ln in reason_lines[1:]:
+        stripped = ln.strip()
+        if stripped.startswith(MATCHED_SNIPPET_PREFIX):
+            lines.append(f"  {stripped}")
+            in_snippet = True
+        elif in_snippet:
+            lines.append(f"    {stripped}")
+        else:
+            lines.append(f"  {stripped}")
+    return lines
+
+
+class PreformattedFailureMessage(str):
+    """String subclass marking user-facing failure text already formatted by optix.logging."""
+
+    _optix_preformatted: bool = True
+
+
+def format_subprocess_failure(
+    command: Sequence[str],
+    return_code: int | None,
+    log_path: str | Path | None,
+    *,
+    log_tail: str | None = None,
+    title: str | None = None,
+    reason: str | None = None,
+) -> PreformattedFailureMessage:
+    """Single user-facing subprocess failure message without nested wrappers."""
+    exit_label = return_code if return_code is not None else "?"
+    lines = [
+        title or f"Service subprocess failed (exit={exit_label})",
+    ]
+    if reason:
+        lines.extend(_format_reason_block(reason))
+    if command:
+        lines.append(f"  command: {format_command(command)}")
+    _append_log_section(lines, log_path, log_tail)
+    return PreformattedFailureMessage("\n".join(lines))
+
+
+# Messages already fully formatted (do not re-wrap as subprocess failure).
+_FORMATTED_TIMEOUT_PREFIXES = (
+    "Evaluation timed out",
+    "Service startup timed out",
+    "Benchmark/service runtime timed out",
+    "service not ready within",
+)
+
+
+def _is_pure_timeout_seconds(raw: object) -> bool:
+    """Return True when TimeoutError payload is only a bare duration value."""
+    if isinstance(raw, (int, float)):
+        return True
+    text = str(raw).strip()
+    if not text:
+        return False
+    return text.replace(".", "", 1).isdigit()
+
+
+def _timeout_title_from_error(error: TimeoutError | object) -> str:
+    """Build timeout title: bare seconds -> standard phrase; otherwise keep the raised string."""
+    if not getattr(error, "args", None):
+        return "Evaluation timed out"
+    raw = error.args[0]
+    if isinstance(raw, (int, float)):
+        seconds = int(raw) if float(raw).is_integer() else raw
+        return f"Evaluation timed out after {seconds}s"
+    text = str(raw).strip()
+    if _is_pure_timeout_seconds(text):
+        return f"Evaluation timed out after {text}s"
+    return text or "Evaluation timed out"
+
+
+def format_timeout_failure(
+    title: str,
+    log_path: str | Path | None,
+    *,
+    command: Sequence[str] | None = None,
+    log_tail: str | None = None,
+    bench_log: str | Path | None = None,
+) -> PreformattedFailureMessage:
+    """User-facing timeout message (not labeled as subprocess exit failure).
+
+    ``title`` should already be a complete sentence when raised from scheduler
+    (e.g. startup/runtime with seconds and log path). Bare numeric timeouts are
+    normalized by callers via ``_timeout_title_from_error``.
+    """
+    lines = [title]
+    if command:
+        lines.append(f"  command: {format_command(command)}")
+    _append_log_section(lines, log_path, log_tail)
+    if bench_log:
+        lines.append(f"  benchmark log: {bench_log}")
+    return PreformattedFailureMessage("\n".join(lines))
+
+
+def is_preformatted_timeout(message: str) -> bool:
+    """Check if message is already a formatted timeout error."""
+    stripped = message.lstrip()
+    return any(stripped.startswith(prefix) for prefix in _FORMATTED_TIMEOUT_PREFIXES)
+
+
+def is_preformatted_failure(cause: object) -> bool:
+    """True when ``cause`` carries a preformatted marker or anchored failure prefix."""
+    if getattr(cause, "_optix_preformatted", False) is True:
+        return True
+    if isinstance(cause, BaseException) and cause.args:
+        first = cause.args[0]
+        if isinstance(first, PreformattedFailureMessage):
+            return True
+        # A plain subprocess message cannot establish which process failed.
+        return isinstance(cause, TimeoutError) and is_preformatted_timeout(str(first))
+    message = str(cause)
+    return message.lstrip().startswith("Service subprocess failed") or (
+        is_preformatted_timeout(message) and "\n" in message
+    )
 
 
 def format_failure_report(
@@ -189,6 +423,11 @@ def format_evaluation_failure(
     carries its own evidence or is an ``EvaluationTimeout``.
     """
     failure = getattr(error, "failure", None)
+    if failure is None:
+        if is_preformatted_failure(error):
+            return str(error)
+        if isinstance(error, TimeoutError) and error.args and _is_pure_timeout_seconds(error.args[0]):
+            return _timeout_title_from_error(error)
     if not isinstance(failure, ProcessFailure) and isinstance(error, subprocess.SubprocessError):
         failure = capture_process_failure(supervised_target(scheduler, fallback_role), fallback_role)
     if failure is None:

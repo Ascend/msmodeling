@@ -179,7 +179,7 @@ class PSOOptimizer(PerformanceTuner):
         max_attempts = 2
         for attempt in range(1, max_attempts + 1):
             try:
-                return optimizer.optimize(self.op_func, iters=self.iters)
+                return optimizer.optimize(self.op_func, iters=self.iters, verbose=False)
             except ValueError as error:
                 should_retry = attempt < max_attempts and self._pso_state_allows_retry(optimizer)
                 if not should_retry:
@@ -333,29 +333,32 @@ class PSOOptimizer(PerformanceTuner):
             scheduler_run = self._run_reused_simulator_evaluation
         with logger.contextualize(iter=current_iteration, stage=LogStage.SEARCH.value):
             for i in range(n_particles):
-                x[i], decode_context = self._normalize_particle_position(x[i], i, n_particles, current_iteration)
-                param_key = tuple(np.round(x[i], decimals=6))
-                if self._skip_if_duplicate(param_key, i, current_iteration, x[i], decode_context):
-                    generate_speed.append(inf)
-                    continue
-                try:
-                    _res = scheduler_run(x[i], self.target_field, decode_context=decode_context)
-                    if self.scheduler.last_outcome and self.scheduler.last_outcome.status == RunStatus.FAILED:
-                        logger.bind(particle=i).warning(
-                            "Evaluation failed, fitness=inf: {}",
-                            format_evaluation_failure(self.scheduler, self.scheduler.error_info),
-                        )
+                # Bind the particle index for the whole evaluation so every line it emits
+                # (service/benchmark start, eval paths, save_result) carries "p=<i>".
+                with logger.contextualize(particle=i):
+                    x[i], decode_context = self._normalize_particle_position(x[i], i, n_particles, current_iteration)
+                    param_key = tuple(np.round(x[i], decimals=6))
+                    if self._skip_if_duplicate(param_key, i, current_iteration, x[i], decode_context):
+                        generate_speed.append(inf)
+                        continue
+                    try:
+                        _res = scheduler_run(x[i], self.target_field, decode_context=decode_context)
+                        if self.scheduler.last_outcome and self.scheduler.last_outcome.status == RunStatus.FAILED:
+                            logger.warning(
+                                "Evaluation failed, fitness=inf: {}",
+                                format_evaluation_failure(self.scheduler, self.scheduler.error_info),
+                            )
+                            _fitness = inf
+                        else:
+                            _fitness = self.minimum_algorithm(_res)
+                    except OptimizerError:
+                        raise
+                    except Exception as e:
+                        logger.warning("Evaluation failed, fitness=inf: {}", e)
                         _fitness = inf
-                    else:
-                        _fitness = self.minimum_algorithm(_res)
-                except OptimizerError:
-                    raise
-                except Exception as e:
-                    logger.bind(particle=i).warning("Evaluation failed, fitness=inf: {}", e)
-                    _fitness = inf
-                self.scheduler.save_result(fitness=_fitness, stop_service=self.manage_simulator_lifecycle)
-                generate_speed.append(_fitness)
-                logger.trace("Particle {} fitness {}", i, _fitness)
+                    self.scheduler.save_result(fitness=_fitness, stop_service=self.manage_simulator_lifecycle)
+                    generate_speed.append(_fitness)
+                    logger.trace("Particle {} fitness {}", i, _fitness)
         return np.array(generate_speed)
 
     def constructing_bounds(self) -> tuple[tuple, tuple]:
@@ -1420,7 +1423,7 @@ def _run_optimizer(run_id: str | None = None) -> None:
 
 def _main() -> None:
     run_id = uuid4().hex[:8]
-    with logger.contextualize(run_id=run_id, stage=LogStage.INIT.value, engine="-"):
+    with logger.contextualize(stage=LogStage.INIT.value, engine="-"):
         try:
             _run_optimizer(run_id)
         except OptimizerError as exc:

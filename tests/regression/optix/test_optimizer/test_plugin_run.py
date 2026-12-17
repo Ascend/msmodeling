@@ -23,6 +23,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from optix.logging import SubprocessRole
 from optix.optimizer.plugins.benchmark import AisBench, VllmBenchMark
 from optix.optimizer.plugins.simulate import Simulator, VllmSimulator
 from tests.helpers.fake_subprocess import FakePopen
@@ -60,6 +61,7 @@ class TestPluginRun(unittest.TestCase):
     def test_ais_bench_run_invokes_popen(self, mock_popen, mock_before_run):
         mock_popen.return_value = FakePopen()
         bench = AisBench.__new__(AisBench)
+        bench.subprocess_role = SubprocessRole.BENCHMARK
         prepare_plugin_for_run(
             bench,
             command=_AIS_BENCH_CMD,
@@ -78,6 +80,7 @@ class TestPluginRun(unittest.TestCase):
         mock_popen.return_value = FakePopen()
         mock_kill_residual.side_effect = Exception("kill_residual_process failed")
         bench = AisBench.__new__(AisBench)
+        bench.subprocess_role = SubprocessRole.BENCHMARK
         prepare_plugin_for_run(
             bench,
             command=_AIS_BENCH_CMD,
@@ -96,6 +99,7 @@ class TestPluginRun(unittest.TestCase):
     def test_vllm_benchmark_run_invokes_popen(self, mock_which, mock_popen, mock_before_run):
         mock_popen.return_value = FakePopen()
         benchmark = VllmBenchMark.__new__(VllmBenchMark)
+        benchmark.subprocess_role = SubprocessRole.BENCHMARK
         cmd = [
             "/usr/bin/vllm",
             "bench",
@@ -136,6 +140,7 @@ class TestPluginRun(unittest.TestCase):
     def test_vllm_benchmark_run_invalid_env_logs_error(self, mock_which, mock_popen, mock_before_run):
         mock_popen.return_value = FakePopen()
         benchmark = VllmBenchMark.__new__(VllmBenchMark)
+        benchmark.subprocess_role = SubprocessRole.BENCHMARK
         cmd = ["/usr/bin/vllm", "bench", "serve"]
         prepare_plugin_for_run(
             benchmark,
