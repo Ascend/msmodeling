@@ -50,6 +50,12 @@ from serving_cast.service.optimizer_summary import (
 
 logger = logging.getLogger(__name__)
 
+# PD-ratio auto mode runs the optimizer once per (prefill, decode) instance
+# budget pair, so n budgets cost n^2 runs. Cap the auto-derived budget list so
+# a finer seed (for example the 8-device seed of a 2-D comm_grid) cannot inflate
+# the pair count 4-5x. Explicit pd_instance_budgets are never thinned.
+PD_AUTO_MAX_INSTANCE_BUDGETS = 6
+
 
 def _resource_failure_types() -> tuple[type[BaseException], ...]:
     """Exception types meaning "this device count cannot run the model".
@@ -178,12 +184,19 @@ class CapacityPlanner:
     def _auto_budget_sequence(self) -> list[int]:
         """Power-of-2 budget sequence from the comm_grid seed up to its capacity.
 
-        The seed is the second-innermost grid dimension (multi-dimensional
-        grids) or the only dimension (1-D grids), floored at 2. The whole
-        sequence is searched rather than stopping at the first feasible budget:
-        per-die QPS is not monotonic in device count, so a larger budget can
-        still hold the global minimum. The sequence is finite and bounded by the
-        grid capacity.
+        The seed is the node-local device count: the innermost grid dimension
+        for 2-D grids (``[node_count, devices_per_node]``) and the only
+        dimension for 1-D grids, floored at 2. Grids with three or more
+        dimensions keep the second-innermost dimension as their seed.
+
+        A 2-D grid's second-innermost dimension is the number of nodes, not the
+        number of devices in a node, so using it as the seed skipped every
+        single-node budget: on ``ATLAS_800_A2_376T_64G`` / 850 / TEST_DEVICE the
+        smallest searched budget became 128 / 128 / 256 devices even though 8
+        devices already met the target. The whole sequence is searched rather
+        than stopping at the first feasible budget: per-die QPS is not monotonic
+        in device count, so a larger budget can still hold the global minimum.
+        The sequence is finite and bounded by the grid capacity.
 
         Returns:
             Ascending budget list; empty when the seed exceeds the capacity.
@@ -194,7 +207,9 @@ class CapacityPlanner:
         comm_grid_max = self._comm_grid_capacity()
 
         grid_shape = device_profile.comm_grid.grid.shape
-        if len(grid_shape) >= 2:
+        if len(grid_shape) == 2:
+            start = int(grid_shape[-1])
+        elif len(grid_shape) > 2:
             start = int(grid_shape[-2])
         else:
             start = int(grid_shape[0])
@@ -235,6 +250,10 @@ class CapacityPlanner:
         than the user's stated device budget is never intended. Explicit
         ``config.pd_instance_budgets`` are taken as-is, bounded only by the grid.
 
+        ``_run_pd_ratio_auto`` evaluates every (prefill, decode) budget pair, so
+        auto-derived budgets are thinned to at most
+        ``PD_AUTO_MAX_INSTANCE_BUDGETS`` entries to keep the search size bounded.
+
         Returns:
             Ascending per-instance budgets; empty when nothing is runnable.
         """
@@ -255,7 +274,25 @@ class CapacityPlanner:
         if self.config.num_devices is not None:
             cap = int(self.config.num_devices)
             budgets = [budget for budget in budgets if budget <= cap] or [cap]
-        return budgets
+        return self._thin_pd_instance_budgets(budgets)
+
+    @staticmethod
+    def _thin_pd_instance_budgets(budgets: list[int]) -> list[int]:
+        """Thin auto PD-ratio budgets at a uniform stride, keeping both endpoints."""
+        if len(budgets) <= PD_AUTO_MAX_INSTANCE_BUDGETS:
+            return budgets
+        stride = math.ceil((len(budgets) - 1) / (PD_AUTO_MAX_INSTANCE_BUDGETS - 1))
+        thinned = budgets[::stride]
+        if thinned[-1] != budgets[-1]:
+            thinned.append(budgets[-1])
+        logger.info(
+            "PD auto-search thinned per-instance budgets from %d to %d: %s -> %s",
+            len(budgets),
+            len(thinned),
+            budgets,
+            thinned,
+        )
+        return thinned
 
     def _determine_search_range(self) -> list[int]:
         """Return the total-device-count budgets to search, ascending.

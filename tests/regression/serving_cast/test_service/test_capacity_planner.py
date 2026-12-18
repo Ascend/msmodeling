@@ -596,8 +596,39 @@ class TestDetermineSearchRange(unittest.TestCase):
     def test_auto_mode_enumerates_all_powers_of_two_up_to_capacity(self):
         config = CapacityPlanConfig(target_qps=100.0, num_devices=None, device="TEST_DEVICE")
         planner = CapacityPlanner(config)
-        # TEST_DEVICE grid is (256, 8) -> seed 256, capacity 2048.
-        self.assertEqual(planner._determine_search_range(), [256, 512, 1024, 2048])
+        # TEST_DEVICE grid is (256, 8) -> devices per node 8, capacity 2048.
+        self.assertEqual(
+            planner._determine_search_range(),
+            [8, 16, 32, 64, 128, 256, 512, 1024, 2048],
+        )
+
+    def test_auto_mode_seed_is_node_local_devices_for_two_dimensional_grids(self):
+        """2-D grids are [node_count, devices_per_node]; the seed is the latter.
+
+        Regression: using ``grid_shape[-2]`` (the node count) made the A2/850
+        profiles start their search at 128 devices, so a workload that fits on
+        one 8-device node was reported as needing 128 devices.
+        """
+        config = CapacityPlanConfig(target_qps=50.0, num_devices=None, device="ATLAS_800_A2_376T_64G")
+        planner = CapacityPlanner(config)
+        self.assertEqual(
+            planner._determine_search_range(),
+            [8, 16, 32, 64, 128, 256, 512, 1024],
+        )
+
+    def test_auto_mode_keeps_three_dimensional_grid_seed(self):
+        """3-D grids keep the second-innermost dimension as their seed."""
+        config = CapacityPlanConfig(target_qps=50.0, num_devices=None, device="ATLAS_800_A3_752T_128G_DIE")
+        planner = CapacityPlanner(config)
+        self.assertEqual(
+            planner._determine_search_range(),
+            [8, 16, 32, 64, 128, 256, 512, 768],
+        )
+
+    def test_auto_mode_one_dimensional_grid_uses_its_only_dimension(self):
+        config = CapacityPlanConfig(target_qps=50.0, num_devices=None, device="ATLAS_850_486T_112G_FM16")
+        planner = CapacityPlanner(config)
+        self.assertEqual(planner._determine_search_range(), [16])
 
 
 # ==================================================================
@@ -839,14 +870,31 @@ class TestRunPDRatio(unittest.TestCase):
         """A user-stated device budget also bounds the per-instance size."""
         config = CapacityPlanConfig(target_qps=10.0, mode="pd_ratio", device="TEST_DEVICE", num_devices=1024)
         planner = CapacityPlanner(config)
-        # TEST_DEVICE seed is 256, so the sequence is capped at 1024.
-        self.assertEqual(planner._pd_instance_budgets(), [256, 512, 1024])
+        # TEST_DEVICE seed is 8 (devices per node); auto budgets are thinned to
+        # at most PD_AUTO_MAX_INSTANCE_BUDGETS entries, endpoints preserved.
+        self.assertEqual(planner._pd_instance_budgets(), [8, 32, 128, 512, 1024])
+
+    def test_auto_pd_instance_budgets_are_thinned_to_bound_pair_count(self):
+        """(P, D) pairs grow quadratically with the budget list; keep it bounded."""
+        config = CapacityPlanConfig(target_qps=10.0, mode="pd_ratio", device="TEST_DEVICE")
+        planner = CapacityPlanner(config)
+        budgets = planner._pd_instance_budgets()
+        self.assertEqual(budgets, [8, 32, 128, 512, 2048])
+        self.assertLessEqual(len(budgets), 6)
+        # Endpoints survive thinning: the smallest instance and the grid capacity.
+        self.assertEqual(budgets[0], 8)
+        self.assertEqual(budgets[-1], 2048)
+
+    def test_auto_pd_instance_budgets_are_thinned_for_two_dimensional_grids(self):
+        config = CapacityPlanConfig(target_qps=10.0, mode="pd_ratio", device="ATLAS_800_A2_376T_64G")
+        planner = CapacityPlanner(config)
+        self.assertEqual(planner._pd_instance_budgets(), [8, 32, 128, 512, 1024])
 
     def test_pd_instance_budgets_fall_back_to_the_cap_below_the_seed(self):
-        config = CapacityPlanConfig(target_qps=10.0, mode="pd_ratio", device="TEST_DEVICE", num_devices=64)
+        config = CapacityPlanConfig(target_qps=10.0, mode="pd_ratio", device="TEST_DEVICE", num_devices=4)
         planner = CapacityPlanner(config)
-        # The seed (256) exceeds the cap, so the cap itself is the only budget.
-        self.assertEqual(planner._pd_instance_budgets(), [64])
+        # The seed (8) exceeds the cap, so the cap itself is the only budget.
+        self.assertEqual(planner._pd_instance_budgets(), [4])
 
     def test_auto_search_budgets_come_from_comm_grid_not_tp_sizes(self):
         """A TP candidate is not an instance size: budgets must exceed 8 devices.
