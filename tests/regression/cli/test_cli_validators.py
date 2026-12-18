@@ -24,6 +24,7 @@ argparse's built-in error style).
 from __future__ import annotations
 
 import sys
+import types
 from unittest.mock import patch
 
 import pytest
@@ -483,6 +484,117 @@ class TestBlockSparseAttentionRejectsQuantization:
     def test_spec_wires_validator(self):
         spec = get_spec("video_generate")
         assert "blockSparseAttentionRejectsAttentionQuantization" in [v.name for v in spec.validators]
+
+
+# ── video_generate: minimum spatial size ──────────────────────────────
+
+
+class TestMinSpatialSize:
+    """height/width latent grid must be at least one transformer spatial patch."""
+
+    @staticmethod
+    def _config(overrides=None):
+        model_config = {
+            "_class_name": "WanTransformer3DModel",
+            "patch_size": [1, 2, 2],
+        }
+        model_config.update(overrides or {})
+        transformer_config = types.SimpleNamespace(model_config=model_config)
+        return types.SimpleNamespace(transformer_config=transformer_config)
+
+    def test_below_patch_rejected(self):
+        config = self._config()
+        msg = V.validate_min_spatial_size({"height": 15, "width": 15, "model_config": config}, set())
+        assert msg is not None
+        assert "smaller than the transformer spatial patch" in msg
+        assert "--height must be >= 16" in msg
+        assert "--width must be >= 16" in msg
+
+    def test_at_patch_passes(self):
+        config = self._config()
+        assert V.validate_min_spatial_size({"height": 16, "width": 16, "model_config": config}, set()) is None
+
+    def test_hunyuan_int_patch_rejected(self):
+        config = self._config({"_class_name": "HunyuanVideoTransformer3DModel", "patch_size": 2})
+        msg = V.validate_min_spatial_size({"height": 15, "width": 16, "model_config": config}, set())
+        assert msg is not None and "--height must be >= 16" in msg
+        assert V.validate_min_spatial_size({"height": 16, "width": 16, "model_config": config}, set()) is None
+
+    def test_missing_model_config_skipped_without_network(self):
+        """Plain CLI parse / Web UI params have no loaded model_config → safe no-op."""
+        assert V.validate_min_spatial_size({"height": 1, "width": 1}, set()) is None
+        assert V.validate_min_spatial_size({"height": 1, "width": 1, "model_config": None}, set()) is None
+
+    def test_spatial_patch_single_element_sequence_and_int(self):
+        from cli.registry.validators import _transformer_spatial_patch
+
+        assert _transformer_spatial_patch((2,)) == (2, 2)
+        assert _transformer_spatial_patch([2]) == (2, 2)
+        assert _transformer_spatial_patch(2) == (2, 2)
+
+    def test_extract_transformer_model_config_branches(self):
+        from cli.registry.validators import _extract_transformer_model_config
+
+        model_cfg = {"_class_name": "WanTransformer3DModel", "patch_size": [1, 2, 2]}
+
+        # dict wrapper, transformer_config dict without nested model_config
+        assert _extract_transformer_model_config({"transformer_config": model_cfg}) == model_cfg
+        # dict wrapper, transformer_config dict with nested model_config
+        assert _extract_transformer_model_config({"transformer_config": {"model_config": model_cfg}}) == model_cfg
+        # dict wrapper, nested model_config is not a dict
+        assert _extract_transformer_model_config({"transformer_config": {"model_config": 123}}) is None
+        # dict wrapper, transformer_config object
+        tc_obj = types.SimpleNamespace(model_config=model_cfg)
+        assert _extract_transformer_model_config({"transformer_config": tc_obj}) == model_cfg
+        assert _extract_transformer_model_config({"transformer_config": types.SimpleNamespace()}) is None
+        assert (
+            _extract_transformer_model_config({"transformer_config": types.SimpleNamespace(model_config="bad")}) is None
+        )
+        # bare transformer config dict
+        assert _extract_transformer_model_config(model_cfg) == model_cfg
+        # runtime-like object with transformer_config object
+        runtime_obj = types.SimpleNamespace(transformer_config=types.SimpleNamespace(model_config=model_cfg))
+        assert _extract_transformer_model_config(runtime_obj) == model_cfg
+        assert (
+            _extract_transformer_model_config(types.SimpleNamespace(transformer_config=types.SimpleNamespace())) is None
+        )
+        assert (
+            _extract_transformer_model_config(
+                types.SimpleNamespace(transformer_config=types.SimpleNamespace(model_config="bad"))
+            )
+            is None
+        )
+        # runtime-like object with dict transformer_config
+        assert _extract_transformer_model_config(types.SimpleNamespace(transformer_config=model_cfg)) == model_cfg
+        assert (
+            _extract_transformer_model_config(types.SimpleNamespace(transformer_config={"model_config": model_cfg}))
+            == model_cfg
+        )
+        assert (
+            _extract_transformer_model_config(types.SimpleNamespace(transformer_config={"model_config": "bad"})) is None
+        )
+        # object missing transformer_config
+        assert _extract_transformer_model_config(types.SimpleNamespace()) is None
+
+    def test_height_or_width_none_skipped(self):
+        config = self._config()
+        assert V.validate_min_spatial_size({"height": None, "width": 16, "model_config": config}, set()) is None
+        assert V.validate_min_spatial_size({"height": 16, "width": None, "model_config": config}, set()) is None
+
+    def test_non_integer_height_or_width_skipped(self):
+        config = self._config()
+        assert V.validate_min_spatial_size({"height": "bad", "width": 16, "model_config": config}, set()) is None
+        assert V.validate_min_spatial_size({"height": 16, "width": "bad", "model_config": config}, set()) is None
+        assert V.validate_min_spatial_size({"height": [16], "width": 16, "model_config": config}, set()) is None
+
+    def test_bare_dict_config_with_single_element_patch(self):
+        config = {"_class_name": "WanTransformer3DModel", "patch_size": (2,)}
+        msg = V.validate_min_spatial_size({"height": 15, "width": 16, "model_config": config}, set())
+        assert msg is not None and "--height must be >= 16" in msg
+
+    def test_spec_wires_validator(self):
+        spec = get_spec("video_generate")
+        assert "minSpatialSize" in [v.name for v in spec.validators]
 
 
 # ── Capacity planning: derived --num-devices ─────────────────────────

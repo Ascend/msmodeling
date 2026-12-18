@@ -689,8 +689,8 @@ The main parameters are as follows:
 | --batch-size              | Options | Required | Specifies the input batch size.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none. |
 | --seq-len                 | Options | Required | Specifies the text sequence length.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none. |
 | --chrome-trace-file       | Options | Optional | Specifies the Chrome trace JSON output path for exporting the performance timeline.<br>1. Type: Str.<br>2. Value range: file path.<br>3. Default: `None`. |
-| --height                  | Options | Optional | Specifies the height of the input video or image frames.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 400. |
-| --width                   | Options | Optional | Specifies the width of the input video or image frames.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 832. |
+| --height                  | Options | Optional | Specifies the height of the input video or image frames.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 400.<br>4. It must not be smaller than the pixel size of one model latent patch (16 for Wan2.x); smaller values are rejected with the minimum allowed size. |
+| --width                   | Options | Optional | Specifies the width of the input video or image frames.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 832.<br>4. It must not be smaller than the pixel size of one model latent patch (16 for Wan2.x); smaller values are rejected with the minimum allowed size. |
 | --frame-num               | Options | Optional | Specifies the number of video frames.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 81. |
 | --sample-step             | Options | Optional | Specifies the number of diffusion sampling steps.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
 | --log-level               | Options | Optional | Specifies the log level.<br>1. Type: Str.<br>2. Reference values: `debug`, `info`, `warning`, `error`, `critical`.<br>3. Default: `error`. |

@@ -23,6 +23,7 @@ import torch
 from cli.logo import print_logo
 from cli.registry.argparse_adapter import build_argparser, parse_module_args
 from cli.registry.modules import get_spec
+from cli.registry.validators import validate_min_spatial_size
 from tensor_cast import device_profiles  # noqa: F401
 from tensor_cast.compilation import get_backend
 from tensor_cast.core.quantization.config import create_quant_config
@@ -76,20 +77,24 @@ def generate_diffusers_inputs(batch_size, height, width, frame_num, seq_lens, mo
 
 
 def generate_diffusers_pixel_input(batch_size, height, width, frame_num, model_config):
-    vae_stride = model_class_to_vae_stride(model_config.transformer_config.model_config.get("_class_name"))
-    channels = model_config.transformer_config.model_config.get("in_channels")
+    transformer_config = model_config.transformer_config
+    vae_stride = model_class_to_vae_stride(transformer_config.model_config.get("_class_name"))
+    spatial_stride = vae_stride[1]
+    latent_height = height // spatial_stride
+    latent_width = width // spatial_stride
+    channels = transformer_config.model_config.get("in_channels")
     size = [
         batch_size,
         channels,
         (frame_num - 1) // vae_stride[0] + 1,
-        height // vae_stride[1],
-        width // vae_stride[1],
+        latent_height,
+        latent_width,
     ]
 
     noise = torch.zeros(
         size=size,
         device=torch.device("meta"),
-        dtype=model_config.transformer_config.dtype,
+        dtype=transformer_config.dtype,
     )
 
     return noise
@@ -240,6 +245,11 @@ def run_inference(
         remote_source=remote_source,
         model_selection=model_selection,
     )
+    # Direct Python callers of run_inference bypass SPEC.validators, so run the
+    # same registry validator once the transformer config is loaded.
+    spatial_size_error = validate_min_spatial_size({"height": height, "width": width, "model_config": model_config})
+    if spatial_size_error is not None:
+        raise ValueError(spatial_size_error)
 
     def _duplicate_batch_tensors_for_cfg(inputs: dict, batch: int) -> dict:
         """Simulate CFG by concatenating cond/uncond on batch dim."""

@@ -100,6 +100,13 @@ VALIDATOR_UI = {
             "block_sparse_attention does not support attention quantization yet; set attention quantization to DISABLED",
         ),
     },
+    "minSpatialSize": {
+        "fields": ["height", "width"],
+        "message": I18nText(
+            "图像高度或宽度过小，产生的 latent 网格小于 transformer 空间 patch；请增大 --height 和 --width 至该模型的最小允许尺寸",
+            "Image height or width is too small: the latent grid is smaller than the transformer spatial patch; increase --height and --width to at least the model's minimum size",
+        ),
+    },
 }
 
 UI: dict[str, UIFieldProps] = {

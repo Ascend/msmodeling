@@ -526,6 +526,97 @@ def block_sparse_attention_rejects_attention_quantization(params: dict[str, Any]
     return None
 
 
+def _transformer_spatial_patch(patch_size) -> tuple:
+    """Return the (height, width) spatial patch size of a diffusers transformer config."""
+    if isinstance(patch_size, (list, tuple)):
+        spatial = [int(value) for value in patch_size[-2:]]
+        if len(spatial) == 1:
+            spatial = spatial * 2
+        return spatial[0], spatial[1]
+    patch = int(patch_size)
+    return patch, patch
+
+
+def _extract_transformer_model_config(model_config: Any) -> dict[str, Any] | None:
+    """Return the diffusers transformer config dict from a loaded model_config.
+
+    Accepts the runtime model_config object (``model_config.transformer_config.model_config``),
+    a plain dict wrapper with a ``transformer_config`` key, or a bare transformer config dict.
+    Returns None when no usable config is available so parse-time/Web UI validation can skip.
+    """
+    if model_config is None:
+        return None
+    if isinstance(model_config, dict):
+        if "transformer_config" in model_config:
+            transformer_config = model_config["transformer_config"]
+            if isinstance(transformer_config, dict):
+                nested = transformer_config.get("model_config", transformer_config)
+                return nested if isinstance(nested, dict) else None
+            nested = getattr(transformer_config, "model_config", None)
+            return nested if isinstance(nested, dict) else None
+        return model_config
+
+    transformer_config = getattr(model_config, "transformer_config", None)
+    if transformer_config is None:
+        return None
+    if isinstance(transformer_config, dict):
+        nested = transformer_config.get("model_config", transformer_config)
+        return nested if isinstance(nested, dict) else None
+    nested = getattr(transformer_config, "model_config", None)
+    return nested if isinstance(nested, dict) else None
+
+
+def validate_min_spatial_size(params: dict[str, Any], provided: set[str] | None = None) -> str | None:
+    """Reject height/width whose latent grid is smaller than one transformer spatial patch.
+
+    A latent grid smaller than one spatial patch yields zero transformer tokens,
+    which used to surface much later as an opaque "reshape tensor of 0 elements"
+    crash inside the model. This validator runs at CLI parse time / per-case in the
+    Web UI when ``model_config`` is supplied in ``params``; when it is absent
+    (plain CLI parse or Web UI case params) the check is skipped without any
+    network access. ``run_inference`` invokes this same validator after loading
+    ``model_config`` so direct Python callers still fail fast with the same message.
+
+    Args:
+        params: Dict keyed by kebab-case param names (``height``, ``width``, optional
+            ``model_config`` holding an already loaded diffusers model config).
+        provided: Unused; accepted for signature compatibility with other validators.
+
+    Returns:
+        None if valid (or when inputs/config are unavailable), error message string if invalid.
+    """
+    model_config = params.get("model_config")
+    transformer_model_config = _extract_transformer_model_config(model_config)
+    if transformer_model_config is None:
+        return None
+
+    height = params.get("height")
+    width = params.get("width")
+    if height is None or width is None:
+        return None
+    try:
+        height = int(height)
+        width = int(width)
+    except (TypeError, ValueError):
+        return None
+
+    from tensor_cast.diffusers.diffusers_utils import model_class_to_vae_stride
+
+    vae_stride = model_class_to_vae_stride(transformer_model_config.get("_class_name"))
+    spatial_stride = vae_stride[1]
+    latent_height = height // spatial_stride
+    latent_width = width // spatial_stride
+    patch_height, patch_width = _transformer_spatial_patch(transformer_model_config.get("patch_size", 1))
+    if latent_height < patch_height or latent_width < patch_width:
+        return (
+            f"height={height} and width={width} produce a {latent_height}x{latent_width} latent grid, "
+            f"which is smaller than the transformer spatial patch {patch_height}x{patch_width}; "
+            f"--height must be >= {patch_height * spatial_stride} and "
+            f"--width must be >= {patch_width * spatial_stride} for this model."
+        )
+    return None
+
+
 # ── Unified speculative decoding G2/G3 validators ──────────────────────
 # wants_provided=True: distinguish "explicitly passed default" from "not passed"
 

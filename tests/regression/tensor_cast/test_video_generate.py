@@ -32,10 +32,12 @@ import pytest
 import torch
 from cli.inference.video_generate import (
     check_attention_sparsity,
+    generate_diffusers_pixel_input,
     main,
     process_input,
     run_inference,
 )
+from cli.registry.validators import validate_min_spatial_size
 from parameterized import parameterized
 from tensor_cast.core.quantization.config import create_attention_quant_config
 from tensor_cast.core.quantization.datatypes import QuantizeAttentionAction, QuantizeLinearAction
@@ -295,6 +297,64 @@ class TestVideoGeneration(unittest.TestCase):
             ulysses_size=1,
         )
         self._validate_inference_result("test_basic_video_inference")
+
+    @staticmethod
+    def _pixel_input_config(overrides):
+        model_config = {
+            "_class_name": "WanTransformer3DModel",
+            "in_channels": 16,
+            "patch_size": [1, 2, 2],
+        }
+        model_config.update(overrides)
+        transformer_config = types.SimpleNamespace(model_config=model_config, dtype=torch.float16)
+        return types.SimpleNamespace(transformer_config=transformer_config)
+
+    def test_min_spatial_size_validator_rejects_spatial_size_below_transformer_patch(self):
+        """A latent grid under one spatial patch must fail fast with an actionable message."""
+        wan_config = self._pixel_input_config({"patch_size": [1, 2, 2]})
+        msg = validate_min_spatial_size({"height": 15, "width": 832, "model_config": wan_config})
+        self.assertIsNotNone(msg)
+        self.assertIn("smaller than the transformer spatial patch", msg)
+        self.assertIn("--height must be >= 16", msg)
+
+        msg = validate_min_spatial_size({"height": 400, "width": 15, "model_config": wan_config})
+        self.assertIsNotNone(msg)
+        self.assertIn("--width must be >= 16", msg)
+
+        hunyuan_config = self._pixel_input_config({"_class_name": "HunyuanVideoTransformer3DModel", "patch_size": 2})
+        msg = validate_min_spatial_size({"height": 15, "width": 15, "model_config": hunyuan_config})
+        self.assertIsNotNone(msg)
+        self.assertIn("--height must be >= 16", msg)
+        self.assertIn("--width must be >= 16", msg)
+
+    def test_pixel_input_accepts_spatial_size_at_transformer_patch(self):
+        """The minimum accepted size still produces a non-empty latent grid."""
+        wan_config = self._pixel_input_config({"patch_size": [1, 2, 2]})
+        self.assertIsNone(validate_min_spatial_size({"height": 16, "width": 16, "model_config": wan_config}))
+        noise = generate_diffusers_pixel_input(1, 16, 16, 1, wan_config)
+        self.assertEqual(tuple(noise.shape), (1, 16, 1, 2, 2))
+
+        hunyuan_config = self._pixel_input_config({"_class_name": "HunyuanVideoTransformer3DModel", "patch_size": 2})
+        self.assertIsNone(validate_min_spatial_size({"height": 16, "width": 16, "model_config": hunyuan_config}))
+        noise = generate_diffusers_pixel_input(1, 16, 16, 1, hunyuan_config)
+        self.assertEqual(tuple(noise.shape), (1, 16, 1, 2, 2))
+
+    def test_run_inference_rejects_spatial_size_below_transformer_patch(self):
+        """The CLI path surfaces the validation instead of a torch reshape crash."""
+        with self.assertRaisesRegex(ValueError, "smaller than the transformer spatial patch"):
+            run_inference(
+                device=self.device,
+                model_id=self.model_id,
+                batch_size=1,
+                seq_len=self.seq_len,
+                height=15,
+                width=15,
+                frame_num=1,
+                sample_step=self.sample_step,
+                dtype="float16",
+                world_size=1,
+                ulysses_size=1,
+            )
 
     def test_run_inference_restores_outer_sequence_parallel_group(self):
         outer_sp_group = MagicMock(world_size=1)

@@ -239,6 +239,7 @@ SPEC = ModuleSpec(
             name="blockSparseAttentionRejectsAttentionQuantization",
             fn=V.block_sparse_attention_rejects_attention_quantization,
         ),
+        ValidatorRef(name="minSpatialSize", fn=V.validate_min_spatial_size),
     ],
     fields=[
         # General (baseline order: device first, then model_id positional)
