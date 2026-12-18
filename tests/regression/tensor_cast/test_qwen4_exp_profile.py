@@ -123,28 +123,33 @@ def test_patch_qsa_attention_installs_wrappers():
     assert _patch_qwen4_exp_qsa_attention(model, model.text_config) == 0
 
 
-def test_qsa_wrapper_slices_indexer_q_rows_under_tp():
-    tp_size = 2
-    tp_rank = 1
-    model = _fake_model(num_layers=1)
-    model.parallel_group_manager = SimpleNamespace(tp_group=SimpleNamespace(world_size=tp_size, rank_in_group=tp_rank))
-    layer = next(m for m in model._inner.modules() if isinstance(m, Qwen4ExpTextDecoderLayer))
-    fused = layer.self_attn.indexer.index_qk_proj
-    full_q_rows = 4 * 128
+def test_qsa_wrapper_replicates_indexer_q_rows_under_tp():
+    # The indexer is TP-replicated: reference semantics sum block scores
+    # over ALL indexer heads before the head-shared top-k, so every rank
+    # keeps the full 4 heads and a full copy of the fused projection. This
+    # also keeps TP8 (indexer_n_heads=4 not divisible by 8) legal.
+    for tp_size, tp_rank in ((2, 1), (8, 5)):
+        model = _fake_model(num_layers=1)
+        model.parallel_group_manager = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=tp_size, rank_in_group=tp_rank)
+        )
+        layer = next(m for m in model._inner.modules() if isinstance(m, Qwen4ExpTextDecoderLayer))
+        fused = layer.self_attn.indexer.index_qk_proj
+        full_q_rows = 4 * 128
+        kv_rows = 1 * 128
 
-    _patch_qwen4_exp_qsa_attention(model, model.text_config)
+        _patch_qwen4_exp_qsa_attention(model, model.text_config)
 
-    wrapper = layer.self_attn
-    assert isinstance(wrapper, Qwen4ExpQSAAttentionWrapper)
-    assert wrapper.num_indexer_heads == 4 // tp_size
-    assert wrapper.indexer_head_start == tp_rank * (4 // tp_size)
-    q_rows = (4 // tp_size) * 128
-    kv_rows = 1 * 128
-    # Rank slice: [rank q rows | full shared kv rows] against the fused weight.
-    expected_q = fused.weight[tp_rank * q_rows : (tp_rank + 1) * q_rows]
-    expected_kv = fused.weight[full_q_rows : full_q_rows + kv_rows]
-    assert torch.equal(wrapper.index_qk_linear.weight[:q_rows], expected_q)
-    assert torch.equal(wrapper.index_qk_linear.weight[q_rows:], expected_kv)
+        wrapper = layer.self_attn
+        assert isinstance(wrapper, Qwen4ExpQSAAttentionWrapper)
+        assert wrapper.num_indexer_heads == 4
+        assert wrapper.indexer_head_start == 0
+        # Full copy: [all q rows | full shared kv rows] of the fused weight.
+        assert torch.equal(wrapper.index_qk_linear.weight[:full_q_rows], fused.weight[:full_q_rows])
+        assert torch.equal(
+            wrapper.index_qk_linear.weight[full_q_rows:],
+            fused.weight[full_q_rows : full_q_rows + kv_rows],
+        )
 
 
 def test_qsa_wrapper_without_attention_meta_falls_back_to_inner():
@@ -169,7 +174,7 @@ def test_qsa_wrapper_without_attention_meta_falls_back_to_inner():
 def test_qsa_wrapper_unwraps_nested_inner_and_copies_bias():
     # The wrapper constructor walks nested _inner chains to find the HF
     # module holding the indexer, and copies the fused index_qk_proj rows
-    # (per-rank q rows + full shared kv rows) including the bias slot.
+    # (full q rows + full shared kv rows) including the bias slot.
 
     class _OuterWrapper(torch.nn.Module):
         def __init__(self, inner):

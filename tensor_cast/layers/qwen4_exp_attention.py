@@ -23,8 +23,9 @@ the MiniMax-M3 sparse-attention pattern:
 
   1. q_proj (doubled width: per-head query+gate chunks), k_proj/v_proj,
      official q/k RMSNorm, ``fused_rope`` (partial RoPE), cache write
-  2. wrapper-local fused indexer projection (per-rank query heads + shared
-     replicated KV head), indexer q RMSNorm, partial RoPE on indexer queries
+  2. wrapper-local fused indexer projection (all query heads + shared
+     replicated KV head; TP-replicated, matching HF), indexer q RMSNorm,
+     partial RoPE on indexer queries
   3. per-token raw indexer key write via ``siso_reshape_and_cache``
   4. ``qsa_indexer`` for compressed-block scoring and head-shared top-k
   5. ``qsa_sparse_attention`` over the selected micro-blocks
@@ -79,8 +80,9 @@ class Qwen4ExpQSAAttentionWrapper(torch.nn.Module):
         if index_qk_proj is not None:
             # The fused indexer projection holds [q_heads * D | kv_heads * D]
             # rows. Generic TP sharding would treat it as a plain Linear and
-            # slice the shared KV rows apart, so keep the per-rank slice under
-            # a wrapper-local name, as the MiniMax-M3 wrapper does.
+            # slice the shared KV rows apart, so keep a wrapper-local full
+            # copy (the indexer is TP-replicated), as the MiniMax-M3 wrapper
+            # does for its head-replica ranks.
             q_rows = indexer_n_heads * indexer_head_dim
             kv_rows = indexer_kv_heads * indexer_head_dim
             q_start = indexer_head_start * indexer_head_dim
@@ -98,10 +100,9 @@ class Qwen4ExpQSAAttentionWrapper(torch.nn.Module):
                     self.index_qk_linear.bias[q_rows:].copy_(index_qk_proj.bias[total_q_rows : total_q_rows + kv_rows])
             # Keep the official fallback path (attention_meta is None) intact:
             # instead of clearing the projection, rebind the indexer to the
-            # wrapper-local copy. Under TP=1 the copy holds the full weight
-            # set, so the official HF forward still runs unmodified; under
-            # TP>1 the golden/reference path is not used anyway (HF has no
-            # per-rank slicing for this fused projection).
+            # wrapper-local copy. The copy always holds the full weight set
+            # (indexer_n_heads is the full head count), so the official HF
+            # forward still runs unmodified under any TP size.
             indexer.index_qk_proj = self.index_qk_linear
 
     def _unwrap(self):

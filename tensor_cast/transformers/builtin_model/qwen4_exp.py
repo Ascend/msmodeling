@@ -338,19 +338,11 @@ def _patch_qwen4_exp_qsa_attention(model, text_config):
     compress_ratio = text_config.indexer_compress_ratio
     rotary_dim = int(head_dim * getattr(text_config, "partial_rotary_factor", 1.0))
 
-    tp_size = 1
-    tp_rank = 0
-    if model.parallel_group_manager is not None and model.parallel_group_manager.tp_group is not None:
-        tp_size = model.parallel_group_manager.tp_group.world_size
-        tp_rank = model.parallel_group_manager.tp_group.rank_in_group
-    if indexer_n_heads % tp_size != 0:
-        raise ValueError(
-            "Qwen4Exp QSA indexer requires tp_size to divide indexer_n_heads "
-            f"exactly, but got indexer_n_heads={indexer_n_heads} and tp_size={tp_size}."
-        )
-    per_rank_indexer_heads = indexer_n_heads // tp_size
-    indexer_head_start = tp_rank * per_rank_indexer_heads
-
+    # The QSA indexer stays replicated across TP ranks: reference semantics
+    # sum block scores over ALL indexer heads before the head-shared top-k,
+    # so head-level slicing would change the selected blocks (HF likewise
+    # keeps the fused index_qk_proj unsharded on every rank). Replication
+    # also keeps tp_size > indexer_n_heads (e.g. TP8 with 4 heads) legal.
     patched_count = 0
     for _, module in list(model._inner.named_modules()):
         if type(module).__name__ != QWEN4_EXP_DECODER_LAYER_NAME:
@@ -366,13 +358,12 @@ def _patch_qwen4_exp_qsa_attention(model, text_config):
             original_module=self_attn,
             hidden_size=hidden_size,
             head_dim=head_dim,
-            indexer_n_heads=per_rank_indexer_heads,
+            indexer_n_heads=indexer_n_heads,
             indexer_kv_heads=indexer_kv_heads,
             indexer_head_dim=indexer_head_dim,
             token_budget=token_budget,
             compress_ratio=compress_ratio,
             rotary_dim=rotary_dim,
-            indexer_head_start=indexer_head_start,
         )
         patched_count += 1
     return patched_count
