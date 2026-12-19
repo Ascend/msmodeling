@@ -159,6 +159,42 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must divide the KDA head count"):
             resolver.validate_projection_parallel_config()
 
+    def test_redundant_experts_requires_ep_greater_than_1(self):
+        resolver = _make_resolver(ep_size=1)
+        moe_config = MagicMock()
+        moe_config.enable_shared_expert_tp = False
+        moe_config.host_external_shared_experts = False
+        moe_config.enable_redundant_experts = True
+        moe_config.enable_external_shared_experts = False
+        resolver.model_config.moe_config = moe_config
+        with self.assertRaises(ValueError) as ctx:
+            resolver.validate_moe_parallel_config()
+        self.assertIn("expert_parallel_size must be greater than 1", str(ctx.exception))
+        self.assertIn("enable_redundant_experts", str(ctx.exception))
+
+    def test_external_shared_experts_requires_ep_greater_than_1(self):
+        resolver = _make_resolver(ep_size=1)
+        moe_config = MagicMock()
+        moe_config.enable_shared_expert_tp = False
+        moe_config.host_external_shared_experts = False
+        moe_config.enable_redundant_experts = False
+        moe_config.enable_external_shared_experts = True
+        resolver.model_config.moe_config = moe_config
+        with self.assertRaises(ValueError) as ctx:
+            resolver.validate_moe_parallel_config()
+        self.assertIn("expert_parallel_size must be greater than 1", str(ctx.exception))
+        self.assertIn("enable_external_shared_experts", str(ctx.exception))
+
+    def test_redundant_and_external_experts_with_ep_pass(self):
+        resolver = _make_resolver(ep_size=4)
+        moe_config = MagicMock()
+        moe_config.enable_shared_expert_tp = False
+        moe_config.host_external_shared_experts = False
+        moe_config.enable_redundant_experts = True
+        moe_config.enable_external_shared_experts = True
+        resolver.model_config.moe_config = moe_config
+        resolver.validate_moe_parallel_config()  # should not raise
+
     def test_ep_domain_mismatch_raises(self):
         """EP x MOE-DP != TP x DP is rejected under SP (issue #456: TP=2, DP=4, EP=4)."""
         resolver = _make_resolver(ep_size=4, tp_size=2, dp_size=4, moe_dp_size=1, sp_or_dfc=True)

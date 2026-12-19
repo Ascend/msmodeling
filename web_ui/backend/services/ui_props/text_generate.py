@@ -139,6 +139,20 @@ VALIDATOR_UI = {
             "Shared-expert Local TP greater than 1 conflicts with external shared experts",
         ),
     },
+    "redundantExpertsRequireEp": {
+        "fields": ["enable-redundant-experts", "ep-size"],
+        "message": I18nText(
+            "启用冗余专家需要 ep_size > 1",
+            "Redundant experts require ep_size > 1",
+        ),
+    },
+    "externalSharedExpertsRequireEp": {
+        "fields": ["enable-external-shared-experts", "ep-size"],
+        "message": I18nText(
+            "启用外部共享专家需要 ep_size > 1",
+            "External shared experts require ep_size > 1",
+        ),
+    },
     "effectiveLenGe1": {
         "fields": ["query-length", "prefix-cache-hit-rate"],
         "message": I18nText(

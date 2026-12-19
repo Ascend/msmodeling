@@ -464,7 +464,12 @@ class ParallelMoELayer(ModelWrapperBase):
         num_routing_experts = module.fused_moe.experts.num_experts if module.fused_moe.experts is not None else 0
 
         if moe_config.enable_external_shared_experts:
-            assert shared_experts is not None
+            if shared_experts is None:
+                raise ValueError(
+                    "enable_external_shared_experts requires the checkpoint to define shared "
+                    f"experts, but {type(module).__name__} has no shared_experts. "
+                    "Disable --enable-external-shared-experts or use a model with shared experts."
+                )
             if ep_group.rank_in_group < num_external_shared_experts:
                 experts = None
             else:

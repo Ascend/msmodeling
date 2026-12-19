@@ -152,5 +152,5 @@ def test_qwen3_moe_rejects_external_shared_without_shared_experts() -> None:
         enable_external_shared_experts=True,
     )
     torch.compiler.reset()
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="requires the checkpoint to define shared experts"):
         capture_artifact_for_profile(profile)

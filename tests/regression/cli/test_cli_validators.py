@@ -150,6 +150,55 @@ class TestValidatorIntegration:
         assert ns.tp_size == 8
         assert ns.num_devices == 8
 
+    @pytest.mark.parametrize(
+        ("flag", "message"),
+        [
+            ("--enable-redundant-experts", "enable_redundant_experts requires ep_size > 1"),
+            ("--enable-external-shared-experts", "enable_external_shared_experts requires ep_size > 1"),
+        ],
+    )
+    def test_text_generate_expert_placement_flags_require_ep(self, flag, message, capsys):
+        """tg: redundant/external expert flags are rejected at parse time for EP=1.
+
+        The model builder has no EP=1 layout for them and used to fail with a
+        bare AssertionError after model construction started.
+        """
+        with pytest.raises(SystemExit) as exc_info:
+            self._parse(
+                "text_generate",
+                [
+                    "--model-id",
+                    "Qwen/Qwen3-30B-A3B",
+                    "--num-queries",
+                    "1",
+                    "--query-length",
+                    "128",
+                    flag,
+                ],
+            )
+        assert exc_info.value.code == 2
+        assert message in capsys.readouterr().err
+
+    def test_text_generate_redundant_experts_with_ep_passes(self):
+        """tg: EP>1 keeps the documented redundant-experts layout accepted."""
+        ns = self._parse(
+            "text_generate",
+            [
+                "--model-id",
+                "Qwen/Qwen3-30B-A3B",
+                "--num-devices",
+                "2",
+                "--ep-size",
+                "2",
+                "--num-queries",
+                "1",
+                "--query-length",
+                "128",
+                "--enable-redundant-experts",
+            ],
+        )
+        assert ns.enable_redundant_experts is True
+
     def test_throughput_optimizer_parallel_combo(self, capsys):
         """to: invalid parallel combo → validator error."""
         # throughput_optimizer's validators include a parallel combo check.

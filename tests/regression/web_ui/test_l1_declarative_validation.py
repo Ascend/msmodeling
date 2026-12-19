@@ -506,6 +506,51 @@ class TestValidateCaseForModule:
         assert error is None
         assert fields is None
 
+    @pytest.mark.parametrize(
+        ("flag", "expected_message"),
+        [
+            ("enable-redundant-experts", "enable_redundant_experts requires ep_size > 1"),
+            ("enable-external-shared-experts", "enable_external_shared_experts requires ep_size > 1"),
+        ],
+    )
+    def test_expert_placement_flags_report_their_own_fields(self, flag, expected_message):
+        """EP=1 rejection must highlight the offending flag, not the mutex fields.
+
+        The redundant/external checks live in their own ValidatorRefs, so
+        VALIDATOR_UI binds them to the flag they guard (plus ep-size) instead of
+        reporting enable-shared-expert-tp / host-external-shared-experts.
+        """
+        params = _build_valid_params(get_spec("text_generate"))
+        params[flag] = True
+        error, fields = validate_case_for_module("text_generate", params, {flag})
+        assert error is not None
+        assert expected_message in error
+        assert fields is not None
+        assert flag in fields
+        assert "ep-size" in fields
+        assert "enable-shared-expert-tp" not in fields
+        assert "host-external-shared-experts" not in fields
+
+    def test_expert_placement_flags_pass_with_ep(self):
+        """EP>1 keeps both flags accepted (no validation error, no fields)."""
+        params = _build_valid_params(get_spec("text_generate"))
+        params.update(
+            {
+                "num-devices": 2,
+                "tp-size": 1,
+                "dp-size": 2,
+                "pp-size": 1,
+                "ep-size": 2,
+                "moe-tp-size": 1,
+                "moe-dp-size": 1,
+                "enable-redundant-experts": True,
+                "enable-external-shared-experts": True,
+            }
+        )
+        error, fields = validate_case_for_module("text_generate", params, set())
+        assert error is None
+        assert fields is None
+
     def test_throughput_max_concurrency_requires_positive_integer(self):
         from services.case_validation import validate_case_for_module
 

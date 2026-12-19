@@ -621,6 +621,8 @@ class ConfigResolver:
         """Validate MoE token-domain constraints.
 
         Raises:
+            ValueError: If enable_redundant_experts or
+                enable_external_shared_experts is True but EP size <= 1.
             ValueError: If EP > 1 and EP * MOE-DP != TP * DP * PCP while sequence
                 parallel or dispatch_ffn_combine is enabled (EP token-domain
                 conservation, issue #456; moe_tp > 1 with EP stays legal on
@@ -634,6 +636,25 @@ class ConfigResolver:
         parallel = self.model_config.parallel_config
 
         expert_parallel_size = parallel.expert_parallel_size
+
+        # Redundant / external shared experts are allocated by EP rank
+        # (transformations.shard_model_by_ep), so an EP=1 deployment has no
+        # layout for them. Reject with an actionable message instead of the
+        # bare AssertionError the sharding layer used to raise.
+        if getattr(moe_config, "enable_redundant_experts", False) is True and expert_parallel_size <= 1:
+            raise ValueError(
+                "When enable_redundant_experts=True, expert_parallel_size must be "
+                "greater than 1. Either set enable_redundant_experts=False or "
+                "set expert_parallel_size > 1."
+            )
+
+        if getattr(moe_config, "enable_external_shared_experts", False) is True and expert_parallel_size <= 1:
+            raise ValueError(
+                "When enable_external_shared_experts=True, expert_parallel_size must be "
+                "greater than 1. Either set enable_external_shared_experts=False or "
+                "set expert_parallel_size > 1."
+            )
+
         # EP token-domain conservation (issue #456): with expert parallelism
         # enabled, the EP group must span the whole attention token world
         # (vLLM derives EP = TP x DP, i.e. moe_tp == 1), otherwise the MoE

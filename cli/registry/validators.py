@@ -219,6 +219,51 @@ def shared_expert_mutex(params: dict[str, Any]) -> str | None:
     return None
 
 
+def _expert_placement_requires_ep(params: dict[str, Any], flag: str, message: str) -> str | None:
+    """Return *message* when boolean *flag* is set without expert parallelism."""
+    if params.get(flag) is True:
+        ep_size = params.get("ep-size")
+        if not ep_size or ep_size <= 1:
+            return message
+    return None
+
+
+def redundant_experts_require_ep(params: dict[str, Any]) -> str | None:
+    """enable_redundant_experts needs EP>1 (redundant experts pad an EP group).
+
+    Kept as its own validator so the Web UI highlights the flag that actually
+    failed: VALIDATOR_UI maps one validator name to its own field list.
+
+    Args:
+        params: Dict keyed by kebab-case param names.
+
+    Returns:
+        None if valid, error message string if invalid.
+    """
+    return _expert_placement_requires_ep(
+        params,
+        "enable-redundant-experts",
+        "enable_redundant_experts requires ep_size > 1 (redundant experts pad an expert-parallel group)",
+    )
+
+
+def external_shared_experts_require_ep(params: dict[str, Any]) -> str | None:
+    """enable_external_shared_experts needs EP>1 (it reserves ranks in the group).
+
+    Args:
+        params: Dict keyed by kebab-case param names.
+
+    Returns:
+        None if valid, error message string if invalid.
+    """
+    return _expert_placement_requires_ep(
+        params,
+        "enable-external-shared-experts",
+        "enable_external_shared_experts requires ep_size > 1 "
+        "(external shared experts reserve ranks inside the EP group)",
+    )
+
+
 def lte_num_devices(params: dict[str, Any], field_name: str) -> str | None:
     """Field-level: value ≤ num_devices.
 

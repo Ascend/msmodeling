@@ -541,6 +541,8 @@ SPEC = ModuleSpec(
         ValidatorRef(name="moeProductEqNumDevices", fn=V.moe_product_eq_num_devices),
         ValidatorRef(name="perLayerProductEqNumDevices", fn=V.per_layer_product_eq_num_devices),
         ValidatorRef(name="sharedExpertMutex", fn=V.shared_expert_mutex),
+        ValidatorRef(name="redundantExpertsRequireEp", fn=V.redundant_experts_require_ep),
+        ValidatorRef(name="externalSharedExpertsRequireEp", fn=V.external_shared_experts_require_ep),
         ValidatorRef(name="effectiveLenGe1", fn=V.effective_len_ge1),
         ValidatorRef(
             name="draftDependentsRequireMethod",

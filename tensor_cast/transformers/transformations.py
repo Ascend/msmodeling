@@ -1685,10 +1685,20 @@ def shard_model_by_ep(model: "ModelWrapperBase") -> "ModelWrapperBase":
     model.num_external_shared_experts = 0
     model.num_redundant_experts = 0
     if not model.model_config.parallel_config.has_ep():
-        assert not moe_config.enable_redundant_experts and not moe_config.enable_external_shared_experts
+        if moe_config.enable_redundant_experts or moe_config.enable_external_shared_experts:
+            raise ValueError(
+                "enable_redundant_experts / enable_external_shared_experts require expert "
+                "parallelism (expert_parallel_size > 1); got expert_parallel_size="
+                f"{model.model_config.parallel_config.expert_parallel_size}. "
+                "Disable the flags or increase --ep-size."
+            )
     else:
         if moe_config.enable_external_shared_experts:
-            assert ep_group.world_size >= 2
+            if ep_group.world_size < 2:
+                raise ValueError(
+                    "enable_external_shared_experts requires an EP group with at least 2 ranks; "
+                    f"got ep_group.world_size={ep_group.world_size}."
+                )
             if model.top_k + 1 > ep_group.world_size:
                 model.num_external_shared_experts = 1
             else:
