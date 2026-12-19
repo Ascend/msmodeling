@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+import torch
 from serving_cast import stime
 from serving_cast.config import Config, ParallelConfig
 from serving_cast.model_runner import (
@@ -33,6 +34,8 @@ from serving_cast.model_runner import (
     InterpolationPoint,
     ModelRunner,
     ModelRunnerMetricCacheManager,
+    _DYNAMO_RECOMPILE_LIMIT,
+    _relax_dynamo_recompile_limits,
 )
 from serving_cast.request import Request, RequestState
 from tensor_cast.core.input_generator import RequestInfo
@@ -1403,6 +1406,31 @@ class TestAsyncTaskManagerFull(unittest.TestCase):
         result = task_manager.find_result(batch)
         self.assertIsNone(result)
         task_manager.shutdown()
+
+
+class RelaxDynamoRecompileLimitsTestCase(unittest.TestCase):
+    """torch.compile candidates need a higher guard than torch's default."""
+
+    def _common_config(self, do_compile):
+        return SimpleNamespace(model_config=SimpleNamespace(do_compile=do_compile))
+
+    def test_lifts_limits_when_compile_enabled(self):
+        with (
+            patch.object(torch._dynamo.config, "recompile_limit", 8, create=True),
+            patch.object(torch._dynamo.config, "accumulated_recompile_limit", 8, create=True),
+        ):
+            _relax_dynamo_recompile_limits(self._common_config(True))
+            self.assertEqual(torch._dynamo.config.recompile_limit, _DYNAMO_RECOMPILE_LIMIT)
+            self.assertEqual(torch._dynamo.config.accumulated_recompile_limit, _DYNAMO_RECOMPILE_LIMIT)
+
+    def test_keeps_torch_default_when_compile_disabled(self):
+        with (
+            patch.object(torch._dynamo.config, "recompile_limit", 8, create=True),
+            patch.object(torch._dynamo.config, "accumulated_recompile_limit", 8, create=True),
+        ):
+            _relax_dynamo_recompile_limits(self._common_config(False))
+            self.assertEqual(torch._dynamo.config.recompile_limit, 8)
+            self.assertEqual(torch._dynamo.config.accumulated_recompile_limit, 8)
 
 
 if __name__ == "__main__":

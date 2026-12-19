@@ -14,7 +14,14 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-"""Shared pytest subprocess helpers for CI gate and test_map tooling."""
+"""Shared pytest subprocess helpers for CI gate and test_map tooling.
+
+Importing this module must stay stdlib-only. The CI gate's test_map fallback
+imports :func:`schedulable_cpu_count` / :func:`xdist_worker_args` in the
+launching interpreter, which may lack project deps, so ``ConfigError`` comes
+from ``scripts.helpers._errors`` instead of the pydantic-backed
+``scripts.helpers._config``.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +37,7 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-from scripts.helpers._config import ConfigError
+from scripts.helpers._errors import ConfigError
 from scripts.helpers._paths import REPO_ROOT
 
 logger = logging.getLogger(__name__)

@@ -25,6 +25,7 @@ from multiprocessing import Event, Manager
 from typing import List, Optional, Tuple
 
 import numpy as np
+import torch
 from scipy.interpolate import LinearNDInterpolator
 from serving_cast.config import Config
 from serving_cast.request import Request, RequestState
@@ -58,6 +59,27 @@ _TASK_WAIT_TIMEOUT_S = 600
 # completion queue normally carries plain task hashes, so a tuple with this
 # sentinel tag is unambiguous.
 _WORKER_ERROR_MARKER = "__worker_task_error__"
+
+# torch.compile recompile guard. ServingCast compiles one module across the
+# interpolate/benchmark batches whose shapes vary (DCP decode lengths, chunked
+# prefill), so torch's default limit of 8 aborts a normal run with
+# ``FailOnRecompileLimitHit``. The throughput optimizer already raises the same
+# limits before compiling its candidates (serving_cast/parallel_runner.py);
+# keep both entry points on the same cap.
+_DYNAMO_RECOMPILE_LIMIT = 10**8
+
+
+def _relax_dynamo_recompile_limits(common_config) -> None:
+    """Lift torch dynamo's recompile guard when this run compiles.
+
+    Must run in every process that builds a TensorCast runner: the main
+    process normally, and the spawn workers of ``--enable_multi_process``
+    separately (they do not inherit parent-process dynamo config).
+    """
+    if not getattr(common_config.model_config, "do_compile", False):
+        return
+    torch._dynamo.config.recompile_limit = _DYNAMO_RECOMPILE_LIMIT
+    torch._dynamo.config.accumulated_recompile_limit = _DYNAMO_RECOMPILE_LIMIT
 
 
 @dataclass
@@ -105,6 +127,9 @@ class ModelRunner:
 
     @staticmethod
     def init_tensor_cast_model_runner(common_config, parallel_config, device_type):
+        # Runs in both the main process and spawn workers (both build through
+        # this static method), so each process learns the raised compile limit.
+        _relax_dynamo_recompile_limits(common_config)
         # Load fusion plugin(s) into the global tables before the TensorCast
         # ModelRunner is built, so Phase 3 picks them up at compile time. Same
         # additive load_plugin() hook as the CLI / Python API (RFC §7.2);

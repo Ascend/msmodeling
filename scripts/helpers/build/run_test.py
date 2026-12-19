@@ -109,9 +109,14 @@ def _write_summary(*, exit_code: int, mode: str, test_map_path: str | None, star
     )
 
 
-def _run_full_suite(options: BuildOptions, xdist_args: tuple[str, ...] = PYTEST_XDIST_ARGS) -> int:
+def _run_full_suite(
+    options: BuildOptions,
+    xdist_args: tuple[str, ...] = PYTEST_XDIST_ARGS,
+    *,
+    uv_path: str | None = None,
+) -> int:
     """Run ``pytest tests`` with pyproject markers plus xdist worksteal."""
-    uv_path = bootstrap("test")
+    uv_path = uv_path or bootstrap("test")
     env = _apply_extras(apply_test_defaults(), options)
     log_path = _TEST_REPORTS_DIR / "full_suite.log"
     started = time.monotonic()
@@ -182,11 +187,19 @@ def _run_ci_gate(options: BuildOptions) -> int:
             "For a GitCode URL set ATOMGIT_TOKEN, or set MSMODELING_TEST_MAP_PATH to a local map.",
             exc,
         )
-        # Imported here so `build.py --version` does not load pytest_runner before
-        # pydantic is installed in the build image.
+        # pytest_runner is stdlib-only at import time (ConfigError comes from
+        # scripts.helpers._errors), so the xdist args can be computed in a
+        # launching interpreter without project deps. Bootstrap once here and
+        # reuse the uv path in _run_full_suite so the fallback does not sync
+        # twice.
+        uv_path = bootstrap("test")
         from scripts.helpers.common.pytest_runner import schedulable_cpu_count, xdist_worker_args
 
-        return _run_full_suite(options, xdist_args=tuple(xdist_worker_args(schedulable_cpu_count())))
+        return _run_full_suite(
+            options,
+            xdist_args=tuple(xdist_worker_args(schedulable_cpu_count())),
+            uv_path=uv_path,
+        )
 
     bootstrap("test")
     env["UV_NO_SYNC"] = "1"

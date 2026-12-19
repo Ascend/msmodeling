@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -304,23 +305,118 @@ def test_run_test_download_failure_runs_full_suite(
     monkeypatch.setattr(os, "cpu_count", lambda: 128)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(128)))
     monkeypatch.setattr("scripts.helpers.common.pytest_runner._cgroup_cpu_limit", lambda: 32)
-    full_calls: list[tuple[BuildSuite, tuple[str, ...]]] = []
+    order: list[str] = []
+    full_calls: list[tuple[BuildSuite, tuple[str, ...], str | None]] = []
 
     def fail_resolve(**_kwargs: Any) -> Path:
         raise MapFetchError("HTTP 404")
 
-    def record_full(options: object, xdist_args: tuple[str, ...] = ()) -> int:
-        full_calls.append((getattr(options, "suite"), xdist_args))
+    def record_bootstrap(mode: str) -> str:
+        order.append(f"bootstrap:{mode}")
+        return "/fake/uv"
+
+    def record_full(
+        options: object,
+        xdist_args: tuple[str, ...] = (),
+        *,
+        uv_path: str | None = None,
+    ) -> int:
+        order.append("full")
+        full_calls.append((getattr(options, "suite"), xdist_args, uv_path))
         return 0
 
     monkeypatch.setattr(run_test_mod, "resolve_test_map_path", fail_resolve)
+    monkeypatch.setattr(run_test_mod, "bootstrap", record_bootstrap)
     monkeypatch.setattr(run_test_mod, "_run_full_suite", record_full)
     with caplog.at_level("WARNING", logger="build"):
         assert run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE)) == 0
-    assert full_calls == [(BuildSuite.CI_GATE, ("-n", "32", "--dist", "worksteal"))]
+    assert order == ["bootstrap:test", "full"]
+    assert full_calls == [(BuildSuite.CI_GATE, ("-n", "32", "--dist", "worksteal"), "/fake/uv")]
     assert "running the full test suite" in caplog.text
     assert "ATOMGIT_TOKEN" in caplog.text
     assert "HTTP 404" in caplog.text
+
+
+# Runs the ci_gate fallback in a nested interpreter whose pydantic imports are
+# blocked, mirroring a build image that only has stdlib in the launching Python.
+_PYDANTIC_BLOCKED_FALLBACK_SCRIPT = """\
+import json
+import sys
+
+
+class _BlockPydantic:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in {"pydantic", "pydantic_settings"}:
+            raise ImportError(f"blocked import: {fullname}")
+        return None
+
+
+sys.meta_path.insert(0, _BlockPydantic())
+
+from scripts.helpers.build import run_test as rt
+from scripts.helpers.build.argv import BuildOptions, BuildSuite
+from scripts.helpers.build.test_map_fetch import MapFetchError
+
+order = []
+seen = {}
+
+
+def fail_resolve(**_kwargs):
+    raise MapFetchError("HTTP 403")
+
+
+def record_bootstrap(mode):
+    assert "pydantic" not in sys.modules, "pydantic was imported before bootstrap"
+    order.append(f"bootstrap:{mode}")
+    return "/fake/uv"
+
+
+def record_full(_options, xdist_args=(), *, uv_path=None):
+    order.append("full")
+    seen["xdist_args"] = list(xdist_args)
+    seen["uv_path"] = uv_path
+    return 0
+
+
+rt.fail_fast = lambda **_kwargs: None
+rt.resolve_test_map_path = fail_resolve
+rt.bootstrap = record_bootstrap
+rt._run_full_suite = record_full
+
+options = BuildOptions(
+    is_test=True,
+    is_local=False,
+    version=None,
+    version_explicit=False,
+    extras={},
+    suite=BuildSuite.CI_GATE,
+)
+code = rt.run_test(options)
+assert code == 0, code
+print(json.dumps({"order": order, **seen}))
+"""
+
+
+def test_run_test_fallback_runs_without_pydantic_in_launcher() -> None:
+    """test_map fallback must not need project deps in the launching interpreter."""
+    env = {key: value for key, value in os.environ.items() if key != "MSMODELING_TEST_MAP_PATH"}
+    proc = subprocess.run(
+        [sys.executable, "-c", _PYDANTIC_BLOCKED_FALLBACK_SCRIPT],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["order"] == ["bootstrap:test", "full"]
+    assert payload["uv_path"] == "/fake/uv"
+    assert payload["xdist_args"][0] == "-n"
+    assert int(payload["xdist_args"][1]) >= 1
+    assert payload["xdist_args"][2:] == ["--dist", "worksteal"]
 
 
 def test_run_test_without_uv_install_failure_returns_1(

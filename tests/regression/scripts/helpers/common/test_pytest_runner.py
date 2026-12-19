@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import ast
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from scripts.helpers._paths import REPO_ROOT
 from scripts.helpers.common.pytest_runner import (
     PYTEST_IGNORE_ADDOPTS,
     _cgroup_cpu_limit,
@@ -538,3 +541,59 @@ def test_build_pytest_cmd_zero_collected_omits_xdist() -> None:
     )
     assert "-n" not in cmd
     assert "--dist" not in cmd
+
+
+# Runs a collect failure in a nested interpreter whose project deps are blocked,
+# mirroring a launching Python without pydantic.
+_PYDANTIC_BLOCKED_COLLECT_FAILURE_SCRIPT = """\
+import subprocess
+import sys
+
+
+class _BlockPydantic:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in {"pydantic", "pydantic_settings"}:
+            raise ImportError(f"blocked import: {fullname}")
+        return None
+
+
+sys.meta_path.insert(0, _BlockPydantic())
+
+from scripts.helpers._errors import ConfigError
+from scripts.helpers.common import pytest_runner
+
+assert "scripts.helpers._config" not in sys.modules, "importing pytest_runner loaded _config"
+pytest_runner._run_collect_only = lambda *_args, **_kwargs: subprocess.CompletedProcess(
+    ["pytest"],
+    2,
+    stdout="",
+    stderr="boom: collection exploded",
+)
+
+try:
+    pytest_runner.collect_test_node_ids(["tests/fake.py"], marker="unit")
+except ConfigError as exc:
+    message = str(exc)
+    assert "exit 2" in message, message
+    assert "collection exploded" in message, message
+else:
+    raise AssertionError("ConfigError not raised")
+
+assert "pydantic" not in sys.modules, "pydantic was imported on the collect failure path"
+print("ok")
+"""
+
+
+def test_collect_failure_reports_exit_code_without_pydantic() -> None:
+    """Collect failures must keep pytest's exit code/stderr when pydantic is absent."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _PYDANTIC_BLOCKED_COLLECT_FAILURE_SCRIPT],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == "ok"
