@@ -239,6 +239,7 @@ class TestGetValidatorUI:
             "cfgParallelRequiresUseCfg",
             "numDevicesMatchesUlyssesSize",
             "blockSparseAttentionRejectsAttentionQuantization",
+            "minSpatialSize",
         }
         assert validator_ui["cfgParallelRequiresUseCfg"]["fields"] == ["cfg-parallel", "use-cfg"]
         assert validator_ui["numDevicesMatchesUlyssesSize"]["fields"] == [
