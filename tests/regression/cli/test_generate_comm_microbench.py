@@ -52,9 +52,11 @@ from tools.perf_data_collection.comm_bench.generate_comm_microbench import (
     _active_iters_for_msg,
     _apply_dispatch_overhead,
     _build_run_op,
+    _parse_batch_durations,
     _parse_kernel_comm_duration,
     _run_bench_event,
     _run_bench_kernel,
+    _split_batch_durations,
     build_group_for_tier,
     resolve_topology_tier,
     run_benchmark,
@@ -291,6 +293,75 @@ def test_run_bench_profiler_batch_signature():
     assert sig.parameters["parse_fn"].default is None
     assert "no_sync" in sig.parameters
     assert sig.parameters["no_sync"].default is False
+
+
+# ---------------------------------------------------------------------------
+# _run_bench_profiler_batch: leader-path parse dispatch without an NPU
+# The leader path only needs torch_npu for the profiler session itself, so a
+# stub context manager lets the parse/split block run on a CPU-only machine —
+# the same reason the NPU batch tests are exempted from the CI gate.
+# ---------------------------------------------------------------------------
+
+
+class _StubProfilerSession:
+    """Minimal ``torch_npu.profiler.profile`` context manager."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def step(self):
+        return None
+
+
+def _stub_torch_npu():
+    """torch_npu stand-in whose profiler session exports nothing."""
+    module = mock.MagicMock()
+    module.profiler.profile.return_value = _StubProfilerSession()
+    return module
+
+
+def _run_batch_as_leader(parse_fn=None, msg_bytes=1024, active_iters=2):
+    """Run _run_bench_profiler_batch as the leader with the NPU pieces stubbed."""
+    from tools.perf_data_collection.comm_bench import generate_comm_microbench as mod
+
+    with (
+        mock.patch.dict(sys.modules, {"torch_npu": _stub_torch_npu()}),
+        mock.patch.object(mod, "_build_run_op", return_value=lambda: None),
+        mock.patch.object(mod, "WARMUP_ITERS", 0),
+        mock.patch.object(mod, "PROFILER_WAIT_ITERS", 0),
+        mock.patch.object(mod, "PROFILER_WARMUP_ITERS", 0),
+        mock.patch.object(mod, "_active_iters_for_msg", return_value=active_iters),
+    ):
+        return mod._run_bench_profiler_batch(
+            "all_reduce",
+            [msg_bytes],
+            "float16",
+            "cpu",
+            None,
+            [0],
+            False,
+            True,
+            parse_fn=parse_fn,
+        )
+
+
+def test_run_bench_profiler_batch_default_parser_empty_session_returns_empty():
+    """Default parser on an empty profiler export drops the batch instead of raising."""
+    assert _run_batch_as_leader() == {}
+
+
+def test_run_bench_profiler_batch_custom_parser_count_mismatch_warns(capsys):
+    """A custom parser returning fewer samples than active iterations warns and drops."""
+    assert _run_batch_as_leader(lambda prof_dir, op_type: [10.0]) == {}
+    assert "Expected 2 entries but got 1" in capsys.readouterr().err
+
+
+def test_run_bench_profiler_batch_custom_parser_returns_per_size_median():
+    """A custom parser returning every sample still yields per-message-size medians."""
+    assert _run_batch_as_leader(lambda prof_dir, op_type: [10.0, 30.0]) == {1024: 20.0}
 
 
 @pytest.mark.npu
@@ -573,8 +644,8 @@ class TestParseKernelCommDuration:
         result = _parse_kernel_comm_duration(prof_dir, "all_reduce")
         assert result == [100.0]
 
-    def test_excludes_zero_duration_rows(self, tmp_path):
-        """Rows with Duration=0 must be excluded (spurious profiler entries)."""
+    def test_keeps_zero_duration_rows(self, tmp_path):
+        """Duration=0 is a real measurement (sub-microsecond rounds to 0) and stays."""
         rows = [
             {
                 "Type": "hcom_allReduce_",
@@ -589,7 +660,62 @@ class TestParseKernelCommDuration:
         ]
         prof_dir = self._make_prof_dir(tmp_path, rows)
         result = _parse_kernel_comm_duration(prof_dir, "all_reduce")
-        assert result == [150.0]
+        assert result == [0.0, 150.0]
+
+    def test_skips_empty_duration_cells(self, tmp_path):
+        """An empty Duration cell must be skipped instead of aborting the parse."""
+        rows = [
+            {
+                "Type": "hcom_allReduce_",
+                "Name": "hcom_allReduce_0",
+                "Duration(us)": "",
+            },
+            {
+                "Type": "hcom_allReduce_",
+                "Name": "hcom_allReduce_1",
+                "Duration(us)": "100.0",
+            },
+        ]
+        prof_dir = self._make_prof_dir(tmp_path, rows)
+        assert _parse_kernel_comm_duration(prof_dir, "all_reduce") == [100.0]
+
+    def test_skips_non_finite_or_unparsable_duration(self, tmp_path):
+        """Non-numeric (n/a) and non-finite (NaN/inf) durations are dropped."""
+        rows = [
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_0", "Duration(us)": "n/a"},
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_1", "Duration(us)": "NaN"},
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_2", "Duration(us)": "inf"},
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_3", "Duration(us)": "100.0"},
+        ]
+        prof_dir = self._make_prof_dir(tmp_path, rows)
+        assert _parse_kernel_comm_duration(prof_dir, "all_reduce") == [100.0]
+
+    def test_skips_negative_duration(self, tmp_path):
+        """A negative duration is physically impossible and stays invalid."""
+        rows = [
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_0", "Duration(us)": "-5.0"},
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_1", "Duration(us)": "100.0"},
+        ]
+        prof_dir = self._make_prof_dir(tmp_path, rows)
+        assert _parse_kernel_comm_duration(prof_dir, "all_reduce") == [100.0]
+
+    def test_skips_short_rows(self, tmp_path):
+        """Rows truncated before Name/Duration must not raise AttributeError."""
+        csv_path = tmp_path / "kernel_details.csv"
+        csv_path.write_text("Type,Name,Duration(us)\nhcom_allReduce_\n", encoding="utf-8")
+        assert _parse_kernel_comm_duration(str(tmp_path), "all_reduce") == []
+
+    def test_strict_drops_batch_with_any_invalid_row(self, tmp_path, capsys):
+        """strict=True must reject the batch: positional mapping is not trustworthy."""
+        rows = [
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_0", "Duration(us)": "10.0"},
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_1", "Duration(us)": ""},
+            {"Type": "hcom_allReduce_", "Name": "hcom_allReduce_2", "Duration(us)": "30.0"},
+        ]
+        prof_dir = self._make_prof_dir(tmp_path, rows)
+        assert _parse_kernel_comm_duration(prof_dir, "all_reduce") == [10.0, 30.0]
+        assert _parse_kernel_comm_duration(prof_dir, "all_reduce", strict=True) == []
+        assert "dropping this batch" in capsys.readouterr().err
 
     def test_ignores_other_op_types(self, tmp_path):
         """Rows for a different op type must not appear in results."""
@@ -628,6 +754,68 @@ class TestParseKernelCommDuration:
         _write_kernel_details(nested / "kernel_details.csv", rows)
         result = _parse_kernel_comm_duration(str(tmp_path), "all_reduce")
         assert result == [80.0]
+
+
+class TestSplitBatchDurations:
+    """Positional attribution must fail closed on any count mismatch."""
+
+    RUN_OPS = [(1024, None, 2), (4096, None, 3)]
+
+    def test_exact_count_splits_by_position(self):
+        durations = [10.0, 30.0, 100.0, 200.0, 300.0]
+        assert _split_batch_durations(durations, self.RUN_OPS, "all_reduce") == {
+            1024: 20.0,
+            4096: 200.0,
+        }
+
+    def test_missing_entry_drops_batch(self, capsys):
+        durations = [10.0, 30.0, 100.0, 200.0]
+        assert _split_batch_durations(durations, self.RUN_OPS, "all_reduce") is None
+        assert "Expected 5 duration entries but got 4" in capsys.readouterr().err
+
+    def test_extra_entry_drops_batch(self, capsys):
+        durations = [10.0, 30.0, 100.0, 200.0, 300.0, 400.0]
+        assert _split_batch_durations(durations, self.RUN_OPS, "all_reduce") is None
+        assert "Expected 5 duration entries but got 6" in capsys.readouterr().err
+
+
+class TestParseBatchDurations:
+    """Batched parsing must fail closed when a sample is missing or invalid.
+
+    kernel_details.csv carries no per-step or message-size column for hcom_*
+    rows, so samples are attributed by position.  A leaked warmup row that
+    replaces a dropped active row keeps the total count unchanged and would
+    otherwise shift the medians silently.
+    """
+
+    @staticmethod
+    def _make_dir(tmp_path, durations):
+        rows = [
+            {"Type": "hcom_allReduce_", "Name": f"hcom_allReduce_{i}", "Duration(us)": d}
+            for i, d in enumerate(durations)
+        ]
+        _write_kernel_details(tmp_path / "kernel_details.csv", rows)
+        return str(tmp_path)
+
+    def test_exact_active_samples_are_accepted(self, tmp_path):
+        prof_dir = self._make_dir(tmp_path, ["10.0", "30.0", "100.0"])
+        assert _parse_batch_durations(prof_dir, "all_reduce", 3) == [10.0, 30.0, 100.0]
+
+    def test_zero_duration_sample_does_not_drop_batch(self, tmp_path):
+        """A 0 us sample is valid, so strict mode must accept the whole batch."""
+        prof_dir = self._make_dir(tmp_path, ["0", "30.0", "100.0"])
+        assert _parse_batch_durations(prof_dir, "all_reduce", 3) == [0.0, 30.0, 100.0]
+
+    def test_invalid_row_plus_leaked_warmup_drops_batch(self, tmp_path, capsys):
+        """One invalid active row + one extra warmup row keeps the count at 3."""
+        prof_dir = self._make_dir(tmp_path, ["10.0", "", "30.0", "80.0"])
+        assert _parse_batch_durations(prof_dir, "all_reduce", 3) is None
+        assert "dropping this batch" in capsys.readouterr().err
+
+    def test_missing_sample_drops_batch(self, tmp_path, capsys):
+        prof_dir = self._make_dir(tmp_path, ["10.0", "30.0"])
+        assert _parse_batch_durations(prof_dir, "all_reduce", 3) is None
+        assert "Expected 3 duration entries but got 2" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
