@@ -13,7 +13,9 @@ Operation sequence: **Prepare the environments on both sides → Search the P/D 
 
 This document treats a deployment that can be started and stopped independently and provides a single service entry point externally as a "service unit". A single-machine service unit can occupy multiple devices on one machine. A multi-machine service unit contains the primary node and its workers. The QPS, number of devices, number of machines, and P:D ratio in the following sections are all counted for the entire service unit, and the DP, TP, and EP inside the unit reuse the configuration measured this time.
 
-## Step 1: Preparing the P and D Environments and the Test Workload
+<a id="1-preparing-the-p-and-d-environments-and-the-test-workload"></a>
+
+## 1. Preparing the P and D Environments and the Test Workload
 
 ### 1.1 Determine the Test Configuration
 
@@ -35,7 +37,7 @@ In the following commands, the model directory, port, number of devices, paralle
 
 ### 1.2 Install OptiX and the Benchmark Tool
 
-In the single-machine deployment environment or the multi-machine primary node environment of P and D, follow the [environment preparation steps](optix_pso_pd_disaggregation.md#11-preparing-the-vllm-deployment-environment) to prepare vLLM, AISBench, and OptiX, and complete the deployment command check in step 1 of that guide.
+In the single-machine deployment environment or the multi-machine primary node environment of P and D, prepare working vLLM, AISBench, and OptiX. For installation and verification, see [Environment Preparation and Installation](../user_guide/optix/plugin_and_modes.md#2-environment-preparation-and-installation) and the [AISBench official repository](https://github.com/AISBench/benchmark), and check the deployment commands against the actual environment of each side.
 
 The subsequent `uv` commands are all run in the root directory of the msmodeling repository. The service and AISBench use their respective deployment environments.
 
@@ -50,7 +52,7 @@ After you install the extension plugin, this document uniformly uses `uv run --n
 
 ### 1.3 Prepare the AISBench Configuration for P and D
 
-Refer to [Prepare the AISBench configuration](optix_pso_pd_disaggregation.md#step-2-preparing-the-aisbench-configurations-for-p-and-d), copy the model configuration in the deployment environment of each side, and name them `optix_ratio_prefill.py` and `optix_ratio_decode.py`. Modify the following fields:
+Refer to [Prepare the AISBench configuration](optix_pso_pd_disaggregation.md#2-preparing-the-aisbench-benchmark-configurations), copy the model configuration in the deployment environment of each side, and name them `optix_ratio_prefill.py` and `optix_ratio_decode.py`. Modify the following fields:
 
 | Field | P Configuration | D Configuration |
 |---|---|---|
@@ -79,7 +81,9 @@ ais_bench --models optix_ratio_prefill --datasets gsm8k_gen_0_shot_cot_str_perf 
 ais_bench --models optix_ratio_decode --datasets gsm8k_gen_0_shot_cot_str_perf --search
 ```
 
-## Step 2: Configuring the Parameter Search for P and D Separately
+<a id="2-configuring-the-parameter-search-for-p-and-d-separately"></a>
+
+## 2. Configuring the Parameter Search for P and D Separately
 
 ### 2.1 P-Side Search Configuration
 
@@ -177,7 +181,9 @@ others = "--tensor-parallel-size 8 --data-parallel-size 1 --trust-remote-code --
 
 On the D side, each candidate group is automatically evaluated for two rounds on the same service, with the first round filling the cache and the second round recording the formal metrics. Keep `use_request_rate_calibration=false`, and fix the request content, order, number of requests, output length, and sampling parameters for both rounds. When you need more warm-up rounds, set `benchmark_run_count` to a larger positive integer, and the last round scores.
 
-## Step 3: Running the Search on the Respective Devices
+<a id="3-running-the-search-on-the-respective-devices"></a>
+
+## 3. Running the Search on the Respective Devices
 
 ### 3.1 Heterogeneous Single-Machine Deployment
 
@@ -204,7 +210,7 @@ For a P or D service unit that requires multiple machines, perform this section 
 First follow [multi-machine plugin environment preparation](../../../contrib/optix/multihost_infer/multihost_inference_optimization/README.md#环境准备) to complete the deployment:
 
 1. The primary node runs on the same machine as OptiX. The primary node environment can log in to each worker host via passwordless SSH.
-2. Each node has a consistent model directory and a working vLLM-Ascend environment, and the target model and parallel topology have been verified to perform inference normally.
+2. Each node has a consistent model directory and a working vLLM Ascend environment, and the target model and parallel topology have been verified to perform inference normally.
 3. Prepare the Ascend environment script and the `ascend-infer` conda environment according to the plugin-provided `template.sh`. When you customize the environment, adjust the paths and environment names in the template to actual values.
 4. Complete the multi-node communication verification described in the plugin documentation.
 
@@ -250,7 +256,7 @@ others = "--tensor-parallel-size 8 --data-parallel-size 2 --trust-remote-code --
 others = "--tensor-parallel-size 8 --data-parallel-size 2 --trust-remote-code --enable-prefix-caching"
 ```
 
-Parameters such as EP, quantization, and MTP use the verified model deployment configuration. Configure the parallel strategy according to the node placement rules of the plugin: the global DP is an integer multiple of the number of nodes, the per-node occupancy satisfies `DP / number of nodes × TP × PP × PCP <= devices per node`, and the TP, PP, and PCP groups are placed within a node. This document fixes these parameters, and searches the batching parameters and concurrency during the search period.
+Parameters such as EP, quantization, and MTP use the verified model deployment configuration. Configure the parallel strategy according to the node placement rules of the plugin: the global DP is an integer multiple of the number of nodes, the per-node occupancy satisfies `DP / number of nodes × TP × PP × PCP <= devices per node`, and the TP, PP, and PCP groups are placed within a node. This document fixes these parameters during the search and searches only the batching parameters and concurrency.
 
 Run the following on the primary node of the P unit:
 
@@ -270,7 +276,9 @@ uv run --no-sync msmodeling optix --mode standard -e multihost_infer -b ais_benc
 
 Record the complete resource occupancy of as many machines as a P/D unit contains. For example, the aforementioned two-node unit is recorded as "2 machines, 16 devices, global DP=2", and the measured QPS belongs to the entire unit.
 
-## Step 4: Fixing the Candidate and Measuring the QPS Used for the Ratio
+<a id="4-fixing-the-candidate-and-measuring-the-qps-used-for-the-ratio"></a>
+
+## 4. Fixing the Candidate and Measuring the QPS Used for the Ratio
 
 ### 4.1 Select and Deploy a Candidate
 
@@ -367,7 +375,9 @@ Summarize the final measurement records of both sides:
 | Latency | Compliant TTFT | Compliant TPOT |
 | Request throughput | `QPS_P`, req/s | `QPS_D`, req/s |
 
-## Step 5: Manually Calculating the PD Ratio
+<a id="5-manually-calculating-the-pd-ratio"></a>
+
+## 5. Manually Calculating the PD Ratio
 
 Calculate the number of service units by balancing the processing capability of both sides:
 
@@ -398,7 +408,9 @@ List adjacent integer ratios according to the actual resources, and compare the 
 
 Select a combination allowed by the resources, and record the number of units, total number of machines, number of devices of each type, service parameters, and theoretical throughput as the initial configuration of the complete PD deployment.
 
-## Step 6: Deploying the Complete PD Service and Verifying the Ratio
+<a id="6-deploying-the-complete-pd-service-and-verifying-the-ratio"></a>
+
+## 6. Deploying the Complete PD Service and Verifying the Ratio
 
 Use the existing PD deployment tool to deploy P, D, and the Proxy in the quantities selected in step 5:
 
@@ -406,7 +418,13 @@ Use the existing PD deployment tool to deploy P, D, and the Proxy in the quantit
 2. Configure the PD communication parameters, KV cache transmission, and Proxy routing.
 3. Complete normal inference through the Proxy, and then run benchmarking with the same service input, target output length, and sampling parameters.
 
-Refer to [Benchmark the complete PD service through the Proxy](optix_pso_pd_disaggregation.md#step-5-benchmarking-the-complete-pd-service-through-the-proxy), copy the complete service benchmark configuration, set the AISBench model short name and address to the actual Proxy, and run the following on the host or the benchmark machine:
+In the root directory of the msmodeling repository, copy the [AISBench complete service fine-tuning template](../use_cases/examples/optix_pd_disaggregation/fine_tune.toml):
+
+```bash
+cp docs/en/use_cases/examples/optix_pd_disaggregation/fine_tune.toml ./pd_fine_tune.toml
+```
+
+In the template, change the address, port, model path, and service model name of `[vllm.command]`, as well as the latency targets and load range, to actual values. Copy the D-side AISBench model configuration prepared earlier as the Proxy configuration, change `host_ip` and `host_port` to an accessible Proxy address and port, and keep the model name consistent with the service. Change `models` in `[ais_bench.command]` of the template to the short name of this configuration. For the fine-tuning parameters of each step, see [Fine-Tune the Complete PD Service](../use_cases/optix_pd_step_by_step.md#4-fine-tuning-the-complete-pd-service). After the configuration is complete, run the following:
 
 ```bash
 uv run --no-sync msmodeling optix --mode standard -e vllm -b ais_bench \

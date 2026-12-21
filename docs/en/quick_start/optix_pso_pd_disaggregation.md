@@ -1,402 +1,410 @@
-# OptiX PSO PD Disaggregation Search: vLLM + AISBench Operation Guide
+# CLI Approach: One-Command PD Disaggregation Search
 
-This document uses **DeepSeek-V4-Flash + vLLM + AISBench** as an example to describe the PD disaggregation parameter search, the instance ratio, and how to benchmark the complete service. You can directly copy the [search configuration](../use_cases/examples/optix_pd_disaggregation/search.toml) and the [complete service benchmark configuration](../use_cases/examples/optix_pd_disaggregation/fine_tune.toml), and modify them as described in the following steps.
+This document uses four Atlas 800I A3 machines, DeepSeek-V4-Flash, vLLM Ascend, and AISBench as an example. Prepare the configurations in the `optix-pd` container on node A, run the command once to complete the P/D parameter search, the ratio recommendation, the complete service deployment, and the load fine-tuning in sequence, and then view the report.
 
-When you search the P/D parameters separately on heterogeneous devices, or use the multi-node PD aggregation plugin to measure service units and manually calculate the ratio, see [Searching P/D Parameters Separately and Calculating the Deployment Ratio](optix_pso_pd_ratio_separate_search.md).
+<a id="1-preparing-the-environment-and-connections"></a>
+<a id="1-preparing-the-environment-and-connections"></a>
 
-The operation sequence is as follows: **search the parameters of P (which processes the input) and D (which generates the subsequent tokens) separately → deploy the PD service and the Proxy based on the results → benchmark the complete service through the Proxy**. If a working PD service is already available and you only need to adjust the benchmark load, start directly from [Step 6](#step-5-benchmarking-the-complete-pd-service-through-the-proxy).
+## 1 Preparing the Environment and Connections
 
-<a id="running-the-complete-process-with-one-command"></a>
+First complete [PD Disaggregation Search Environment Preparation](optix_pd_environment.md), including installing AISBench and verifying the deployment commands. The four machines use the same model version, and the model path in the container is `/mnt/share/weights/DeepSeek-V4-Flash-w8a8-mtp`. If you use another path, also update the paths in the following configurations accordingly.
 
-## 1 Running the Complete Process with One Command
+If you re-enter the container or open a terminal, reset `PATH` and `OPTIX_DEPLOY_PATH` as described in section 4.3 of the environment preparation.
 
-The `pd_disagg.full_service.enabled` switch controls whether the complete pipeline runs, and defaults to `false`. When you set it to `true`, the same command runs the P search, the D search, the ratio recommendation, the complete PD service deployment, and the load fine-tuning in sequence, with no manual deployment or OptiX restart in between. When you set it to `false`, only the P/D search and the ratio recommendation run, and the complete service precheck, deployment, and benchmark are skipped. You can keep the other complete service configurations. If an existing configuration omits this switch, it is now treated as disabled. To use the complete process, add `enabled = true` explicitly.
-
-```toml
-[pd_disagg.full_service]
-enabled = true  # false: search only P/D and recommend the ratio; true: continue to deploy the complete PD service and fine-tune the load
-```
-
-When it is enabled, you still need to fill in the load search range and the deployment information in the following complete process template.
-
-For the initial preparation, install the existing PD plugin (reinstall it after you run `uv sync` again):
+Install the PD plugin and prepare the Proxy scripts:
 
 ```bash
+cd /workspace/msmodeling
 uv pip install --python .venv/bin/python -e contrib/optix/vllm_pd_simulator
+bash contrib/optix/vllm_pd_simulator/vllm_pd_simulator/scripts/pd/download_proxy_scripts.sh
 ```
 
-Copy the [complete process configuration template](../use_cases/examples/optix_pd_disaggregation/full_pipeline.toml), and fill in the search parameters, the model, the AISBench short name, the devices allowed for use in `cluster.hosts` and `vllm_pd.nodes`, the communication NIC, and the Proxy address according to your environment. The template assumes 24 devices, with 8 devices per P/D instance. Paths are resolved from the root directory of the repository.
+After you run `uv sync` again, install the plugin again. The Proxy scripts must be downloadable, or prepared in advance as prompted by the script. The multi-node communication environment and the KV Connector must match the vLLM Ascend version.
+
+<a id="2-preparing-the-aisbench-benchmark-configurations"></a>
+
+## 2 Preparing the AISBench Benchmark Configurations
+
+If an available AISBench model configuration already exists, for example when the model, the service address, the P/D output lengths, and the load all meet the requirements, you can directly reuse the corresponding short name and fill it in section 3. Otherwise, prepare the configurations as follows.
+
+Find the model configuration provided by AISBench in the container on node A:
 
 ```bash
-uv run --no-sync msmodeling optix --mode pd_disagg -c ./pd_full.toml
+ais_bench --models vllm_api_stream_chat \
+  --datasets gsm8k_gen_0_shot_cot_str_perf --search
 ```
 
-- When the device pool uses `role="auto"`, it is automatically divided into P and D according to the recommended instance count. You can use `prefill` and `decode` to restrict the device roles, and you must reserve enough devices for each. Leaving devices unused is supported and controlled by `use_full_device`. This process requires a flat `vllm_pd.nodes` and does not accept the old manual group layout.
-- The P/D serving parameters and their respective fixed startup parameters are automatically passed to the deployment plugin. The TP×DP of each side must match its own device count per instance. The current plugin requires PP=1, and DP>1 applies to MoE models.
-- When the single-side simulation and the final deployment require different fixed startup parameters, set `full_service.prefill_others`/`decode_others`. For example, if the D side enables prefix caching to simulate Decode while the actual complete service disables the cache, you can fill the complete `others` of the final D into `decode_others` and explicitly use `--no-enable-prefix-caching`. This field replaces the entire `others` inherited by the corresponding role. Therefore, you must keep the necessary parameters such as TP/DP and quantization. The serving parameters selected by the search are still overlaid and take priority. If you leave the field empty, the original inheritance method is kept.
-- `full_service.target_field` configures only `CONCURRENCY`, `REQUESTRATE`, and the optional `NUM_PROMPTS`, and the first two must be present. The final phase fixes the ratio and the serving parameters and reuses the same set of service fine-tuning load, without running PSO again.
-- The complete service phase always uses `fine_tune_mode="pd_mixed"` and `use_request_rate_calibration=false`, and jointly adjusts the concurrency and the request rate within the range of `full_service.target_field`. The top-level request rate calibration switch still applies to the P/D single-side search and does not fix the concurrency of the complete service to the upper limit. To fix the concurrency of the complete service, set the `min`, `max`, and `value` of its `CONCURRENCY` to the same value.
-- vLLM parameters that apply only to real PD nodes can be placed in `full_service.prefill_additional_config`/`decode_additional_config` and are merged into the `--additional-config` of the corresponding role, for example `decode_additional_config = { recompute_scheduler_enable = true }`. The single-side search does not enable them, and the searched parameters still take priority.
-- The final phase configures the end-to-end TTFT/TPOT targets and the benchmark load separately and uses the complete output length. It supports `vllm_benchmark` and `ais_bench`, and the tool automatically binds the Proxy address. AISBench can reuse the D model configuration, which requires a single explicit model and a literal address, and restores that configuration file after it finishes.
-- `full_service.benchmark_run_count` accepts an integer greater than or equal to 1 and defaults to 2. Each complete service load candidate first runs one warm-up round on the same set of services and then scores the second round. When the value is N, the first N−1 rounds are warm-up and only the last round is scored. The candidate load parameters of each round stay the same, and P/D or the Proxy is not restarted because of the repeated benchmark. When you explicitly set 1, the single round is scored directly, and the report notes that no extra benchmark warm-up round is scheduled. Complete service configurations that previously omitted this field use the new two-round default, while the single-side search default remains 1.
-- The complete service SLO uses `full_service.ttft_slo`/`tpot_slo`/`success_rate_slo`, which you should set according to the model, the complete input and output lengths, and the service requirements. When the TTFT target is not filled in, 0.5 seconds is still used, and the report notes that the default value is used. The 3.0 seconds explicitly filled in the template is only an example and does not represent a universal standard for all models. The warm-up unifies the measurement basis, but whether it actually eliminates the first-run effect still needs to be verified by measurement.
-- SSH, the model, vLLM, CANN, the KV Connector, and the Proxy scripts must be ready before execution, and the deployment plugin handles service startup and shutdown and health checks. All resources should be dedicated to this test. The single-side search still runs in sequence on the devices configured on the current control host.
-
-The Proxy address precheck excludes empty values and unspecified addresses. It cannot prove that the service is actually reachable, and it does not restrict the listening NIC of P/D. The P/D startup template still uses `--host 0.0.0.0`. The `bind_ip`/`service_ip` of a node is used for service connection and routing and does not narrow the P/D listening range. This process does not automatically configure API authentication, and you should restrict the service access range in the deployment environment through network isolation, access control, or a gateway. The static port check identifies listening conflicts across all NICs in the same SSH execution context, but it does not probe DNS aliases or whether different containers share the host network. In these cases, you still need to allocate ports according to the actual network topology.
-
-After the complete service topology is allocated and passes the static check, the plugin prints a `Configured PD deployment ports` list before the first SSH operation in that phase. The list includes the Proxy service port, the SSH address and container of each P/D process, the HTTP service port, the KV port range, the RPC ports retained in the configuration, and the Ascend base ports. For MoE models, it also lists the DP Coordinator address and port that each group actually passes to vLLM. `configured_rpc` is the node RPC configuration value retained by the static check and does not mean that the startup template necessarily enables that listener. `ASCEND_BASE_PORT` is only the base port and does not represent all ports used by the communication backend. The list does not include ports dynamically selected by the backend, and it does not probe real-time remote usage. A passed configuration check does not mean that the ports are free. Before deployment, check the usage in the network namespace of the corresponding host or container, for example with `ss -lntup`, and adjust the configured ports or handle residual services with confirmed ownership if necessary.
-
-The plugin already performs cleanup before startup and on normal exit or when it can catch an exception. SIGKILL, a container exit, or a host failure may prevent the cleanup from running. There is currently no `--dry-run` or `--pd-cleanup-only` entry point. After an abnormal interruption, you can use the `full_service/deployment.json` of the current run, the generated scripts, and the logs to confirm the actually allocated nodes, containers, device IDs, and ports, and then troubleshoot and clean up in a targeted manner. Do not treat the entire resource pool as resources used by the current run.
-
-If the startup or benchmark fails in the complete service phase, the summary and the report keep the exception type and cause of the main process. Stopping the benchmark, restoring the configuration, and stopping the services are each attempted independently, and any failures are appended to `full_service.cleanup_errors` and displayed item by item under "Cleanup Exceptions (Additional Information)" in `final_result.md`. If the main process succeeds but the cleanup fails, the overall status is still marked as failed, and no successful complete service phase result is output.
-
-When `enabled = true`, view **`output/pd_disagg/<run_id>/final_result.md`** directly after the run finishes, and the command prints this file path at the end. The report presents the following in a single file:
-
-- The complete process status, and the throughput, TTFT, TPOT, success rate, and per-item SLO judgment of the complete service.
-- The final concurrency, request rate, and benchmark command overrides, and the configured range, initial value, and source of the final measured value of the concurrency.
-- The finally selected P/D serving parameters, the single-side load and metrics, the theoretical ratio, and the actual instance count.
-- The actual machines, containers, physical devices, Proxy address, and complete deployment configuration (embedded JSON that you can check and extract directly).
-
-The resource statistics show the total device count of the device pool, the `total_devices` budget, the allocated device count, the remaining devices within the budget, and the idle devices in the pool. The device pool may be larger than the budget. For example, if the pool has 32 devices, the budget is 24 devices, and 24 devices are actually allocated, the remaining devices within the budget are 0 and the idle devices in the pool are 8. The total is calculated from the device pool before allocation and does not include devices of the Proxy role. When an old deployment record does not save the pool total, the report shows unknown and does not infer the pool total from the allocated devices.
-
-The current version does not collect the device model of the single-side search and deployment nodes, and does not automatically associate the host identifier of the control host with that of `cluster.hosts`. Therefore, the report does not guarantee hardware consistency. The single-side search runs on the devices configured on the control host. Before you use the parameters on deployment machines with a different model, memory capacity, or bandwidth, verify their applicability separately. You cannot determine the cause of the parameter mismatch solely from the complete service SLO result.
-
-`final_result.md` is used to check the results in the deployment environment. It retains the original information and is not automatically anonymized. Machine addresses, container identifiers, model and output paths, startup parameters, and environment configurations may appear in the deployment table, the embedded JSON, the benchmark configuration, the error messages, and the traceability paths. Before you share the report externally to an Issue, a PR comment, or a group chat, check the entire report and anonymize it. Handle the original `deployment.json` and the generated startup scripts in the same way.
-
-If the process fails midway, the same report records the failed phase, the error, and the saved phase results, and does not mark missing metrics as meeting the target. `status="completed"` indicates that the process is complete, while `full_service.slo_met` separately indicates whether all performance targets are met.
-
-The existing `pd_disagg_summary.json`, `full_service/deployment.json`, the `phase_result.json` of each phase, and the CSV files are retained for traceability, and you do not need to open them one by one for routine viewing of the final results. This report is not generated when `enabled = false` or the complete service is not configured, and the status, files, and viewing method of the step-by-step mode remain unchanged. The complete service stops automatically after it finishes.
-
-<a id="step-1-confirming-the-example-configuration-and-preparing-the-environment"></a>
-
-<a id="1-confirming-the-example-configuration-and-preparing-the-environment"></a>
-
-## 2 Confirming the Example Configuration and Preparing the Environment
-
-This example uses the following model, serving parameters, and benchmark load:
-
-| Item | Value Used in This Example |
-|---|---|
-| Model weight directory | `/dl/weight/DeepSeek-V4-Flash-w8a8-mtp` |
-| Externally served model name/search port | `dsv4`/8900 |
-| Parallel strategy of a single instance | DP=1, TP=8, with EP enabled. Both P and D use this strategy. |
-| Fixed serving parameters | Ascend quantization, MTP 3 tokens, maximum model length 196608, memory utilization 0.9, and block size 128. For the graph compilation and `additional-config` settings, see `others` in the search template. |
-| P serving parameters | `MAX_NUM_BATCHED_TOKENS`: 8192 to 65536, initial value 8192. `MAX_NUM_SEQS`: 24 or 32, initial value 32. |
-| D serving parameters | `MAX_NUM_BATCHED_TOKENS`: 4096 or 8192, initial value 8192. `MAX_NUM_SEQS`: 32 to 512, initial value 64. |
-| Concurrency candidates | 20, 24, 28, and 32 for both P and D, initial value 24 |
-| Number of test requests | Concurrency × 4, that is, 80, 96, 112, and 128, initial value 96 |
-| Request rate | `REQUESTRATE=0`, with no limit on the sending rate |
-| Dataset | `gsm8k_gen_0_shot_cot_str_perf` |
-| Search scale | `n_particles=10` and `iters=4`, run separately for P and D |
-| Latency targets | Time to first token (TTFT) of P: 3 seconds. Time per output token (TPOT) of D: 0.05 seconds (50 milliseconds). |
-
-**196608 is the maximum model length allowed by the service, not the input length of each GSM8K request.** This example uses the real GSM8K dataset.
-
-This document uses **24 devices, with 8 devices for each P/D instance**, to demonstrate the instance ratio. Replace 24 with the total number of devices that are actually available.
-
-<a id="11-preparing-the-vllm-deployment-environment"></a>
-
-### 2.1 Preparing the vLLM Deployment Environment
-
-Perform the operations on a **Linux server or in a vLLM-Ascend container** that supports DSv4, and prepare the Ascend driver, CANN, vLLM-Ascend, and the model weights. First check the following:
-
-```bash
-npu-smi info
-python3 --version
-command -v vllm
-vllm serve --help
-```
-
-The output should show the NPU devices, the Python version, and the vLLM help information. The `python3` used to install AISBench in the following steps must be Python 3.10 to 3.12. If vLLM is installed in a separate virtual environment, enter that deployment environment first. Do not enter the `.venv` of msmodeling.
-
-This example includes quantization, MTP, and graph compilation settings. Therefore, vLLM-Ascend in the deployment environment must support these features and the startup parameters in the template.
-
-<a id="12-installing-aisbench"></a>
-
-### 2.2 Installing AISBench
-
-Run `ais_bench --help` in the preceding deployment environment. If the help information is displayed, proceed directly to 1.3. If AISBench is not installed yet, create a separate environment for AISBench to avoid changing the dependencies of vLLM:
-
-```bash
-mkdir -p ~/optix-workspace
-python3 -m venv ~/optix-workspace/aisbench-env
-cd ~/optix-workspace
-git clone https://github.com/AISBench/benchmark.git
-cd benchmark
-~/optix-workspace/aisbench-env/bin/python -m pip install -e . --use-pep517
-~/optix-workspace/aisbench-env/bin/python -m pip install -r requirements/api.txt -r requirements/extra.txt
-export PATH="$HOME/optix-workspace/aisbench-env/bin:$PATH"
-ais_bench --help
-```
-
-After the source installation, keep the `benchmark` directory, because you need to modify the model and dataset configurations in it in Step 3.
-
-<a id="13-installing-optix"></a>
-
-### 2.3 Installing OptiX
-
-OptiX is installed together with msmodeling and uses the `.venv` of the repository. Keep it separate from the preceding vLLM and AISBench deployment environments to prevent the dependency versions from affecting each other.
-
-If `uv` is not installed yet, install it first:
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-uv --version
-```
-
-If the msmodeling repository is not available yet, run:
-
-```bash
-mkdir -p ~/optix-workspace
-cd ~/optix-workspace
-git clone https://gitcode.com/Ascend/msmodeling.git
-cd msmodeling
-```
-
-If the repository already exists, go directly to its root directory. Install and verify OptiX in that directory:
-
-```bash
-uv sync --python 3.12
-uv run msmodeling optix --help
-```
-
-`uv sync` creates the `.venv` in the repository and installs OptiX. After the OptiX help information is displayed, continue with the following deployment command check. **Do not install vLLM and AISBench into this `.venv`.**
-
-<a id="14-confirming-that-optix-can-find-the-deployment-commands"></a>
-
-### 2.4 Confirming That OptiX Can Find the Deployment Commands
-
-When OptiX starts services and runs benchmarks, it strips the `.venv` of msmodeling from the environment and then looks for `vllm` and `ais_bench`. Therefore, succeeding with `--help` in the current shell alone is not sufficient.
-
-If the two commands are located in the system PATH, for example in `/usr/local/bin/`, no additional setting is required. If they are installed in a separate environment, for example in `/opt/vllm-env/bin/`, replace the directory in the following example with the root directory of the actual deployment environment, and then run:
-
-```bash
-export OPTIX_DEPLOY_PATH=/opt/vllm-env
-export PATH="$OPTIX_DEPLOY_PATH/bin:$PATH"
-```
-
-For `OPTIX_DEPLOY_PATH`, enter `/opt/vllm-env`, not the path that ends with `bin`. The second line also enables the current shell to find vLLM. If AISBench is installed separately as described in 1.2, keep its `bin/` in PATH as well, because OptiX continues to look for `ais_bench` in PATH. Continue to use the current terminal for the following operations. If you open a new terminal, set these environment variables again.
-
-Return to the root directory of the msmodeling repository and perform the check in the same way that OptiX actually looks for the commands. This step only checks the command paths and does not start a service:
-
-```bash
-uv run python - <<'PY'
-from optix.deploy_env import resolve_deploy_context, validate_deploy_stack
-ctx, env = resolve_deploy_context()
-validate_deploy_stack(engine="vllm", benchmark="ais_bench", env=env, ctx=ctx)
-PY
-```
-
-The log should show the paths of `deployment command vllm` and `deployment command ais_bench` respectively, and both should be outside the `.venv` of msmodeling. If `Deployment command not found` is reported, check whether the corresponding commands are installed in the deployment environment and whether `OPTIX_DEPLOY_PATH` is set correctly.
-
-Run the following OptiX commands in the repository root directory. Place the Python configuration of AISBench in the **AISBench package directory in the deployment environment**. For a source installation, this is the corresponding configuration directory in the `benchmark` repository that you kept.
-
-<a id="step-2-preparing-the-aisbench-configurations-for-p-and-d"></a>
-
-<a id="2-preparing-the-aisbench-configurations-for-p-and-d"></a>
-
-## 3 Preparing the AISBench Configurations for P and D
-
-<a id="21-copying-the-model-configuration-provided-by-aisbench"></a>
-
-### 3.1 Copying the Model Configuration Provided by AISBench
-
-First run the following in the deployment environment:
-
-```bash
-ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf --search
-```
-
-The output shows the actual paths of the model and dataset Python configurations. Enter the directory that contains `vllm_api_stream_chat.py` and make three copies:
+Enter the directory that contains `vllm_api_stream_chat.py` in the output. When you install in the Python 3.10 environment described in the environment preparation, this directory is usually `/opt/aisbench-venv/lib/python3.10/site-packages/ais_bench/benchmark/configs/models/vllm_api/`. Make two copies:
 
 ```bash
 cp vllm_api_stream_chat.py optix_dsv4_prefill.py
 cp vllm_api_stream_chat.py optix_dsv4_decode.py
-cp vllm_api_stream_chat.py optix_dsv4_proxy.py
 ```
 
-The three files are used for P, D, and the final Proxy benchmark respectively. Use the API type defined in the copied files, and modify the service address and the benchmark load separately as follows.
+Change `optix_dsv4_prefill.py` to the following example, and modify the model path and the served model name according to your environment:
 
-<a id="22-modifying-the-fields-in-the-new-files"></a>
+```python
+from ais_bench.benchmark.models import VLLMCustomAPIChat
 
-### 3.2 Modifying the Fields in the New Files
+models = [
+    dict(
+        attr="service",
+        type=VLLMCustomAPIChat,
+        abbr="optix-dsv4-prefill",
+        path="/mnt/share/weights/DeepSeek-V4-Flash-w8a8-mtp",  # Model directory
+        model="dsv4",  # Served model name
+        stream=True,
+        host_ip="127.0.0.1",
+        host_port=8900,
+        url="",
+        max_out_len=1,
+        batch_size=24,
+        request_rate=0,
+        trust_remote_code=False,
+    )
+]
+```
 
-Open the new files and modify the following fields in the model configuration in the `models` list. `model` is the **externally served model name**, while `path` is the **tokenizer/model directory**. The two are different.
+`optix_dsv4_decode.py` uses the same content. Change `abbr` to `optix-dsv4-decode` and change `max_out_len` to 256 or the actual output length. The `path` and `model` of the two files must be consistent with the configurations in section 3. The complete service benchmark reuses the D configuration, and the tool binds the actual Proxy address.
 
-| Field | `optix_dsv4_prefill.py` | `optix_dsv4_decode.py` | `optix_dsv4_proxy.py` |
-|---|---|---|---|
-| abbr | `optix-dsv4-prefill` | `optix-dsv4-decode` | `optix-dsv4-proxy` |
-| path | `/dl/weight/DeepSeek-V4-Flash-w8a8-mtp` | The same as in `optix_dsv4_prefill.py` | The same model directory that the benchmark machine can read |
-| model | `dsv4` | `dsv4` | The externally served model name of the Proxy, which is `dsv4` in this example |
-| host_ip | `127.0.0.1` | `127.0.0.1` | The actual Proxy address |
-| host_port | 8900 | 8900 | The actual Proxy port |
-| max_out_len | **Change it to 1**. | Set the output length according to the target of this benchmark. | Keep it consistent with the D configuration. |
-| batch_size | 24 | 24 | 24 |
-| request_rate | 0 | 0 | 0 |
-
-Write `batch_size` and `request_rate` as direct assignments such as `batch_size=24,` and `request_rate=0,`, and keep the trailing comma. OptiX updates them according to the `CONCURRENCY` and `REQUESTRATE` of the current candidate. If `url` in the file is not empty, update it to the corresponding endpoint as well. For the other fields, use the values in the copied files. For details, see the [official AISBench model configuration example](https://github.com/AISBench/benchmark/blob/master/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py).
-
-**The two benchmark rounds of D must use identical input requests.** Keep the dataset, the order, and the number of requests consistent. If random sampling is used, fix the request set first. The `--seed` of the service cannot replace this step. D and the Proxy use the same output length and sampling parameters, which you set according to the target of the current benchmark.
-
-The `path` in the GSM8K dataset Python configuration should point to an available data directory, and you should verify it when you use the dataset for the first time. For details, see the [official AISBench GSM8K configuration](https://github.com/AISBench/benchmark/blob/master/ais_bench/benchmark/configs/datasets/gsm8k/gsm8k_gen_0_shot_cot_str_perf.py).
-
-Finally, check whether the new short names can be resolved:
+Confirm that the GSM8K dataset configuration points to data available in the benchmark environment. For details, see the [AISBench GSM8K configuration](https://github.com/AISBench/benchmark/blob/master/ais_bench/benchmark/configs/datasets/gsm8k/gsm8k_gen_0_shot_cot_str_perf.py). The warm-up and the benchmark of D must use the same inputs and order.
 
 ```bash
 ais_bench --models optix_dsv4_prefill --datasets gsm8k_gen_0_shot_cot_str_perf --search
 ais_bench --models optix_dsv4_decode --datasets gsm8k_gen_0_shot_cot_str_perf --search
-ais_bench --models optix_dsv4_proxy --datasets gsm8k_gen_0_shot_cot_str_perf --search
 ```
 
-For `--models`, enter the short name of the file, that is, the file name without `.py`. Do not enter an absolute path. `--search` only checks whether the configurations can be found. Before the formal search, you should also confirm that these configurations can send requests normally.
+Continue after both commands can find the corresponding configurations.
 
-<a id="step-3-copying-the-pd-disaggregation-template-and-running-the-search"></a>
+<a id="3-filling-in-the-complete-process-configuration-for-four-machines"></a>
+<a id="running-the-complete-process-with-one-command"></a>
 
-<a id="3-copying-the-pd-disaggregation-template-and-running-the-search"></a>
+## 3 Filling In the Complete Process Configuration for Four Machines
 
-## 4 Copying the PD Disaggregation Template and Running the Search
+Return to the root directory of the msmodeling repository in the container on node A, and create `pd_full.toml`:
 
 ```bash
-cp docs/zh/use_cases/examples/optix_pd_disaggregation/search.toml ./pd_search.toml
+cd /workspace/msmodeling
+nano pd_full.toml
 ```
 
-The template already contains the model, the main startup parameters, and the complete search fields of P and D for this example. Check the following items in particular:
+Copy the following complete example into the file, and fill in the following items:
 
-| Configuration Item | What to Check |
-|---|---|
-| `[pd_disagg.prefill.simulator_command_overrides]` | The model path, `served_model_name="dsv4"`, and `port="8900"` of P are consistent with the P configuration of AISBench. |
-| `[pd_disagg.decode.simulator_command_overrides]` | The model path, model name, and port of D are consistent with the D configuration of AISBench. |
-| `[pd_disagg] total_devices` | Change the example value 24 to the total number of devices available for the final deployment. |
-| The two `devices_per_instance` entries in `[pd_disagg]` | Both P and D use 8 devices in this example, which corresponds to TP=8 in the template. |
-| `[pd_disagg.prefill.benchmark_command_overrides] models` | P uses `optix_dsv4_prefill` created in Step 3. |
-| `[pd_disagg.decode.benchmark_command_overrides] models` | D uses `optix_dsv4_decode` instead. |
+- **Machines and network**: The SSH addresses, accounts, and ports of the four machines, and the communication IP addresses, NICs, container names, and device IDs.
+- **Model and benchmark**: The three model paths, the served model name, and the AISBench configuration short names of P and D. Keep them consistent with section 2.
+- **Targets and budget**: Fill in the latency targets, the load ranges, and the search scale of P, D, and the complete service according to your service requirements.
 
-**The serving startup parameters and benchmark configurations of P and D are already written in their respective phases.** To modify P, change the configuration under `pd_disagg.prefill`. To modify D, change the configuration under `pd_disagg.decode`. The `[vllm.command]` and `[ais_bench.command]` at the beginning of the file are used for plugin initialization. Keep them consistent with the model, address, and short name of P.
+Search for `[Must Change]`, `[Change as Needed]`, `[Change per Target]`, and `[Change per Budget]` to locate these positions. The quantization, multi-token prediction (MTP), parallel strategy, and startup parameters in the example must be adapted to the actual model and deployment stack.
 
-**The `target_field` of each phase is a complete list and does not automatically merge the common search fields.** The template already writes the complete `MAX_NUM_BATCHED_TOKENS`, `MAX_NUM_SEQS`, `CONCURRENCY`, `NUM_PROMPTS`, and `REQUESTRATE` under P and D respectively.
+In this example, each P/D instance uses 8 devices, and all devices of the four machines total 64. `role = "auto"` lets the tool allocate P/D resources according to the measured processing capability. `enabled = true` enables the complete process.
 
-Use one `[[pd_disagg.<phase>.target_field]]` block for each parameter. `min` and `max` are the lower and upper limits of the search, `dtype_param` gives the enumeration candidates or the linkage rule, and `value` is the initial value. The two serving parameters use `config_position="run"`, and the benchmark parameters use `env`. `NUM_PROMPTS` is calculated as concurrency × 4 through `times`. When you add a parameter, append a block in the same format under the corresponding phase and keep the other existing fields.
+<details>
+<summary>Configuration Constraints and Advanced Options</summary>
 
-The template already distinguishes the two phases. P outputs 1 token and is scored by TTFT. D enables prefix caching and runs two consecutive rounds, where the first round is the warm-up and the second round is scored by TPOT. `top_k=0` skips the candidate fine-tuning, but the optimal result is still verified and the ratio is still recommended.
+`pd_disagg.full_service.enabled` defaults to `false`, which searches only the P/D parameters and recommends the ratio. When you set it to `true`, the process continues to deploy the complete service and fine-tune the load. For details, see the [complete process configuration template](../use_cases/examples/optix_pd_disaggregation/full_pipeline.toml). The template uses 24 devices as an example. Adjust it according to the actual resources.
 
-If the model or engine does not support prefix caching in the D single-side scenario, disable the single-side cache. After you disable it, the D single-side throughput includes the Prefill cost. The cache setting of the corresponding role in the complete PD service is filled in independently according to the actual deployment requirements and can be distinguished from the single side through `full_service.decode_others`. The single-side capacity is used to estimate the ratio, and whether the target is finally met is confirmed by the actual complete service measurement. When you use AISBench `stable_stage`, the number of requests must be greater than the concurrency, and you must provide enough subsequent requests to avoid a short test without a valid steady-state interval.
+- When the device pool uses `role="auto"`, it is automatically divided into P and D according to the recommended instance count. You can use `prefill` and `decode` to restrict the device roles, and you must reserve enough devices for each. Leaving devices unused is supported and controlled by `use_full_device`. This process requires a flat `vllm_pd.nodes` and does not accept the old manual group layout.
+- The P/D serving parameters and their respective fixed startup parameters are automatically passed to the deployment plugin. The TP×DP of both sides must match the respective device count per instance. The current plugin requires PP=1, and DP>1 applies to MoE models.
+- `full_service.target_field` configures only `CONCURRENCY`, `REQUESTRATE`, and the optional `NUM_PROMPTS`, and the first two must be present. The final phase fixes the ratio and the serving parameters, reuses the same set of service fine-tuning load, and does not run PSO again.
+- vLLM parameters that apply only to real PD nodes can be placed in `full_service.prefill_additional_config`/`decode_additional_config` and are merged into the `--additional-config` of the corresponding role, for example `decode_additional_config = { recompute_scheduler_enable = true }`. The single-side search does not enable them, and the searched parameters still take priority.
+- The final phase configures the end-to-end TTFT/TPOT targets and the benchmark load separately and uses the complete output length. It supports `vllm_benchmark` and `ais_bench`, and the tool automatically binds the Proxy address. AISBench can reuse the D model configuration, which requires a single explicit model and a literal address, and restores that configuration file when it finishes.
+- SSH, the model, vLLM, CANN, the KV Connector, and the Proxy scripts must be ready before execution, and the deployment plugin handles service startup and shutdown and health checks. All resources should be dedicated to this test. The single-side search still runs in sequence on the devices configured on the control host.
 
-The `others` of the two phases keep the model startup parameters, and the two batch parameters are generated from their respective search fields. `others` **replaces the entire startup parameter string**. Therefore, when you modify it, keep the complete parameters required by that phase.
-
-The search requires a group of 8 available devices, and P and D run in sequence. `total_devices` only participates in the final ratio calculation and does not allocate specific device IDs. If you need to limit the Ascend device IDs, add the following at the end of the file:
+</details>
 
 ```toml
-[vllm.env]
-ASCEND_RT_VISIBLE_DEVICES = "0,1,2,3,4,5,6,7"
+# DSv4 + vLLM + AISBench: one-command complete PD disaggregation search template
+# Companion guide: ../../../quick_start/optix_pso_pd_disaggregation.md
+n_particles = 10 # [Change per Budget] Number of seeds
+iters = 4 # [Change per Budget] Number of iterations
+optimizer_strategy = "pso"
+output = "./result/pd_dsv4"
+skip_pso = false
+manage_simulator_lifecycle = true
+use_request_rate_calibration = false
+
+# Plugin initialization configuration. The actual P/D benchmark configurations are written in the following phases respectively.
+[ais_bench.command]
+models = "optix_dsv4_prefill"
+mode = "perf"
+
+# Service information required for plugin initialization. The actual P/D startup configurations are written in the following phases respectively.
+[vllm.command]
+host = "127.0.0.1"
+port = "8900"
+model = "/mnt/share/weights/DeepSeek-V4-Flash-w8a8-mtp" # [Change as Needed] Keep the three model paths consistent
+served_model_name = "dsv4" # [Change as Needed] Consistent with the model in AISBench
+
+[pd_disagg]
+total_devices = 64 # [Change as Needed] All devices of the four A3 machines, 64 device nodes in total
+prefill_devices_per_instance = 8
+decode_devices_per_instance = 8
+top_k = 0 # No candidate fine-tuning. The optimal result is still verified and the instance ratio is still calculated
+use_full_device = true
+
+# Prefill: Disable prefix caching, output 1 token in the benchmark, and focus on TTFT
+[pd_disagg.prefill]
+benchmark_policy = "ais_bench"
+ttft_slo = 3 # [Change per Target] Single-side TTFT of P in seconds
+ttft_penalty = 1
+tpot_penalty = 0
+benchmark_run_count = 1
+
+[[pd_disagg.prefill.target_field]]
+name = "MAX_NUM_BATCHED_TOKENS"
+config_position = "run"
+min = 8192
+max = 65536
+dtype = "int"
+value = 8192
+
+[[pd_disagg.prefill.target_field]]
+name = "MAX_NUM_SEQS"
+config_position = "run"
+dtype = "enum"
+value = 32
+dtype_param = [24, 32]
+
+[[pd_disagg.prefill.target_field]]
+name = "CONCURRENCY"
+config_position = "env"
+min = 20
+max = 32
+dtype = "enum"
+dtype_param = [20, 24, 28, 32]
+value = 24
+
+[[pd_disagg.prefill.target_field]]
+name = "NUM_PROMPTS"
+config_position = "env"
+dtype = "times"
+dtype_param = {target_name = "CONCURRENCY", product = 4, dtype = "int"}
+value = 96
+
+[[pd_disagg.prefill.target_field]]
+name = "REQUESTRATE"
+config_position = "env"
+min = 0
+max = 0
+dtype = "float"
+value = 0
+
+[pd_disagg.prefill.simulator_command_overrides]
+host = "127.0.0.1"
+port = "8900"
+model = "/mnt/share/weights/DeepSeek-V4-Flash-w8a8-mtp" # [Change as Needed] Keep the three model paths consistent
+served_model_name = "dsv4" # [Change as Needed] Consistent with the model in AISBench
+others = "--data-parallel-size 1 --tensor-parallel-size 8 --quantization ascend --seed 1024 --enable-expert-parallel --max-model-len 196608 --async-scheduling --trust-remote-code --no-enable-prefix-caching --speculative-config '{\"num_speculative_tokens\":3,\"method\":\"mtp\",\"enforce_eager\":true}' --gpu-memory-utilization 0.9 --compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}' --block-size 128 --additional-config '{\"ascend_compilation_config\":{\"enable_npugraph_ex\":true, \"enable_static_kernel\":false},\"enable_dsa_cp\":true,\"multistream_overlap_shared_expert\":true}'"
+
+[pd_disagg.prefill.benchmark_command_overrides]
+models = "optix_dsv4_prefill"
+mode = "perf"
+others = "--datasets gsm8k_gen_0_shot_cot_str_perf --num-prompts $NUM_PROMPTS"
+
+# Decode: Enable prefix caching, run two consecutive benchmark rounds, and focus on TPOT
+[pd_disagg.decode]
+benchmark_policy = "ais_bench"
+benchmark_run_count = 2
+tpot_slo = 0.05 # [Change per Target] TPOT in seconds
+ttft_penalty = 0
+tpot_penalty = 1
+
+[[pd_disagg.decode.target_field]]
+name = "MAX_NUM_BATCHED_TOKENS"
+config_position = "run"
+dtype = "enum"
+dtype_param = [4096, 8192]
+value = 8192
+
+[[pd_disagg.decode.target_field]]
+name = "MAX_NUM_SEQS"
+config_position = "run"
+min = 32
+max = 512
+dtype = "int"
+value = 64
+
+[[pd_disagg.decode.target_field]]
+name = "CONCURRENCY"
+config_position = "env"
+min = 20
+max = 32
+dtype = "enum"
+dtype_param = [20, 24, 28, 32]
+value = 24
+
+[[pd_disagg.decode.target_field]]
+name = "NUM_PROMPTS"
+config_position = "env"
+dtype = "times"
+dtype_param = {target_name = "CONCURRENCY", product = 4, dtype = "int"}
+value = 96
+
+[[pd_disagg.decode.target_field]]
+name = "REQUESTRATE"
+config_position = "env"
+min = 0
+max = 0
+dtype = "float"
+value = 0
+
+[pd_disagg.decode.simulator_command_overrides]
+host = "127.0.0.1"
+port = "8900"
+model = "/mnt/share/weights/DeepSeek-V4-Flash-w8a8-mtp" # [Change as Needed] Keep the three model paths consistent
+served_model_name = "dsv4" # [Change as Needed] Consistent with the model in AISBench
+others = "--data-parallel-size 1 --tensor-parallel-size 8 --quantization ascend --seed 1024 --enable-expert-parallel --max-model-len 196608 --async-scheduling --trust-remote-code --enable-prefix-caching --speculative-config '{\"num_speculative_tokens\":3,\"method\":\"mtp\",\"enforce_eager\":true}' --gpu-memory-utilization 0.9 --compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}' --block-size 128 --additional-config '{\"ascend_compilation_config\":{\"enable_npugraph_ex\":true, \"enable_static_kernel\":false},\"enable_dsa_cp\":true,\"multistream_overlap_shared_expert\":true}'"
+
+[pd_disagg.decode.benchmark_command_overrides]
+models = "optix_dsv4_decode"
+mode = "perf"
+others = "--datasets gsm8k_gen_0_shot_cot_str_perf --num-prompts $NUM_PROMPTS --summarizer stable_stage"
+
+# Automatic complete pipeline: Deploy the cluster in the same run and fine-tune the benchmark load through the Proxy
+# Modify the following hosts, device IDs, and communication NICs according to your environment. The auto role allows automatic allocation according to the recommended ratio
+[pd_disagg.full_service]
+benchmark_policy = "ais_bench"
+ttft_slo = 3.0 # [Change per Target] Complete service TTFT in seconds
+tpot_slo = 0.05 # [Change per Target] TPOT in seconds
+enabled = true
+decode_others = "--data-parallel-size 1 --tensor-parallel-size 8 --quantization ascend --seed 1024 --enable-expert-parallel --max-model-len 196608 --async-scheduling --trust-remote-code --enable-prefix-caching --speculative-config '{\"num_speculative_tokens\":3,\"method\":\"mtp\",\"enforce_eager\":true}' --gpu-memory-utilization 0.9 --compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}' --block-size 128 --additional-config '{\"ascend_compilation_config\":{\"enable_npugraph_ex\":true, \"enable_static_kernel\":false},\"enable_dsa_cp\":true,\"multistream_overlap_shared_expert\":true}'"
+
+[pd_disagg.full_service.benchmark_command_overrides]
+models = "optix_dsv4_decode"
+mode = "perf"
+others = "--datasets gsm8k_gen_0_shot_cot_str_perf --num-prompts $NUM_PROMPTS"
+
+[[pd_disagg.full_service.target_field]]
+name = "CONCURRENCY"
+config_position = "env"
+dtype = "int"
+min = 4
+max = 128
+value = 24
+
+[[pd_disagg.full_service.target_field]]
+name = "NUM_PROMPTS"
+config_position = "env"
+dtype = "times"
+dtype_param = { target_name = "CONCURRENCY", product = 4, dtype = "int" }
+min = 16
+max = 512
+value = 96
+
+[[pd_disagg.full_service.target_field]]
+name = "REQUESTRATE"
+config_position = "env"
+dtype = "float"
+min = 0
+max = 1000
+value = 0
+
+[vllm_pd]
+# The control host must be able to SSH to each host without a password. In container scenarios, fill in the docker_container_id of each host
+
+[vllm_pd.proxy]
+hosts = "pd-a"
+service_port = 8000
+
+[[cluster.hosts]]
+id = "pd-a"  # Node identifier, which corresponds to hosts in the following node configurations
+ssh_ip = "192.0.2.10"  # [Must Change] SSH address of the host
+ssh_port = 22  # [Change as Needed] SSH port
+ssh_user = "worker"  # [Must Change] SSH account
+docker_container_id = "optix-pd"  # [Change as Needed] Container name on the host
+service_ip = "192.0.2.10"  # [Must Change] Communication IP address of this node
+network_interface = "eth0"  # [Must Change] Communication NIC of this node
+
+[[cluster.hosts]]
+id = "pd-b"  # Node identifier, which corresponds to hosts in the following node configurations
+ssh_ip = "192.0.2.11"  # [Must Change] SSH address of the host
+ssh_port = 22  # [Change as Needed] SSH port
+ssh_user = "worker"  # [Must Change] SSH account
+docker_container_id = "optix-pd"  # [Change as Needed] Container name on the host
+service_ip = "192.0.2.11"  # [Must Change] Communication IP address of this node
+network_interface = "eth0"  # [Must Change] Communication NIC of this node
+
+[[cluster.hosts]]
+id = "pd-c"  # Node identifier, which corresponds to hosts in the following node configurations
+ssh_ip = "192.0.2.12"  # [Must Change] SSH address of the host
+ssh_port = 22  # [Change as Needed] SSH port
+ssh_user = "worker"  # [Must Change] SSH account
+docker_container_id = "optix-pd"  # [Change as Needed] Container name on the host
+service_ip = "192.0.2.12"  # [Must Change] Communication IP address of this node
+network_interface = "eth0"  # [Must Change] Communication NIC of this node
+
+[[cluster.hosts]]
+id = "pd-d"  # Node identifier, which corresponds to hosts in the following node configurations
+ssh_ip = "192.0.2.13"  # [Must Change] SSH address of the host
+ssh_port = 22  # [Change as Needed] SSH port
+ssh_user = "worker"  # [Must Change] SSH account
+docker_container_id = "optix-pd"  # [Change as Needed] Container name on the host
+service_ip = "192.0.2.13"  # [Must Change] Communication IP address of this node
+network_interface = "eth0"  # [Must Change] Communication NIC of this node
+
+[[vllm_pd.nodes]]
+hosts = "pd-a"
+role = "auto"  # Automatically allocate P/D according to the recommended ratio
+gpu_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] # [Change as Needed] Available device IDs
+
+[[vllm_pd.nodes]]
+hosts = "pd-b"
+role = "auto"  # Automatically allocate P/D according to the recommended ratio
+gpu_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] # [Change as Needed] Available device IDs
+
+[[vllm_pd.nodes]]
+hosts = "pd-c"
+role = "auto"  # Automatically allocate P/D according to the recommended ratio
+gpu_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] # [Change as Needed] Available device IDs
+
+[[vllm_pd.nodes]]
+hosts = "pd-d"
+role = "auto"  # Automatically allocate P/D according to the recommended ratio
+gpu_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] # [Change as Needed] Available device IDs
+
 ```
 
-After you save the file, run:
+Ensure that the three `model` paths and the `path` in the two AISBench configurations are consistent. Keep `served_model_name` consistent with the `model` in AISBench. Fill in the P and D single-side latency targets and the complete service targets separately, and all of them are in seconds.
+
+## 4 Running the Complete Process
+
+Run the following in the root directory of the msmodeling repository in the container on node A:
 
 ```bash
-uv run msmodeling optix --mode pd_disagg -e vllm -b ais_bench -c ./pd_search.toml
+uv run --no-sync msmodeling optix --mode pd_disagg -e vllm -b ais_bench -c ./pd_full.toml
 ```
 
-The 10 × 4 search scale in this example is used for both phases. In addition, there is overhead for the baseline, the verification, and the D cache warm-up.
+The tool searches the P and D parameters, recommends the instance ratio, deploys the complete PD service, and fine-tunes the load through the Proxy in sequence. The search and the benchmark may take a long time.
 
-The results are stored in `result/pd_dsv4/pd_disagg/<run_id>/`. Replace `<run_id>` with the actual directory name. Open the following three files first:
+## 5 Viewing the Results
 
-| File | What to View |
+When the run finishes, open the `final_result.md` that the terminal outputs. With the `output` setting in this example, the directory is `result/pd_dsv4/pd_disagg/<run_id>/`.
+
+| What You Want to View | Location |
 |---|---|
-| pd_disagg_summary.json | Whether `status` is `service_search_completed`, and how many instances `instances.prefill` and `instances.decode` each recommend deploying |
-| prefill/phase_result.json | The parameters, actual TTFT, success rate, and request throughput of P |
-| decode/phase_result.json | The parameters, actual TPOT, success rate, and request throughput of D |
+| Final report, P/D ratio, and service parameters | `final_result.md` |
+| Deployment configuration of the complete service | `full_service/deployment.json` |
+| P and D single-side results | `prefill/phase_result.json`, `decode/phase_result.json` |
+| Measured record of each candidate | `data_storage_*.csv` in the output directory of each phase |
 
-After the search is complete, also confirm whether the TTFT of P meets 3 seconds, whether the TPOT of D meets 0.05 seconds, and whether the request success rate is 1. A completed status does not mean that the latency targets are met.
+In the report, `status` indicates whether the process is complete, and `full_service.slo_met` indicates whether the metrics of the complete service meet the targets. If a failure occurs, check the failed phase, the cause, and the corresponding logs in the report. The tool stops the service after the complete service phase ends. If you need to deploy again, reproduce the deployment with reference to the configuration in `full_service/deployment.json` and the actual deployment environment. The report also summarizes the final concurrency, the request rate, the measured metrics, the machine and device allocation, and the deployment configuration. This complete process report is not generated when the complete service is not enabled.
 
-**When the number of devices is insufficient, the theoretical ratio and the actual deployment recommendation differ.** Assume that a single P processes 30 req/s and a single D processes 10 req/s (this is only for demonstration, not a measurement of DSv4):
+<a id="6-step-by-step-search-and-faq"></a>
 
-| Comparison Item | Theoretical Balanced Solution | Recommendation with the Current Resources |
-|---|---|---|
-| Number of instances | 1P + 3D | 1P + 2D |
-| Required devices (8 devices per instance) | 32 devices | 24 devices |
-| Processing capability of both sides | P: 30 req/s, D: 30 req/s in total | P: 30 req/s, D: 20 req/s in total, and D becomes the bottleneck |
+## 6 Step-by-Step Search and FAQ
 
-`pd_ratio=1/3` in the summary indicates the theoretical ratio. `instances.prefill=1` and `instances.decode=2` indicate that you are advised to deploy **1P + 2D** with the current resources. The results keep both ratios, but the tool does not automatically generate a textual explanation such as "32 devices are theoretically required while only 24 are available".
+When you need to run the P and D searches separately, deploy the service manually, or adjust the benchmark load independently, see the [PD Disaggregation Step-by-Step Search Detailed Example](../use_cases/optix_pd_step_by_step.md).
 
-Prefer the feasible combination closest to the theoretical ratio. The actual throughput of the complete service still needs to be verified in Step 6.
+<a id="step-5-running-the-complete-pd-service-benchmark-through-the-proxy"></a>
 
-<a id="step-4-deploying-p-d-and-the-proxy-based-on-the-results"></a>
+When you need to adjust the load through the Proxy after the service is deployed, see [Complete Service Fine-Tuning in the Step-by-Step Example](../use_cases/optix_pd_step_by_step.md#4-fine-tuning-the-complete-pd-service).
 
-<a id="4-deploying-p-d-and-the-proxy-based-on-the-results"></a>
-
-## 5 Deploying P, D, and the Proxy Based on the Results
-
-Use the PD deployment solution for your current environment to configure the P/D instances, the KV cache transmission, and the Proxy. The OptiX search results provide the parameters and the numbers, while the deployment tool still starts the complete cluster.
-
-**KV cache transmission note:** The example in Step 4 uses a single instance in PD aggregation mode to simulate the P and D phases separately and does not involve KV cache transmission between P/D instances. Therefore, the search template does not include the related transmission parameters. When you manually start the complete PD service, you need to add the KV cache transmission parameters to the startup command of each P and D instance according to the current vLLM-Ascend version and the PD deployment solution, and use them together with the routing configuration of the Proxy.
-
-| Deployment Item | How to Fill It in |
-|---|---|
-| Number of P/D instances | Use `instances.prefill` and `instances.decode` from the summary. |
-| Fixed parameters of a single instance | Keep the parameters used in this search, such as TP=8, quantization, and MTP, and add the PD communication parameters required by the deployment solution. |
-| Batch parameters | Use the `MAX_NUM_BATCHED_TOKENS` and `MAX_NUM_SEQS` from the search results of P and D respectively. For the other parameters, use the startup configuration of that phase. |
-| Device IDs and ports | Assign devices and independent ports to each instance, and configure the routing in the Proxy. |
-
-For example, `MAX_NUM_BATCHED_TOKENS=16384` of P corresponds to `--max-num-batched-tokens 16384`, and `MAX_NUM_SEQS=64` of D corresponds to `--max-num-seqs 64`. `CONCURRENCY`, `NUM_PROMPTS`, and `REQUESTRATE` are used for benchmarks and are not added to the vLLM startup command. The concurrency of the complete service still needs to be verified through the Proxy in Step 6.
-
-If the recommendation is `1P + 2D`, you can assign devices 0 to 7 to P1, devices 8 to 15 to D1, and devices 16 to 23 to D2. This device ID assignment is only for demonstration.
-
-Complete one normal inference through the Proxy before you continue with the benchmark. For example, if the externally served model name of the Proxy is still `dsv4`, you can replace the following example address and verify it:
-
-```bash
-curl http://192.0.2.10:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"dsv4","messages":[{"role":"user","content":"Hello"}],"max_tokens":16}'
-```
-
-<a id="step-5-benchmarking-the-complete-pd-service-through-the-proxy"></a>
-
-<a id="5-benchmarking-the-complete-pd-service-through-the-proxy"></a>
-
-## 6 Benchmarking the Complete PD Service Through the Proxy
-
-Even if you reuse a deployed service, this step still checks whether `vllm` and `ais_bench` are available at startup. Therefore, you need to complete the deployment command check in Step 2 first.
-
-Open `optix_dsv4_proxy.py` created in Step 3, change `host_ip` and `host_port` to the IP address and port of the Proxy, and enter the model name that the Proxy provides externally in `model` (`dsv4` in this example). If `url` in the file is not empty, update it to the actual API address of the Proxy as well.
-
-For `path`, enter the same model/tokenizer directory that the benchmark machine can read. Keep `max_out_len` and the sampling parameters consistent with the D configuration in Step 3.
-
-**The benchmark address of AISBench is determined by this Python file. Modifying `[vllm.command] host/port` in the TOML file does not automatically synchronize the change to AISBench.**
-
-Then copy the configuration and run:
-
-```bash
-cp docs/zh/use_cases/examples/optix_pd_disaggregation/fine_tune.toml ./pd_fine_tune.toml
-uv run msmodeling optix --mode standard -e vllm -b ais_bench -c ./pd_fine_tune.toml
-```
-
-This step uses the deployed service, skips PSO, and starts fine-tuning from a concurrency of 24 and 96 requests. The request rate is fixed at 0, that is, **no limit on the sending rate**. In this step, `CONCURRENCY.dtype` is `int`, and the concurrency is adjusted within the integer range of 20 to 32 for at most 10 fine-tuning rounds. Step 4, by contrast, uses the concurrency candidates 20, 24, 28, and 32. In both steps, the number of requests changes with the concurrency by a factor of 4. This step checks TTFT and TPOT, and does not search a limited request rate.
-
-View the measured rows (`real_evaluation=true`) in `result/pd_dsv4_fine_tune/store/data_storage_*.csv`:
-
-| Column Name | How to Judge It in This Example |
-|---|---|
-| success_rate | Equal to 1 |
-| time_to_first_token(s) | No more than 3 seconds |
-| time_per_output_token(s) | No more than 0.05 seconds |
-| throughput(requests/s) | Among the measured rows that meet both the success rate and the latency targets, select the row with the higher throughput |
-| CONCURRENCY, NUM_PROMPTS | Record the concurrency and the number of requests corresponding to this row |
-
-If the targets are still not met when the concurrency drops to 20, no suitable load has been found in the current range. You can expand the concurrency range or configure a limited request rate instead. For details, see the [detailed description of PD disaggregation search](../use_cases/optix_pd_step_by_step.md).
-
-<a id="faq"></a>
-
-<a id="6-faq"></a>
-
-## 7 FAQ
+When you search the P/D parameters separately on heterogeneous devices, or use the multi-node PD aggregation plugin to measure service units and manually calculate the ratio, see [Searching P/D Parameters Separately and Calculating the Deployment Ratio](optix_pso_pd_ratio_separate_search.md).
 
 | Symptom | Check First |
 |---|---|
-| The deployment commands cannot be found, or they resolve to the msmodeling virtual environment | Confirm as described in Step 2 that the commands are installed outside the `.venv` of msmodeling. For a separate environment, set `OPTIX_DEPLOY_PATH` to the root directory of the environment that contains `bin/`, and then run the check command in 2.4. |
-| A new model short name cannot be found | Check whether the file is in a model configuration directory that AISBench can search and whether the file name is unique. Run `--search` first. |
-| The request is sent to an old address, or the model name is incorrect | Check `host_ip`, `host_port`, `model`, and any non-empty `url` in the model Python file. |
-| The modified serving parameters do not take effect | Check whether the search field of the corresponding phase is `config_position="run"`, and check the actual startup command in the log. |
-| The warm-up of D has no effect | Confirm that prefix caching is enabled, that the two rounds use the same inputs, order, and number of requests, and that the cache capacity is sufficient. |
-| The steady-state statistics of D fail or no valid data is available | Check the AISBench version and the test duration. 80 to 128 requests do not guarantee a sufficient steady-state window. If necessary, increase `NUM_PROMPTS.dtype_param.product` of D and verify again. |
-| `instances` is empty | Check `allocation_warning`, and check whether the total number of devices can be combined from 8 devices per instance. If devices may be left unused, you can set `use_full_device=false`. |
+| SSH or container access fails | Whether the container on node A can connect to each host without a password, whether the account has Docker permissions, and whether the container name is correct |
+| The deployment command cannot be found | Verify the paths of vLLM and AISBench as described in the environment preparation. Restore the environment variables after you re-enter the container. |
+| AISBench cannot find the model configuration | Check the configuration file directory and the short name, and run `ais_bench --search` again. |
+| Configuration validation or resource allocation fails | Check the IP addresses, containers, NICs, device IDs, `total_devices`, and the device count per instance. |
+| The Proxy or P/D fails to start | Check the Proxy scripts, ports, KV Connector, and communication environment, and view the report and deployment logs. |
