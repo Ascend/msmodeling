@@ -1135,6 +1135,22 @@ def enable_simulate(scheduler):
         yield False
 
 
+def _agent_stop_exit_code(status: str) -> int:
+    """Map an agent stop status to the CLI exit code.
+
+    0: completed / converged / stopped_no_next_candidate (normal stop).
+    3: incomplete — executed rounds succeeded but coverage gates are unmet;
+       the per-round skill workflow continues with the next candidate on this
+       code (see optix-assistant execution-validation.md).
+    1: failed — the executed round itself had no successful trials.
+    """
+    if status == "incomplete":
+        return 3
+    if status == "failed":
+        return 1
+    return 0
+
+
 def _run_optimizer(run_id: str | None = None) -> None:
     from ..config.config import Settings, get_settings, register_settings
     from ..optimizer.experience_fine_tunning import FineTune
@@ -1413,7 +1429,10 @@ def _run_optimizer(run_id: str | None = None) -> None:
         if settings.optimizer_strategy == "agent":
             from ..optimizer.agentic import AgentOptimizer
 
-            AgentOptimizer(pso=pso, agent_config=settings.agent_optimizer).run()
+            status = AgentOptimizer(pso=pso, agent_config=settings.agent_optimizer).run()
+            exit_code = _agent_stop_exit_code(status)
+            if exit_code:
+                raise SystemExit(exit_code)
         else:
             with logger.contextualize(stage=LogStage.SEARCH.value):
                 pso.run_plugin()

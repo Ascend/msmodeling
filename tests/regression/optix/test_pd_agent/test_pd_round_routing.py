@@ -66,7 +66,9 @@ def test_pd_search_completion_includes_current_best(tmp_path, previous_best, rou
         assert strategy.call_count == 1
         assert strategy.call_args.kwargs["max_trials"] == opt.config.max_trials
         assert strategy.call_args.kwargs["time_limit_seconds"] == 60
-    logger.success.assert_called_once_with("Agent optimization complete: best_fitness={}", expected_best)
+    logger.success.assert_called_once_with(
+        "Agent optimization complete (status={}): best_fitness={}", "completed", expected_best
+    )
     logger.error.assert_not_called()
 
 
@@ -81,7 +83,7 @@ def test_failed_pd_round_is_reported_even_with_a_historical_best(tmp_path):
     ):
         strategy.return_value.run.return_value = SimpleNamespace(best_fitness=inf)
         opt._run_rounds({1}, 1, [], context)
-    logger.error.assert_called_once_with("PD Agent {} round {} failed: no successful trials", "search", 2)
+    logger.error.assert_called_once_with("Agent {} round {} failed: no successful trials", "search", 2)
     logger.success.assert_not_called()
 
 

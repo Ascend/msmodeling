@@ -72,11 +72,15 @@ benchmark 执行、候选校验、失败分类、进程清理全部由 optix 完
 3. **事件响应（三个分支通用）**：
    - **收到 trial 完成事件 / 巡检发现 completed 计数变化 → 立即汇报该 trial**
      （模板见 `./agent.md` C3）；
-   - **判定整轮结果**（退出通知、巡检发现 optix 退出、或阻塞轮询发现
-     round_done；还须确认控制进程退出、结果已完整落盘且清理已确认）：
-     - 正常退出 → 读 `results.round-N.json` 汇总（`./agent.md` C5 模板）；
-     - 非零退出/崩溃 → 读 `/tmp/optix-round-N.log` 按「失败分类」节
-       诊断（`./agent.md` C4 模板）；
+    - **判定整轮结果**（退出通知、巡检发现 optix 退出、或阻塞轮询发现
+      round_done；还须确认控制进程退出、结果已完整落盘且清理已确认）：
+      - 退出码 0 → 读 `results.round-N.json` 汇总（`./agent.md` C5 模板）；
+      - 退出码 3（INCOMPLETE：本轮已正常完成，但整体搜索未达
+        min_rounds/min_trials 覆盖门槛）→ 先校验本轮存在成功 trial、
+        `results.round-N.json` 已完整落盘且剩余轮次预算充足，满足则按第 5 条
+        时序生成下一轮候选继续寻优，**不按失败处理**；校验不满足才按失败分支诊断；
+      - 其他非零退出/崩溃 → 读 `/tmp/optix-round-N.log` 按「失败分类」节
+        诊断（`./agent.md` C4 模板）；
    - 疑似卡住 → 先查 optix 进程是否存活：进程不在且本轮未 `round_done` =
      异常退出，立即诊断；进程在但无进展才适用停滞判据（见第 4 条）。
 4. **监控细节**：以 `progress.round-N.json` 的 `status`/`stage` 为准（optix 写入，
@@ -102,6 +106,8 @@ benchmark 执行、候选校验、失败分类、进程清理全部由 optix 完
    `candidates.round-N+1.json`，文件不存在即退出（日志
    "Candidate file not found ... Stopping at round N"），不等分析侧生成下一轮
    候选。因此**逐轮重新拉起一次 `msmodeling optix` 是正常用法**，不是异常；
+   此时若整体覆盖未达标（默认 min_rounds=4 下逐轮形态的前几轮必然如此），
+   进程以退出码 3 结束（见第 3 条判定整轮结果），本轮 trial 仍有效。
    每轮启动前确保本轮 candidates 文件和 context.json 已就位，之前的成功轮已归档 context。上一进程退出前不更新 context、不预生成下一轮候选。若旧轮没有成功 trial，按 `./agent.md`「同轮失败与重试计数」修复重试或暂停；不得直接推进新轮。
 6. **清理分工**：trial 结束后的 serve 进程停止、显存释放等清理由 optix 负责；
    本流程不执行任何手工清理命令。agent 模式无 `unset_env.sh` 义务
