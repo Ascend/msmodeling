@@ -816,6 +816,68 @@ def test_check_only_skips_sensitivity_without_results(minimal_config):
     assert "灵敏度只有" not in result.stdout
 
 
+def test_preflight_benchmark_endpoint_uses_service_segment(minimal_config):
+    # benchmark 段不提供端点/模型：这些字段由 [vllm.command] 校验并覆盖。
+    text = minimal_config.read_text(encoding="utf-8")
+    text = text.replace(
+        '[ais_bench.command]\nmodels = "/datasets/ais_bench"\n',
+        '[vllm_benchmark.command]\nothers = "--random-input-len 128 --random-output-len 128"\n',
+    )
+    minimal_config.write_text("tpot_slo = 0.05\n" + text, encoding="utf-8")
+    result = run_preflight(
+        minimal_config,
+        "--check-only",
+        "--benchmark",
+        "vllm_benchmark",
+        "--run-id",
+        "run-guard",
+    )
+    assert result.returncode == 0, result.stdout
+    assert "vllm_benchmark.command.host" not in result.stdout
+
+
+def test_preflight_benchmark_endpoint_ignores_stale_benchmark_value(minimal_config):
+    # benchmark 段保留旧值但服务段缺端点：运行时会覆盖旧值，服务段校验必须失败。
+    text = minimal_config.read_text(encoding="utf-8")
+    text = text.replace('host = "127.0.0.1"\n', "")
+    text = text.replace(
+        '[ais_bench.command]\nmodels = "/datasets/ais_bench"\n',
+        '[vllm_benchmark.command]\nhost = "127.0.0.1"\nport = 8000\n',
+    )
+    minimal_config.write_text("tpot_slo = 0.05\n" + text, encoding="utf-8")
+    result = run_preflight(
+        minimal_config,
+        "--check-only",
+        "--benchmark",
+        "vllm_benchmark",
+        "--run-id",
+        "run-guard",
+    )
+    assert result.returncode == 1, result.stdout
+    assert "[vllm.command].host 未设置或为占位符" in result.stdout
+
+
+def test_preflight_benchmark_endpoint_missing_everywhere_reports_error(minimal_config):
+    # 服务段缺端点且 benchmark 段无旧值：只由服务段校验报错。
+    text = minimal_config.read_text(encoding="utf-8")
+    text = text.replace('host = "127.0.0.1"\n', "")
+    text = text.replace(
+        '[ais_bench.command]\nmodels = "/datasets/ais_bench"\n',
+        "[vllm_benchmark.command]\n",
+    )
+    minimal_config.write_text("tpot_slo = 0.05\n" + text, encoding="utf-8")
+    result = run_preflight(
+        minimal_config,
+        "--check-only",
+        "--benchmark",
+        "vllm_benchmark",
+        "--run-id",
+        "run-guard",
+    )
+    assert result.returncode == 1, result.stdout
+    assert "[vllm.command].host 未设置或为占位符" in result.stdout
+
+
 # ---------------------------------------------------------------------------
 # P2: noise_band 校验（检视 202107780 / 202107969）
 # ---------------------------------------------------------------------------

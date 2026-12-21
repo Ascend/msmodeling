@@ -219,10 +219,6 @@ def check_completeness(
             errors.append("ais_bench.command.models 未配置或为占位符 —— 需用户提供 benchmark 数据集路径")
     else:
         bench = (config.get("vllm_benchmark") or {}).get("command") or {}
-        for key in ("host", "port", "model", "served_model_name"):
-            value = str(bench.get(key) or "").strip()
-            if not value or value in _PLACEHOLDER_VALUES:
-                errors.append(f"vllm_benchmark.command.{key} 未设置或为占位符")
         io = _parse_io_from_others(str(bench.get("others") or ""))
         dataset = str(bench.get("dataset_name") or "").strip()
         dataset_path = str(bench.get("dataset_path") or "").strip()

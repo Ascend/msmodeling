@@ -28,21 +28,20 @@
 | 字段 | 说明 | 写入方式 |
 |---|---|---|
 | `model` / `served_model_name` | 与被测服务一致 | `config_preflight --set-model` / `--set-served-name` |
-| `host` / `port` | 服务地址 | `config_writer.py --config <config.toml> --set vllm_benchmark.command.host=127.0.0.1 --set vllm_benchmark.command.port=8000` |
+| `host` / `port` | 服务地址 | **不在 benchmark 段设置**：加载时由 `[vllm.command]` 自动覆盖同步，端点直接改 `[vllm.command]`（显式写 benchmark 段会被静默覆盖） |
 | **输入输出长度** | vllm bench 默认 random dataset，**必须显式给 `--random-input-len`（建议同时 `--random-output-len`）**，或配 `dataset_name`/`dataset_path` | `config_writer.py --config <config.toml> --set-others vllm_benchmark="--random-input-len <N> --random-output-len <N>"`，或 `config_preflight --set-bench <path>` |
 
 ### 推荐配置命令
 
 ```bash
 python <SKILL_ROOT>/scripts/config_writer.py --config <config.toml> \
-  --set vllm_benchmark.command.model=<model> \
-  --set vllm_benchmark.command.served_model_name=<name> \
-  --set vllm_benchmark.command.host=127.0.0.1 --set vllm_benchmark.command.port=8000 \
   --set vllm_benchmark.command.dataset_name=random --set vllm_benchmark.command.num_prompts=500 \
   --set-others vllm_benchmark="--random-input-len 128 --random-output-len 256"
 ```
 
 `--set-others` 整体覆盖 `[vllm_benchmark.command].others`，支持 `$VAR` 占位符（与 `[vllm.command].others` 规则一致）。
+
+**端点与模型字段不要写 `[vllm_benchmark.command]`**：每次加载配置时，`[vllm.command]` 的 `model`/`served_model_name`/`host`/`port` 四个字段会无条件覆盖 benchmark 段同名字段（端点以 `[vllm.command]` 为准），benchmark 段的显式设置会被静默吞掉。模型路径用 `config_preflight --set-model`（写入 `[vllm.command]`），服务地址直接改 `[vllm.command]`。
 
 ### vllm bench serve 关键参数语义（`vllm bench serve --help` 实测，vLLM 0.23）
 
