@@ -56,7 +56,8 @@ def _steady_pp_prefill_request_qps(row: pd.Series) -> Optional[float]:
 
     PP>1 prefill throughput is anchored on the steady wave interval
     (``measured_interval_s``, PR !821), so request QPS derives from
-    ``token/s / input_length`` — the full-prompt token basis. The producer
+    ``token/s / mean_input_tokens`` including image placeholders when present,
+    or ``token/s / input_length`` for fixed text. The producer
     keeps counting the complete prompt in the throughput numerator even with
     prefix cache (``batch_size * dp * input_length``, see
     ``disagg_throughput_optimizer.py`` and the regression
@@ -77,7 +78,7 @@ def _steady_pp_prefill_request_qps(row: pd.Series) -> Optional[float]:
     if pd.isna(pp_size) or int(pp_size) <= 1:
         return None
     token_s = _positive_float(row.get("token/s"))
-    input_length = _positive_float(row.get("input_length"))
+    input_length = _positive_float(row.get("mean_input_tokens")) or _positive_float(row.get("input_length"))
     if token_s is None or input_length is None:
         return None
     return token_s / input_length
@@ -86,8 +87,8 @@ def _steady_pp_prefill_request_qps(row: pd.Series) -> Optional[float]:
 def _compute_disagg_request_qps(row: pd.Series, output_length: Optional[int]) -> Optional[float]:
     """Per-phase request QPS for disaggregation summary rows.
 
-    PP=1 Prefill uses ``concurrency / ttft * 1000`` so request QPS and
-    throughput share the same request-weighted time base. PP>1 Prefill rows
+    PP=1 Prefill QPS uses ``concurrency / ttft * 1000`` independently of
+    the phase duration used for token throughput. PP>1 Prefill rows
     use steady-state ``token/s / input_length`` (full-prompt token basis of
     the throughput numerator); if those operands are unavailable, they fall
     back to ``concurrency / prefill_phase_makespan_ms * 1000`` when that

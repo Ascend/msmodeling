@@ -255,6 +255,9 @@ class TestSummarize(unittest.TestCase):
                 self.assertIn(key, overall)
                 self.assertIsInstance(overall[key], float)
             self.assertEqual(overall["total_requests"], 2.0)
+            self.assertEqual(overall["input_token_throughput(tok/s)"], 300 / 10)
+            self.assertEqual(overall["output_token_throughput(tok/s)"], 150 / 10)
+            self.assertAlmostEqual(per_metric["OUTPUT_TOKEN_THROUGHPUT(tok/s)"]["AVERAGE"], (50 / 5 + 100 / 9.5) / 2)
 
 
 if __name__ == "__main__":

@@ -581,12 +581,16 @@ def _pd_tps_curve_df(
 ) -> pd.DataFrame:
     source_cols = tuple(_PD_TPS_RENAME)
     _require_columns(pd_df, set(source_cols), "PD TPS curve plot missing columns")
-    work = pd_df[list(source_cols)].drop_duplicates().rename(columns=_PD_TPS_RENAME)
+    work = pd_df.reindex(columns=(*source_cols, "token/s_d", "pp_size_d")).rename(columns=_PD_TPS_RENAME)
     work["tpot"] = pd.to_numeric(work["tpot"], errors="coerce")
     work["concurrency"] = pd.to_numeric(work["concurrency"], errors="coerce")
-    work = work.loc[work["tpot"] > 0]
-    work["token/s"] = pd.to_numeric(work["concurrency"], errors="coerce") / work["tpot"] * 1000
-    return work
+    work = work.loc[work["tpot"] > 0].copy()
+    rate = pd.to_numeric(work.pop("token/s_d"), errors="coerce")
+    pp = pd.to_numeric(work.pop("pp_size_d"), errors="coerce").fillna(1)
+    # Only legacy PP=1 rows can recover the wave rate from TPOT.
+    legacy = rate.isna() & pp.eq(1)
+    work["token/s"] = rate.where(~legacy, work["concurrency"] / work["tpot"] * 1000)
+    return work.dropna(subset=["token/s"]).drop_duplicates()
 
 
 def plot_pd_ratio_terminal_curves(

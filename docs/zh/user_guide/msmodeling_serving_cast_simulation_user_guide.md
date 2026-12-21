@@ -127,6 +127,6 @@ output_token_throughput(tok/s) 285.598
 - SERVER_TTFT：请求被服务端接纳到首 token
 - ADMISSION_WAIT：请求离开客户端到服务端接纳；`CLIENT_TTFT = SERVER_TTFT + ADMISSION_WAIT`
 - TPOT：首 token 之后的标准请求级每输出 token 时间；仅一个输出 token 时为零
-- OUTPUT_TOKEN_THROUGHPUT：单请求的输出 token 速率
+- OUTPUT_TOKEN_THROUGHPUT 为单个请求的输出 token 数（含首 token）除以该请求的端到端耗时
 - request_throughput：系统级请求速率
-- input_token_throughput / output_token_throughput：聚合token吞吐
+- input_token_throughput 和 output_token_throughput 分别用完整输入、输出 token 总数除以从首个请求发出到最后一个请求完成的时长

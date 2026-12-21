@@ -226,6 +226,10 @@ class TestAggThroughputOptimizer(unittest.TestCase):
         self.assertEqual(sorted(r.prompt_length for r in strategy._last_aggregation_timeline.requests), [10, 30])
         self.assertAlmostEqual(metrics.tpot, (metrics.e2e - metrics.ttft) / 2)
         self.assertTrue(all(c.query_len <= 10 for r in build_requests(data, 2) for c in r.chunks))
+        data.batch_size = 2
+        with patch("serving_cast.service.agg_throughput_optimizer.format_parallel_label", return_value="TP=1"):
+            row = strategy.get_inference_info(data).get_summary_df().iloc[0]
+        self.assertEqual(row["mean_input_tokens"], 20)
 
     def test_variable_length_pure_decode_keeps_diagnostic_latency(self):
         strategy = self.make_strategy()
@@ -612,6 +616,7 @@ class TestAggThroughputOptimizer(unittest.TestCase):
         self.assertTrue(rejected.check_early_stop_flag())
         self.assertEqual(rejected.get_early_stop_reason(), EARLY_STOP_PREFILL_OOM)
         self.assertLess(rejected.get_summary_df().iloc[0]["avail_GB"], 0)
+        self.assertEqual(rejected.get_summary_df().iloc[0]["token/s"], 0.0)
 
     def test_static_cache_reservation_is_not_amortized_per_request(self):
         """linear_exponential must not treat the fixed cache as per-request RAM.

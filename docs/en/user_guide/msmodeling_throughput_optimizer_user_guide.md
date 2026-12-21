@@ -667,7 +667,17 @@ Focus on the following fields:
 - `TTFT`/`TPOT`: time-to-first-token and time-per-output-token. For PD disaggregation prefill rows, `TTFT` is the **request-weighted drain average** (the weighted average of the completion times of each request when the entire candidate batch arrives at the same time and drains wave by wave). It grows with concurrency: the higher the concurrency, the longer the queuing, and `--ttft-limit` prunes the concurrency search accordingly.
 - `Throughput (token/s)`: token rate of the current phase. PD disaggregation prefill counts input token/s, while decode and aggregation modes count output token/s.
 
-For PD disaggregation prefill with PP=1, `token/s` and QPS both use the request-weighted TTFT as the time basis: `token/s = total_input_tokens ÷ TTFT × 1000`, and `QPS = concurrency ÷ TTFT × 1000`. Therefore, at a fixed input length, `QPS = token/s ÷ input_length`. The `prefill_phase_makespan_ms` of the entire prefill phase is still retained for diagnostics and is not used for throughput and QPS at PP=1. PP>1 continues to use the steady-state throughput basis.
+For PD-disaggregated prefill with PP=1, `token/s = total_input_tokens × 1000 / prefill_phase_makespan_ms`. Input tokens include prefix cache hits. The duration covers all waves and one serving overhead. Request-weighted mean TTFT still determines SLO compliance and `QPS = concurrency × 1000 / TTFT`. With multiple waves, dividing `token/s` by the input length may differ from QPS. PP>1 retains steady-state throughput.
+
+When comparing with [vLLM benchmark](https://github.com/vllm-project/vllm/blob/main/vllm/benchmarks/serve.py), match the token count to its timing window. The benchmark divides successful requests' full input and actual output counts by the same benchmark duration. Their sum gives total token throughput.
+
+| Mode | Tokens counted | Timing window |
+| --- | --- | --- |
+| Aggregation | All outputs including first tokens | Start through completion of the last request |
+| Disaggregated prefill | Full prompts including cached prefixes and image placeholders | All waves for PP=1, one steady wave for PP>1 |
+| Disaggregated decode | Expected outputs, including accepted speculative tokens and the additional generated token | One step for PP=1, one steady wave for PP>1, with one service overhead |
+
+Stage rates alone do not measure end-to-end throughput. The Web UI uses sampled mean prompt lengths for aggregation input rates. PD pairs estimate an upper bound using the lower sustained request rate of the two phases. Variable-length or image workloads can include `mean_input_tokens`. PD curves use the engine's `token/s_d`. Infeasible out-of-memory candidates report zero throughput.
 
 Success criteria:
 
@@ -1153,10 +1163,10 @@ PD ratio mode uses Queries Per Second (QPS) as the primary metric for matching p
 
   Where:
   - `p_concurrency`: total concurrency in the prefill phase. In PD ratio mode, it is calculated as `batch_size × DP`
-  - `prefill_phase_makespan_ms`: total duration for all prefill phase requests to complete, retained as a diagnostic column. It also serves as a fallback when the steady-state throughput of PP>1 is unavailable
+  - `prefill_phase_makespan_ms` measures the time to complete all prefill requests. It determines PP=1 token throughput and serves as a fallback when PP>1 steady-state throughput is unavailable.
   - PP>1 (pipeline parallelism) rows: the throughput column is calculated from the steady-state wave interval, and P QPS accordingly takes `token/s / input_length` (full prompt token basis, consistent with the throughput numerator. When the prefix cache hits, the throughput numerator still counts the full input. Therefore, the denominator must not use the cache-miss length `effective_input_length`)
 
-  For PP=1, both the prefill throughput and P QPS use the request-weighted average `ttft` as the time basis: `throughput = total_input_tokens × 1000 / ttft`, and `P QPS = p_concurrency × 1000 / ttft`. This path models the entire candidate batch as arriving at the same time and uses the request-weighted average of the cumulative completion times of the requests in each wave as `ttft`. This value includes the waiting within the candidate batch, but it is not equal to the completion duration of the entire phase and does not represent the TTFT of the slowest request. `prefill_phase_makespan_ms` is retained as a diagnostic column. PP>1 uses the steady-state throughput to calculate QPS, and when the steady-state throughput is unavailable, it can fall back to the phase makespan.
+  PP=1 P QPS uses the request-weighted mean of cumulative wave completion times (`ttft`). Prefill token throughput uses the time to complete all waves. PP>1 P QPS continues to use steady-state throughput.
 
 - **Decode QPS (D QPS)**:
 

@@ -108,8 +108,7 @@ IMAGE_CACHE_COLUMNS = [
     # saving column never over-claims a visual-compute reduction.
     "encoder_vision_saved",
 ]
-# Internal phase timing retained for diagnostics and PP>1 fallback paths. PP=1
-# disaggregated Prefill throughput and QPS use request-average TTFT.
+# PP=1 Prefill token throughput uses the full phase duration. PP>1 retains it as a fallback.
 PREFILL_PHASE_MAKESPAN_COLUMN = "prefill_phase_makespan_ms"
 DISAGG_COLUMNS = COMMON_COLUMNS.copy()
 DISAGG_COLUMNS.insert(DISAGG_COLUMNS.index("concurrency"), PREFILL_PHASE_MAKESPAN_COLUMN)

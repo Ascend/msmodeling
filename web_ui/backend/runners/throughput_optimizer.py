@@ -835,16 +835,17 @@ def _agg_disagg_row(r, device_name: str, mode: str, args) -> dict[str, Any]:
         actual_mode = "disagg_prefill" if ttft is not None else "disagg_decode"
     else:
         actual_mode = mode
+    prompt_length = _fnum(r.get("mean_input_tokens")) or getattr(args, "input_length", None)
     qps = _disagg_qps(
         r,
         getattr(args, "output_length", None),
         actual_mode,
-        getattr(args, "input_length", None),
+        prompt_length,
     )
 
     # Phase-appropriate throughput reuse. The engine's ``token/s`` IS the phase
     # token rate: for PP=1 prefill rows the INPUT rate (total input tokens /
-    # request-average TTFT), for PP>1 prefill rows the steady-state input rate,
+    # phase duration), for PP>1 prefill rows the steady-state input rate,
     # and for decode and aggregation rows the OUTPUT rate. Reuse it directly.
     # Aggregation rows carry no engine input
     # rate, so their input flow derives from the steady-state QPS.
@@ -855,7 +856,7 @@ def _agg_disagg_row(r, device_name: str, mode: str, args) -> dict[str, Any]:
         per_card_output = None  # prefill has no decode (output) phase
     elif actual_mode == "aggregation":
         input_throughput, per_card_input_throughput = _derive_aggregation_input_throughput(
-            qps, getattr(args, "input_length", None), _fnum(r.get("num_devices"))
+            qps, prompt_length, _fnum(r.get("num_devices"))
         )
     else:
         input_throughput = None
@@ -873,6 +874,7 @@ def _agg_disagg_row(r, device_name: str, mode: str, args) -> dict[str, Any]:
         # Input throughput: prefill = engine token/s (token/s/device per card);
         # aggregation = steady-state QPS × input_length
         "input_throughput_token_s": input_throughput,
+        "mean_input_tokens": _fnum(prompt_length),
         "per_card_input_throughput_token_s": per_card_input_throughput,
         # Memory columns (used by the frontend to display memory breakdown and
         # filter OOM rows from scatter plots, mirroring the CLI's _memory_filter).
@@ -901,21 +903,8 @@ def _agg_disagg_row(r, device_name: str, mode: str, args) -> dict[str, Any]:
 def _disagg_qps(r, output_length, mode: str, input_length=None) -> float | None:
     """Compute QPS for disagg/aggregation row — unified caliber.
 
-    QPS = phase throughput ÷ phase token length (the core's
-    ``compute_request_qps`` caliber), so QPS × length == the displayed engine
-    throughput by construction for every mode:
-
-    - prefill: ``token/s`` (input rate) ÷ input_length
-    - decode: ``token/s`` (output rate) ÷ output_length
-    - aggregation: ``token/s`` ÷ output_length == concurrency / end-to-end
-      latency. The aggregation row's tpot is AMORTIZED
-      (``tpot = (ttft + decode_step × L_out) / L_out``, so
-      ``tpot × L_out == e2el``); the former
-      ``concurrency / (ttft + L_out × tpot)`` double-counted TTFT.
-
-    PP=1 Prefill uses ``concurrency / ttft`` directly; for fixed-length
-    prompts this equals ``token/s / input_length`` because core throughput
-    uses the same TTFT denominator. PP>1 Prefill retains its steady-state
+    PP=1 Prefill QPS uses mean TTFT, while input throughput uses the full
+    phase duration. PP>1 Prefill retains its steady-state
     throughput basis. Decode/aggregation can derive from
     ``concurrency / (tpot × output_length)`` when engine throughput is absent.
 

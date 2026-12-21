@@ -147,8 +147,8 @@ def summarize(requests_list, output_json_path: str | None = None):
                       only; ~0 in simulation, since client-side queuing
                       happens before leaves_client_time)
     - TPOT          : time-per-output-token from Request.time_per_output_token()
-    - All throughput figures are computed against the *wall-clock* span from
-      the first request leaving the client to the last response finishing decode.
+    - Per-request rates use that request's end-to-end latency. Overall rates
+      span the first client departure through the last response.
     """
 
     # 1. Compute per-sample metrics
@@ -158,7 +158,7 @@ def summarize(requests_list, output_json_path: str | None = None):
         server_ttft = req.server_time_to_first_token()
         admission_wait = req.admission_wait()
         tpot = req.time_per_output_token()
-        out_tps = req.num_output_tokens / max(0.001, (req.decode_done_time - req.prefill_done_time))
+        out_tps = req.num_output_tokens / e2e if e2e > 0 else 0.0
         return pd.Series(
             [
                 e2e,

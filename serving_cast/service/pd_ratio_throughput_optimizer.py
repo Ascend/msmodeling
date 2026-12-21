@@ -103,7 +103,7 @@ class PDRatioThroughputOptimizer:
 
         # D QPS = d_concurrency / (tpot * max(output_length - 1, 1)) * 1000 (req/s)
         # Filter out zero tpot to avoid ZeroDivisionError
-        d_df = self._d_df.copy()
+        d_df = self._d_df.rename(columns={"token/s": "token/s_d"})
         for column in PP_RESULT_COLUMNS:
             if column not in d_df.columns:
                 d_df[column] = None
@@ -139,6 +139,7 @@ class PDRatioThroughputOptimizer:
             "batch_size_d",
             "concurrency_p",
             "concurrency_d",
+            *(["token/s_d"] if "token/s_d" in merged else []),
             # P1-42: vision-encoder accounting per phase. ``_d`` is always 0
             # because decode requests carry no images — that inequality is the
             # direct evidence that vision belongs to the P instances only.

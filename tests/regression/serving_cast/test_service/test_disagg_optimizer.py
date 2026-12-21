@@ -446,6 +446,9 @@ class TestDisaggStrategy(unittest.TestCase):
         self.assertEqual(captured_calls[2][3], (None, None, None))
         row = result.get_summary_df().iloc[0]
         self.assertEqual(row["prefill_num_chunks"], 3)
+        self.assertAlmostEqual(
+            row["token/s"], 1051 * row["concurrency"] * 1000 / row["prefill_phase_makespan_ms"], places=3
+        )
 
     def test_chunked_prefill_ttft_reports_request_weighted_drain_average(self):
         """Multi-wave chunked prefill reports the request-weighted drain average as TTFT.
@@ -498,7 +501,8 @@ class TestDisaggStrategy(unittest.TestCase):
         # at 38ms: TTFT = (8*35 + 4*38) / 12 = 36.0.
         self.assertEqual(row["ttft"], 36.0)
         self.assertEqual(row["prefill_phase_makespan_ms"], 38.0)
-        self.assertAlmostEqual(row["token/s"], 12 * 10 / 0.036, places=3)
+        self.assertAlmostEqual(row["token/s"], 12 * 10 / 0.038, places=3)
+        self.assertAlmostEqual(row["token/s/device"], 3 * 10 / 0.038, places=3)
         self.assertEqual(row["prefill_num_chunks"], 3)
         # Waves reuse the latency record of their chunk's first wave: one unique
         # forward per distinct (wave_concurrency, query_len, seq_len) shape.
@@ -722,6 +726,8 @@ class TestDisaggStrategy(unittest.TestCase):
         self.assertEqual(captured_calls, [(4, 4, 4), (4, 4, 8)])
         self.assertTrue(result.check_early_stop_flag())
         self.assertLess(row["ttft"], 12.0)
+        self.assertEqual(row["token/s"], 0.0)
+        self.assertEqual(row["token/s/device"], 0.0)
 
     def test_prefix_cache_changes_prefill_shape_but_not_decode_shape(self):
         optimizer_data = OptimizerData(
@@ -1149,8 +1155,8 @@ class TestDisaggStrategyHermetic(unittest.TestCase):
         # Model-only completion times are 10 ms and 30 ms; serving cost is added once.
         self.assertEqual(row["ttft"], 25.0)
         self.assertEqual(row["prefill_phase_makespan_ms"], 37.0)
-        # PP=1 throughput uses request-weighted TTFT; makespan stays diagnostic.
-        self.assertAlmostEqual(row["token/s"], 11000 * 1000 / row["ttft"], places=3)
+        # All 11,000 input tokens finish after both chunks and one serving overhead.
+        self.assertAlmostEqual(row["token/s"], 11000 / 0.037, places=3)
         self.assertEqual(row["avail_GB"], 2.0)
 
 
@@ -1700,7 +1706,7 @@ class TestDisaggPipelineParallel(unittest.TestCase):
             input_length=512,
             output_length=128,
             max_batched_tokens=2048,
-            serving_cost=2,
+            serving_cost=200,
             num_mtp_tokens=2,
             speculative_method="mtp",
             acceptance_length=1.5,
@@ -1717,11 +1723,11 @@ class TestDisaggPipelineParallel(unittest.TestCase):
 
         # fold = clamp(1.5, 0, 2) + 1 = 2.5
         fold = 2.5
-        expected_tpot = 8000.0 / fold + 2.0  # 3202.0
-        expected_interval_s = 6.0 / fold + 0.002  # 2.402
+        expected_tpot = 8000.0 / fold + 200.0
+        expected_interval_s = 6.0 + 0.2
         self.assertIsNone(row["ttft"])
         self.assertAlmostEqual(row["tpot"], expected_tpot, places=2)
-        self.assertAlmostEqual(row["token/s"], 2.0 / expected_interval_s, places=3)
+        self.assertAlmostEqual(row["token/s"], 2.0 * fold / expected_interval_s, places=3)
 
     def test_dp_scaling_uses_shared_matrix(self):
         for name, dp, pp, tp, batch_size, expected_concurrency in _PP_SCALING_MATRIX:
@@ -1782,6 +1788,7 @@ class TestDisaggPipelineParallel(unittest.TestCase):
                 with patch.object(strategy, "_get_forward_info", return_value=_PPMetrics(profile)):
                     summary = strategy.get_inference_info(optimizer_data)
                 self.assertEqual(summary.check_early_stop_flag(), expected_oom)
+                self.assertEqual(summary.get_summary_df().iloc[0]["token/s"] == 0, expected_oom)
 
     def test_prefill_validation_matrix(self):
         from serving_cast.service.utils import UnsupportedPPConfigurationError

@@ -669,7 +669,17 @@ Top 4 Aggregation Configurations:
 - `TTFT` / `TPOT`：首 token 延迟与每输出 token 时间。PD 分离 Prefill 行的 `TTFT` 为**请求加权排空平均**（整个候选批次同时到达、按波次依次排空时各请求完成时间的加权平均），随并发增长——并发越大排队越久，`--ttft-limit` 据此剪枝并发搜索。
 - `Throughput (token/s)`：当前阶段的 token 速率；PD 分离 Prefill 统计输入 token/s，Decode 和聚合模式统计输出 token/s。
 
-PD 分离 Prefill 在 PP=1 时，`token/s` 和 QPS 统一使用请求加权 TTFT 作为时间基准：`token/s = total_input_tokens ÷ TTFT × 1000`，`QPS = concurrency ÷ TTFT × 1000`。因此固定输入长度时，`QPS = token/s ÷ input_length`。整段 Prefill 的 `prefill_phase_makespan_ms` 仍保留作诊断，不用于 PP=1 的吞吐和 QPS。PP>1 继续使用稳态吞吐口径。
+PD 分离 Prefill 在 PP=1 时按整段耗时计算输入吞吐，`token/s = total_input_tokens × 1000 / prefill_phase_makespan_ms`。分子包含前缀缓存命中的输入 token，分母包含全部波次及一次服务开销。平均 TTFT 仍用于 SLO 和 `QPS = concurrency × 1000 / TTFT`。多波次时不能直接用 `token/s ÷ input_length` 推算 QPS。PP>1 继续使用稳态吞吐口径。
+
+与 [vLLM benchmark](https://github.com/vllm-project/vllm/blob/main/vllm/benchmarks/serve.py) 对账时，分子和分母必须对应同一批工作。在线压测按成功请求的完整输入、实际输出分别除以整场压测时间，两者相加得到总 token 吞吐。仿真各模式的时间范围如下。
+
+| 模式 | 计入的 token | 计时范围 |
+| --- | --- | --- |
+| PD 混部 | 全批输出，含首 token | 从开始处理到最后一个请求完成 |
+| PD 分离 Prefill | 完整输入，含命中前缀和图片占位 token | PP=1 用全部波次，PP>1 用一个稳态波次 |
+| PD 分离 Decode | 每步预期输出，投机解码只计预期接受量和额外生成的 token | PP=1 用一步，PP>1 用一个稳态波次，服务开销每次计一次 |
+
+单阶段吞吐不能直接当作端到端吞吐。Web UI 的混部输入吞吐使用实际采样的平均输入长度，PD 配对吞吐按两端可持续的较低请求速率估算上限。变长或含图片的结果可带 `mean_input_tokens`，PD 配比曲线使用引擎返回的 `token/s_d`。显存不足的无效候选吞吐记为 0。
 
 成功标准：
 
@@ -1155,10 +1165,10 @@ PD 配比模式使用 QPS（Queries Per Second，每秒查询数）作为匹配 
 
   其中：
   - `p_concurrency`：Prefill 阶段的总并发数；PD 配比模式按 `batch_size × DP` 计算
-  - `prefill_phase_makespan_ms`：Prefill 阶段全部请求完成的总时长，保留为诊断列；PP>1 的稳态吞吐不可用时也作为兜底
+  - `prefill_phase_makespan_ms`：全部请求完成 Prefill 的总时长，用作 PP=1 的 token 吞吐分母和 PP>1 稳态吞吐不可用时的兜底
   - PP>1（流水线并行）行：吞吐列按稳态波次间隔计算，P QPS 相应取 `token/s / input_length`（完整 prompt token 口径，与吞吐分子一致；prefix cache 命中时吞吐分子仍计完整输入，分母不得用 cache-miss 长度 `effective_input_length`）
 
-  PP=1 的 Prefill 吞吐和 P QPS 都以请求加权平均 `ttft` 为时间基准：`吞吐 = total_input_tokens × 1000 / ttft`，`P QPS = p_concurrency × 1000 / ttft`。该路径将整个候选批次建模为同时到达，使用各波次请求累计完成时间的请求加权平均作为 `ttft`。该值包含候选批次内部的等待，但不等于整个阶段的完成时长，也不代表最慢请求的 TTFT。`prefill_phase_makespan_ms` 保留为诊断列；PP>1 使用稳态吞吐计算 QPS，稳态吞吐不可用时可回退到 phase makespan。
+  PP=1 的 P QPS 使用各波次累计完成时间按请求数加权得到的平均 `ttft`。Prefill 输入吞吐使用全部波次完成所需的总时长。PP>1 的 P QPS 仍按稳态吞吐计算。
 
 - **Decode QPS（D QPS）**：
 

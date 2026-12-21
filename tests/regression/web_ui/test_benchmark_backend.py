@@ -99,8 +99,6 @@ class TestAggDisaggRowThroughputReuse:
             "batch_size": 10,
             "token/s": 2048000.0,
             "token/s/device": 512000.0,
-            # TTFT-based input rate: 10 requests × 1024 tokens / 5 ms.
-            # The 20 ms phase makespan remains a separate diagnostic metric.
             "prefill_phase_makespan_ms": 20.0,
             "ttft": 5.0,
             "tpot": 20.0,
@@ -113,22 +111,25 @@ class TestAggDisaggRowThroughputReuse:
 
         return SimpleNamespace(input_length=1024, output_length=256)
 
-    def test_prefill_row_reuses_ttft_based_engine_token_s(self):
-        """Prefill row reuses engine input rate derived from request-average TTFT."""
+    def test_prefill_row_reuses_phase_rate_independently_of_mean_ttft(self):
         from runners.throughput_optimizer import _agg_disagg_row
 
-        r = self._row(tpot=None)  # prefill rows have ttft set, tpot None
+        r = self._row(tpot=None, **{"token/s": 512000.0, "token/s/device": 128000.0})
         rec = _agg_disagg_row(r, "ATLAS_350", "disagg_prefill", self._args())
         s = rec["summary"]
-        assert s["input_throughput_token_s"] == 2048000.0
-        assert s["per_card_input_throughput_token_s"] == 512000.0
+        assert s["input_throughput_token_s"] == 512000.0
+        assert s["per_card_input_throughput_token_s"] == 128000.0
         # No decode phase on prefill rows
         assert s["per_card_output_throughput_token_s"] is None
         assert s["mode"] == "disagg_prefill"
-        # PP=1 QPS uses concurrency / TTFT; for fixed-length input it matches
-        # engine token/s ÷ input_length.
         assert s["qps"] == pytest.approx(10.0 / 5.0 * 1000.0)
-        assert s["qps"] * 1024 == pytest.approx(s["input_throughput_token_s"])
+
+    def test_aggregation_uses_sampled_prompt_length(self):
+        from runners.throughput_optimizer import _agg_disagg_row
+
+        row = self._row(mean_input_tokens=125.5, **{"token/s": 512.0})
+        rec = _agg_disagg_row(row, "ATLAS_350", "aggregation", self._args())
+        assert rec["summary"]["input_throughput_token_s"] == 251.0
 
     def test_decode_row_has_no_input_throughput(self):
         """Decode row: input fields are None (no prefill phase)."""
@@ -393,6 +394,41 @@ class TestPdPairRows:
         assert abs(top["system_input_throughput_token_s"] - 17.43 * 3500) < 0.1
         assert abs(top["system_output_throughput_token_s"] - 17.43 * 1500) < 0.1
 
+    def test_pair_token_rates_are_limited_by_prefill_phase_duration(self):
+        from services.result_view import _pd_pair_rows
+
+        prefill = [{"qps": 20, "input_throughput_token_s": 500, "mean_input_tokens": 100}]
+        pair = _pd_pair_rows(prefill, [{"qps": 10}], 90, 20)[0]
+        assert pair["system_qps"] == pair["p_qps"] == 5
+        assert pair["bottleneck"] == "p"
+        assert pair["p_utilization"] == 1
+        assert pair["d_utilization"] == 0.5
+        assert pair["system_input_throughput_token_s"] == 500
+        assert pair["system_output_throughput_token_s"] == 100
+        assert pair["e2e_throughput_token_s"] == 600
+
+    def test_rank_by_sustained_phase_rates(self):
+        from services.result_view import _pd_pair_rows
+
+        prefill = [
+            {"parallel": "P1", "qps": 20, "input_throughput_token_s": 500},
+            {"parallel": "P2", "qps": 8, "input_throughput_token_s": 800},
+        ]
+        pairs = _pd_pair_rows(prefill, [{"qps": 10, "throughput_token_s": 133}], 100, 20)
+        assert [pair["parallel_p"] for pair in pairs] == ["P2", "P1"]
+        assert [pair["system_qps"] for pair in pairs] == [7, 5]
+        assert pairs[0]["bottleneck"] == "d"
+
+    def test_single_token_output_needs_no_decode_capacity(self):
+        from services.result_view import _pd_pair_rows
+
+        pairs = _pd_pair_rows([{"qps": 5}], [{"qps": 0}, {"qps": None}], 100, 1)
+        assert len(pairs) == 2
+        for pair in pairs:
+            assert pair["system_qps"] == pair["system_output_throughput_token_s"] == 5
+            assert pair["bottleneck"] == "p"
+            assert pair["d_utilization"] == 0
+
     def test_e2e_is_output_plus_input(self):
         """e2e throughput = system output + system input throughput."""
         from services.result_view import _pd_pair_rows
@@ -527,9 +563,10 @@ class TestDisaggEnvelopePdPairs:
         assert pairs is not None and len(pairs) == 1
         top = pairs[0]
         assert top["rank"] == 1
-        assert top["system_qps"] == 17.43
+        assert top["system_qps"] == pytest.approx(26138.22 / 1499)
         assert top["bottleneck"] == "d"
-        assert abs(top["system_input_throughput_token_s"] - 17.43 * 3500) < 0.1
+        assert top["system_input_throughput_token_s"] == pytest.approx(26138.22 / 1499 * 3500)
+        assert top["system_output_throughput_token_s"] == pytest.approx(26138.22 / 1499 * 1500)
 
     def test_no_pd_pairs_without_input_config(self):
         """input_config=None (multi-case path) → pd_pairs stays None."""
@@ -647,6 +684,15 @@ class TestAggregationE2EThroughput:
             },
             "tables": {},
         }
+
+    def test_prefill_only_has_no_e2e_rate(self):
+        from services.result_view import _assemble_throughput_result
+
+        record = self._make_record(500, 500)
+        record["summary"].update(mode="disagg_prefill", tpot_ms=None)
+        result = _assemble_throughput_result([record], input_config=None, job_id=None)
+        assert result["best_config"]["e2e_throughput_token_s"] is None
+        assert result["sweep_rows"][0]["e2e_throughput_token_s"] is None
 
     def test_e2e_is_output_plus_input(self):
         """e2e_throughput_token_s = throughput + input_throughput."""

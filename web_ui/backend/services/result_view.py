@@ -206,6 +206,7 @@ def _sweep_row_from_record(record: dict[str, Any]) -> dict[str, Any]:
         "ttft_ms": summary.get("ttft_ms"),
         "tpot_ms": summary.get("tpot_ms"),
         "input_throughput_token_s": summary.get("input_throughput_token_s"),
+        "mean_input_tokens": summary.get("mean_input_tokens"),
         "per_card_input_throughput_token_s": summary.get("per_card_input_throughput_token_s"),
         "per_card_output_throughput_token_s": summary.get("per_card_output_throughput_token_s"),
         "num_devices": config.get("num_devices"),
@@ -603,7 +604,9 @@ def _assemble_throughput_result(
             "ttft_ms": summary.get("ttft_ms"),
             "tpot_ms": summary.get("tpot_ms"),
             "input_throughput_token_s": inp,
-            "e2e_throughput_token_s": out + inp if out is not None and inp is not None else None,
+            "e2e_throughput_token_s": out + inp
+            if mode == "aggregation" and out is not None and inp is not None
+            else None,
             "per_card_input_throughput_token_s": summary.get("per_card_input_throughput_token_s"),
             "per_card_output_throughput_token_s": summary.get("per_card_output_throughput_token_s"),
             "num_devices": config.get("num_devices"),
@@ -633,7 +636,9 @@ def _assemble_throughput_result(
                 "ttft_ms": summary.get("ttft_ms"),
                 "tpot_ms": summary.get("tpot_ms"),
                 "input_throughput_token_s": inp,
-                "e2e_throughput_token_s": out + inp if out is not None and inp is not None else None,
+                "e2e_throughput_token_s": out + inp
+                if mode == "aggregation" and out is not None and inp is not None
+                else None,
                 "per_card_input_throughput_token_s": summary.get("per_card_input_throughput_token_s"),
                 "per_card_output_throughput_token_s": summary.get("per_card_output_throughput_token_s"),
                 "num_devices": config.get("num_devices"),
@@ -804,24 +809,37 @@ def _pd_pair_rows(
     the steady-state capability if both sides could simultaneously sustain
     their measured throughput. The bottleneck side (lower phase QPS) sets it.
 
-    Pairs where either side lacks a computable QPS are skipped — without QPS
-    there is no system metric to derive. Rows are sorted by system QPS desc
+    Use sustained phase rates when available, falling back to legacy QPS.
+    Single-token output needs only prefill. Rows are sorted by system QPS desc
     (ties: lower TTFT, then lower TPOT) and ranked 1..N, so rank=1 is the
     recommended pair. ``e2e_throughput_token_s`` = system output + input
     throughput (None when either length is unknown). Does not mutate its inputs.
     """
-    in_len = _to_float(input_length)
     out_len = _to_float(output_length)
     pairs: list[dict[str, Any]] = []
     for p in prefill_rows:
-        p_qps = _to_float(p.get("qps"))
+        in_len = _to_float(p.get("mean_input_tokens")) or _to_float(input_length)
+        input_rate = _to_float(p.get("input_throughput_token_s"))
+        # Mean-TTFT QPS can exceed the rate sustained across all prefill waves.
+        p_qps = input_rate / in_len if input_rate is not None and in_len else _to_float(p.get("qps"))
         if p_qps is None or p_qps <= 0:
             continue
         for d in decode_rows:
             d_qps = _to_float(d.get("qps"))
-            if d_qps is None or d_qps <= 0:
-                continue
-            sys_qps = min(p_qps, d_qps)
+            # Prefill already produces the first token of each response.
+            if out_len == 1:
+                sys_qps = p_qps
+                bottleneck = "p"
+                d_utilization = 0.0
+            else:
+                output_rate = _to_float(d.get("throughput_token_s"))
+                if output_rate is not None and out_len and out_len > 1:
+                    d_qps = output_rate / (out_len - 1)
+                if d_qps is None or d_qps <= 0:
+                    continue
+                sys_qps = min(p_qps, d_qps)
+                bottleneck = "p" if p_qps < d_qps else ("d" if d_qps < p_qps else "balanced")
+                d_utilization = sys_qps / d_qps
             sys_out = sys_qps * out_len if out_len else None
             sys_in = sys_qps * in_len if in_len else None
             pairs.append(
@@ -836,8 +854,8 @@ def _pd_pair_rows(
                     "system_input_throughput_token_s": sys_in,
                     "e2e_throughput_token_s": sys_out + sys_in if sys_out is not None and sys_in is not None else None,
                     "p_utilization": sys_qps / p_qps,
-                    "d_utilization": sys_qps / d_qps,
-                    "bottleneck": "p" if p_qps < d_qps else ("d" if d_qps < p_qps else "balanced"),
+                    "d_utilization": d_utilization,
+                    "bottleneck": bottleneck,
                     "ttft_ms": p.get("ttft_ms"),
                     "tpot_ms": d.get("tpot_ms"),
                 }

@@ -125,6 +125,6 @@ Metric descriptions:
 - `SERVER_TTFT`: from the time the server admits the request to the first token
 - `ADMISSION_WAIT`: from the time the request leaves the client to the time the server admits it. `CLIENT_TTFT = SERVER_TTFT + ADMISSION_WAIT`.
 - `TPOT`: standard per-output-token time at the request level after the first token. It is zero when there is only one output token.
-- `OUTPUT_TOKEN_THROUGHPUT`: per-request output-token rate
+- `OUTPUT_TOKEN_THROUGHPUT` divides all output tokens, including the first, by the request's end-to-end latency.
 - `request_throughput`: system-wide request rate
-- `input_token_throughput`/`output_token_throughput`: aggregate token throughput
+- `input_token_throughput` and `output_token_throughput` divide the respective token totals by the time from the first client departure to the last completion.

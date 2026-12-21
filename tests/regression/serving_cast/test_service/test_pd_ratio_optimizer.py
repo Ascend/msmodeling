@@ -19,6 +19,7 @@
 import unittest
 
 import pandas as pd
+from serving_cast.service.optimizer_curve_plots import _pd_tps_curve_df
 from serving_cast.service.optimizer_summary import OptimizerSummary, PP_RESULT_COLUMNS
 from serving_cast.service.pd_ratio_throughput_optimizer import (
     PDRatioThroughputOptimizer,
@@ -173,6 +174,26 @@ class TestPDRatioThroughputOptimizer(unittest.TestCase):
         self.assertEqual(len(result_df), 1)
         self.assertEqual(result_df.iloc[0]["ttft_p"], 25.0)
         self.assertEqual(result_df.iloc[0]["p_qps"], 200.0)
+
+    def test_pd_curve_preserves_decode_wave_rate_instead_of_using_worst_tpot(self):
+        self.optimizer.set_p_results(_prefill_df(**{"token/s": [20000.0]}))
+        self.optimizer.set_d_results(_decode_df(pp_size=[2], **{"token/s": [1250.0]}))
+        result = self.optimizer.optimize()
+        self.assertEqual(_pd_tps_curve_df(result).iloc[0]["token/s"], 1250.0)
+        self.assertTrue(_pd_tps_curve_df(result.drop(columns="token/s_d")).empty)
+
+    def test_pd_curve_recovers_only_missing_single_stage_rates(self):
+        rows = pd.DataFrame(
+            {
+                "parallel_d": ["current", "oom", "legacy", "legacy_pp"],
+                "concurrency_d": [4] * 4,
+                "tpot_d": [10] * 4,
+                "pp_size_d": [2, 1, 1, 2],
+                "token/s_d": [1250, 0, None, None],
+            }
+        )
+        rates = _pd_tps_curve_df(rows).set_index("parallel")["token/s"]
+        self.assertEqual(rates.to_dict(), {"current": 1250, "oom": 0, "legacy": 400})
 
     def test_optimize_uses_steady_throughput_time_base_for_pp_prefill_rows(self):
         # Issue #543: PP>1 prefill rows report steady-state token/s; p_qps

@@ -415,30 +415,26 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
                 slo_tpot = tpot
                 output_throughput = concurrency / tpot * 1000 if tpot > 0 else 0
         else:
-            total_input_tokens = 0
+            # The final sequence includes cached text and image placeholders exactly once.
             if variable_input_mode:
-                for composition_row in composition_rows:
-                    total_input_tokens += composition_row["num_input_tokens"] * composition_row["samples"]
-                total_input_tokens *= self.dp
+                total_input_tokens = self.dp * sum(chunk.seq_len for chunk in chunk_plan if chunk.is_last_chunk)
+            elif unbounded_prefill:
+                total_input_tokens = concurrency * (input_length + self._image_tokens_per_request(optimizer_data))
             else:
-                total_input_tokens = concurrency * input_length
-            expected_request_count = (
-                sum(composition_row["samples"] for composition_row in composition_rows)
-                if variable_input_mode
-                else concurrency
-            )
-            if prefill_ttft_sum_ms is not None and prefill_ttft_request_count == expected_request_count:
+                total_input_tokens = concurrency * chunk_plan[-1].seq_len
+            expected_request_count = batch_size if variable_input_mode else concurrency
+            incomplete = prefill_ttft_sum_ms is not None and prefill_ttft_request_count != expected_request_count
+            if prefill_ttft_sum_ms is not None and not incomplete:
                 ttft = prefill_ttft_sum_ms / expected_request_count
             else:
                 # OOM/partial replay has no complete request-level TTFT estimate. Keep the
                 # phase latency for diagnostics; memory-based early stop takes precedence.
                 ttft = latency_ms
-            # Keep PP=1 Prefill throughput on the same request-level time base
-            # as TTFT. The phase makespan remains available as a diagnostic
-            # column, while TTFT is the request-weighted completion time used
-            # for both the SLO and the reported Prefill rate.
-            output_throughput = total_input_tokens / ttft * 1000 if ttft > 0 else 0
+            # All input tokens complete over the full phase, including the last wave.
+            output_throughput = total_input_tokens / latency_ms * 1000 if latency_ms > 0 and not incomplete else 0
 
+        if device_memory_available_gb < 0:
+            output_throughput = 0.0
         token_s_device = output_throughput / self.dp / self.pp / self.tp
         parallel = format_parallel_label(
             self.model_runner.model.model_config.parallel_config,
@@ -543,6 +539,8 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
                 rows.append(detail_row)
 
         result_df = pd.DataFrame(columns=columns, data=rows).round(3)
+        if not decode_flag and (variable_input_mode or total_input_tokens != concurrency * input_length):
+            result_df["mean_input_tokens"] = total_input_tokens / concurrency
         if not decode_flag:
             slo_tpot = tpot
         if adaptive:
@@ -598,17 +596,10 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
             )
             repeated = wave.repeated
             assert repeated is not None
-            # Apply speculative-decode fold (MTP/DFlash/DSpark) to the scheduler's
-            # steady-state TPOT and wave period. serving_cost_ms is a per-step
-            # overhead and must stay outside the fold (it is not compute latency).
-            # When no speculative method is configured the fold is a no-op.
+            # Keep the request-level SLO separate from the measured wave period.
             tpot = self._fold_decode_latency_ms(repeated.worst_tpot_s * 1000.0, optimizer_data) + serving_cost_ms
             ttft = None
-            throughput_interval_s = (
-                self._fold_decode_latency_ms(repeated.measured_interval_s * 1000.0, optimizer_data) / 1000.0
-                + serving_cost_ms / 1000.0
-            )
-            output_throughput = batch_size * self.dp / throughput_interval_s if throughput_interval_s > 0 else 0.0
+            completed_tokens = batch_size / self._fold_decode_latency_ms(1.0, optimizer_data)
         else:
             early_stop_reason = self._validate_pp_prefill_wave(optimizer_data, chunk_plan)
             if early_stop_reason is not None:
@@ -646,11 +637,19 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
             # period (measured_interval_s), matching the decode branch above.
             ttft = wave.prefill_request_ttft_s * 1000.0 + serving_cost_ms
             tpot = None
-            completed_tokens = batch_size * input_length
-            throughput_interval_s = wave.repeated.measured_interval_s + serving_cost_ms / 1000.0
-            output_throughput = completed_tokens * self.dp / throughput_interval_s if throughput_interval_s > 0 else 0.0
+            prompt_length = (
+                chunk_plan[-1].seq_len if chunk_plan else input_length + self._image_tokens_per_request(optimizer_data)
+            )
+            completed_tokens = batch_size * prompt_length
 
+        # One service overhead per wave, including when a step emits multiple tokens.
+        throughput_interval_s = wave.repeated.measured_interval_s + serving_cost_ms / 1000.0
         device_memory_available_gb = wave.memory_left_gb
+        output_throughput = (
+            completed_tokens * self.dp / throughput_interval_s
+            if throughput_interval_s > 0 and not wave.memory_exceeded
+            else 0.0
+        )
         token_s_device = output_throughput / self.dp / self.pp / self.tp
         parallel = format_parallel_label(
             self.model_runner.model.model_config.parallel_config,
@@ -724,6 +723,8 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
             memory_info["device_memory_available_gb"],
         ]
         result_df = pd.DataFrame(columns=DISAGG_COLUMNS, data=[data]).round(3)
+        if not decode_flag and prompt_length != input_length:
+            result_df["mean_input_tokens"] = prompt_length
         summary.set_summary_df(result_df)
 
         early_stop_reason = None

@@ -236,6 +236,8 @@ class AggThroughputOptimizer(BaseThroughputOptimizer):
         cache_reservation_gb = self._multimodal_cache_reservation_bytes(optimizer_data) / 1024**3
         memory_left = metrics.memory_left_gb - cache_reservation_gb
         prefill_memory_left = metrics.prefill_memory_left_gb - cache_reservation_gb
+        if min(memory_left, prefill_memory_left) < 0:
+            metrics.output_throughput = 0.0
         token_s_device = metrics.output_throughput / self.dp / self.pp / self.tp
         parallel = format_parallel_label(
             self.model_runner.model.model_config.parallel_config,
@@ -350,6 +352,9 @@ class AggThroughputOptimizer(BaseThroughputOptimizer):
         data.append(metrics.output_throughput / output_length)
         rows = [data]
         if variable_input_mode:
+            requests = self._last_aggregation_timeline.requests
+            columns.append("mean_input_tokens")
+            data.append(sum(request.prompt_length for request in requests) / len(requests))
             columns.insert(columns.index("output_length"), "num_input_tokens")
             data.insert(columns.index("output_length") - 1, "all")
             columns.insert(columns.index("concurrency"), "request_ratio")
@@ -369,6 +374,10 @@ class AggThroughputOptimizer(BaseThroughputOptimizer):
                 detail_row[columns.index("percentage_breakdowns(p)")] = None
                 detail_row[columns.index("percentage_breakdowns(d)")] = None
                 rows.append(detail_row)
+
+        elif scalar_image_budget:
+            columns.append("mean_input_tokens")
+            data.append(input_length + scalar_image_budget)
 
         result_df = pd.DataFrame(columns=columns, data=rows).round(3)
         early_stop_reason = None
