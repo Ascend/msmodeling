@@ -304,7 +304,7 @@ Common verification issues:
 | STRUCTURE_SCAN_EMPTY     | The structure scan finds no attention module | Check the model construction path and the installed source. |
 | EXPECTATION_DEGRADED (warning) | The case enables MTP or PP. Therefore, count verification is degraded. | Rerun strict verification with a basic case (no MTP, `pp_size=1`). |
 
-Note: For some correctly adapted models (such as DeepSeek V3.2), MoE gating uses the standard `torch.topk` path rather than a tensor_cast operator. In this case, verification relies on the MoE patch report from doctor to confirm adaptation completeness, and this is not treated as a problem.
+Note: For some correctly adapted models (such as DeepSeek-V3.2), MoE gating uses the standard `torch.topk` path rather than a tensor_cast operator. In this case, verification relies on the MoE patch report from doctor to confirm adaptation completeness, and this is not treated as a problem.
 
 ## 12. Generating ST Guardrail Cases
 

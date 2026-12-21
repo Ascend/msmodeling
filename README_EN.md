@@ -110,7 +110,7 @@ Click a module name to expand the list of **supported features**.<br>
 🔹 Prefix Cache simulation<br>
 🔹 MTP, DFlash, and DSpark speculative decoding simulation<br>
 🔹 Compilation and graph optimization, and multi-stream compute-communication overlap<br>
-🔹 Quantization simulation, including `W8A8`, `W4A8`, `FP8`, `MXFP4`, and `HIF8`（beta）<br>
+🔹 Quantization simulation, including `W8A8`, `W4A8`, `FP8`, `MXFP4`, and `HIF8` (beta)<br>
 🔹 Parallelism and MoE extensions, including TP, DP, EP, PP, and DCP, as well as fine-grained parallelism such as Embedding TP and Vision TP<br>
 🔹 Switching among the Roofline, calibrated analytical, and Profiling performance models<br>
 🔹 Chrome Trace and debugging<br>
@@ -123,7 +123,7 @@ Click a module name to expand the list of **supported features**.<br>
 
 🔹 Throughput optimization for LLM and VLM workloads under constraints such as TTFT, TPOT, and serving cost<br>
 🔹 PD modes, including colocation, disaggregation, and ratio-based deployment<br>
-🔹 Parallel strategy search, including TP, EP, MOE-DP, PP, and DCP<br>
+🔹 Parallel strategy search, including TP, EP, MoE-DP, PP, and DCP<br>
 🔹 MTP, DFlash, and DSpark speculative decoding configuration search, with support for joint search with PP<br>
 🔹 Chunked prefill simulation<br>
 🔹 Prefix Cache simulation<br>
@@ -144,7 +144,7 @@ Click a module name to expand the list of **supported features**.<br>
 </details>
 
 <details>
-<summary><b>Serving Optimization Based on Real-World Measurements</b></summary>
+<summary><b>Measurement-Based Serving Optimization</b></summary>
 
 🔹 Serving framework optimization based on real-world measurements using particle swarm optimization (PSO) and Early Rejection, as well as AI agent closed-loop optimization<br>
 🔹 Multi-engine support, including vLLM and MindIE, as well as evaluation strategies<br>
@@ -160,14 +160,14 @@ MindStudio Modeling (msModeling) is a neural network inference performance simul
 
 ## ⚙️ Features
 
-msModeling provides modules for model inference performance simulation, serving performance simulation, and serving optimization based on real-world measurements. These modules cover the corresponding performance simulation and optimization scenarios. For coverage of supported models and features, see the [Model and Feature Support Matrix](./docs/en/user_guide/support_matrix/support_matrix_user_guide.md).
+msModeling provides modules for model inference performance simulation, serving performance simulation, and measurement-based serving optimization. These modules cover the corresponding performance simulation and optimization scenarios. For coverage of supported models and features, see the [Model and Feature Support Matrix](./docs/en/user_guide/support_matrix/support_matrix_user_guide.md).
 
 | Feature | Description |
 |---------|--------|
 | [**Model Inference Performance Simulation**](./docs/en/user_guide/msmodeling_tensor_cast_user_guide.md) | The model simulation module intercepts PyTorch computation graphs, simulates inference using specified device profiles, and outputs operator-level performance breakdowns, memory usage, operator shapes, and Chrome Trace. |
 | [**Serving Performance Simulation**](./docs/en/user_guide/msmodeling_throughput_optimizer_user_guide.md) | The throughput optimization simulation module automatically searches for the optimal parallelism strategy and batch configuration under SLO constraints. It supports PD colocation, PD disaggregation, and PD ratio-based deployment. |
 | [**Model Template Graph**](./template_engine/README.md) | Collects samples and builds templates through a Skill or the CLI, which throughput optimization and `text_generate` then use automatically. Within template coverage, it generates computation graphs directly, reducing the graph-capture overhead of forward and compile. For uncovered configurations, it falls back to native simulation. It supports routing logs and a template-disabled comparison. |
-| [**Serving Optimization Based on Real-World Measurements**](./docs/en/user_guide/msmodeling_optix_user_guide.md) | Serving optimization based on real-world measurements uses the PSO algorithm to automatically search for optimal deployment parameters that satisfy latency constraints on real serving frameworks such as vLLM and MindIE. msModeling and OptiX must be installed in a uv virtual environment. vLLM, MindIE, and benchmark tools use the system deployment environment by default. |
+| [**Measurement-Based Serving Optimization**](./docs/en/user_guide/msmodeling_optix_user_guide.md) | Measurement-based serving optimization uses the PSO algorithm to automatically search for optimal deployment parameters that satisfy latency constraints on real serving frameworks such as vLLM and MindIE. msModeling and OptiX must be installed in a uv virtual environment. vLLM, MindIE, and benchmark tools use the system deployment environment by default. |
 
 ## 🚀 Quick Start
 
@@ -179,7 +179,7 @@ For environment dependencies and installation instructions, see the [msModeling 
 
 ## 📘 User Guide
 
-For detailed usage instructions for each tool, refer to the `README` file in its source code repository, or jump directly via the links in the function introduction table above.
+For detailed usage instructions for each tool, refer to the `README` file in its source code repository, or jump directly via the links in the preceding feature table.
 
 ## 🌐 Live Demo
 
@@ -206,12 +206,12 @@ Contributions to the project are welcome. For detailed contribution procedures, 
 
 ### Dev Container Development Environment
 
-The repository provides a VS Code Dev Container based on Python 3.11. For the startup method, automatic initialization content, and the unified build and UT entry point, see the [Dev Container Guide](.devcontainer/README.md).
+The repository provides a VS Code Dev Container based on Python 3.11. For the startup method, automatic initialization content, and the unified build and unit test entry point, see the [Dev Container Guide](.devcontainer/README.md).
 
 ### AI Native Development
 
 This repository supports AI-assisted issue drafting and review, end-to-end delivery from issue to PR/CI, multi-role and inline PR review, and
-closed-loop handling of openLiBing CI failures. The unified entry point for AI is [AGENTS.md](AGENTS.md). For workflow descriptions and business examples, see
+closed-loop handling of openLiBing CI failures. The unified entry point for AI is [AGENTS.md](AGENTS.md). For workflow descriptions and service examples, see
 the [AI Native Development Guide](docs/ai-native/README.md).
 
 - Use the `gitcode` CLI for all GitCode remote operations.

@@ -1,5 +1,7 @@
 # msModeling Installation Guide
 
+This document describes how to install msModeling, covering online, offline, and source installation, as well as installation verification, uninstallation, and upgrade. It applies if you need to deploy msModeling in Linux, macOS, or Windows environments.
+
 <br>
 
 ## 1. Installation Instructions
@@ -16,41 +18,11 @@ The tool supports the following installation methods: [online installation](#21-
 
 ### 2.1 Online Installation
 
-**Linux/macOS Environment**
-
-If your device has internet access, you can automatically download and install the tool with one command. See the MindStudio [Download](https://www.hiascend.com/developer/software/mindstudio/download) page on the Ascend Community, select the product version, select the "Inference Development" scenario, select the msModeling tool, and then select "Online Installation" as the installation method. The system guides you through the remaining operations.
-
-**Windows Environment**
-
-Run the following commands in sequence to complete the installation (you can obtain the whl package link from the [release page](https://gitcode.com/Ascend/msmodeling/releases)):
-
-```bash
-# 1. Create and activate a virtual environment (a virtual environment is required to prevent damage to the execution environment)
-python -m venv .venv
-.venv\Scripts\activate
-# 2. Install msmodeling (the following is an example link)
-pip install https://gitcode.com/Ascend/msmodeling/releases/download/tag_MindStudio_26.2.0.B110_001/msmodeling-26.2.0-py3-none-any.whl
-```
+If your device has internet access, you can automatically download and install the tool with one command. See the MindStudio [Download](https://www.hiascend.com/en-sg/developer/software/mindstudio/download) page on the Ascend Community, select the product version, select the "Inference Development" scenario, select the msModeling tool, and then select "Online Installation" as the installation method. The system guides you through the remaining operations.
 
 ### 2.2 Offline Installation
 
-For devices in an environment without external network access, such as an enterprise intranet, download the complete offline installation package on a machine with internet access first, and then transfer it to the target device for installation.
-
-**Linux/macOS Environment**
-
-See the MindStudio [Download](https://www.hiascend.com/developer/software/mindstudio/download) page on the Ascend Community, select the product version, select the "Inference Development" scenario, select the msModeling tool, and then select "Offline Installation" as the installation method to obtain the corresponding installation package and operation instructions.
-
-**Windows Environment**
-
-Run the following commands in sequence to complete the installation (you can obtain the whl package link from the [release page](https://gitcode.com/Ascend/msmodeling/releases)):
-
-```bash
-# 1. Create and activate a virtual environment (a virtual environment is required to prevent damage to the execution environment)
-python -m venv .venv
-.venv\Scripts\activate
-# 2. Install msmodeling (the following is an example file name)
-pip install msmodeling-26.2.0-py3-none-any.whl
-```
+For devices in an environment without external network access, such as an enterprise intranet, download the complete offline installation package on a machine with internet access first, and then transfer it to the target device for installation. See the MindStudio [Download](https://www.hiascend.com/en-sg/developer/software/mindstudio/download) page on the Ascend Community, select the product version, select the "Inference Development" scenario, select the msModeling tool, and select "Offline Installation" as the installation method to obtain the corresponding installation package and operation instructions.
 
 ### 2.3 Source Installation
 
@@ -60,8 +32,8 @@ If you want to use the features of the latest code or modify the source code to 
 
 Source code compilation uses the standard MindStudio build environment in all cases.
 
-- For daily development or when you use a released image, see the [MindStudio Tool Development Environment Setup Guide](https://gitcode.com/Ascend/msot/blob/master/docs/en/common/dev_env_setup.md).
-- When you need to reproduce the environment from a base OS, perform source build verification, or run unit test verification, you must refer to the [MindStudio Unified Build Image Creation Guide](https://gitcode.com/Ascend/msot/blob/master/docs/en/common/docker_image_build_guide.md) and build the environment image on site from the openEuler base image.
+- For daily development or when you use a released image, see the [MindStudio Tool Development Environment Setup Guide](https://gitcode.com/Ascend/msot/blob/26.3.0/docs/en/common/dev_env_setup.md).
+- When you need to reproduce the environment from a base OS, perform source build verification, or run unit test verification, you must refer to the [MindStudio Unified Build Image Creation Guide](https://gitcode.com/Ascend/msot/blob/26.3.0/docs/en/common/docker_image_build_guide.md) and build the environment image on site from the openEuler base image.
 
 All subsequent source compilation and unit test commands in this document run in the specified image container or in a container of the environment image built on site. The CANN software package version, GCC version, and Python version follow the Unified Build Image Creation Guide, and this repository does not maintain them separately.
 
@@ -71,7 +43,7 @@ After you enter the interactive container shell opened by `ctr_in.py`, run the f
 
 ```bash
 cd ~
-git clone https://gitcode.com/Ascend/msmodeling.git
+git clone https://gitcode.com/Ascend/msmodeling.git -b 26.3.0
 ```
 
 #### 2.3.2 Compiling the Source Code
@@ -128,12 +100,12 @@ If the command runs without errors and displays help information, the installati
 
 ## 4. Uninstalling
 
-### 4.1 Installation Through the Ascend Community
+### 4.1 Uninstallation Through the Ascend Community
 
 1. Download the script.
 
    ```bash
-   curl -O https://inst.obs.cn-north-4.myhuaweicloud.com/26.2.0/ms_install.py
+   curl -O https://inst.obs.cn-north-4.myhuaweicloud.com/26.3.0/ms_install.py
    ```
 
    > [!NOTE]
@@ -149,11 +121,11 @@ If the command runs without errors and displays help information, the installati
    
    If the uninstallation is successful, the following information is printed:
 
-   ```text
+   ```output
    Successfully uninstalled 1 tool (msmodeling)
    ```
 
-### 4.2 Installation Through the `pip install` Command
+### 4.2 Uninstallation Through the `pip uninstall` Command
 
 Activate the Python virtual environment (venv) where msmodeling is installed, and run the following command:
 
@@ -178,7 +150,7 @@ pip show msmodeling
 
 ### 5.1 Method 1: Overwrite Upgrade
 
-Upgrading means uninstalling first and then installing. If you choose the overwrite upgrade, directly perform the installation as described in [2.1 Online Installation](#21-online-installation) and [2.2 Offline Installation](#22-offline-installation). The tool automatically uninstalls the old version and guides you through the overwrite installation.
+Upgrading means uninstalling first and then installing. If you choose the overwrite upgrade, directly perform the installation as described in [Online Installation](#21-online-installation) and [Offline Installation](#22-offline-installation). The tool automatically uninstalls the old version and guides you through the overwrite installation.
 
 ### 5.2 Method 2: Source Upgrade
 
@@ -189,7 +161,7 @@ If you choose the source upgrade, complete the upgrade as follows:
     ```bash
     cd msmodeling
     git fetch
-    git checkout 26.2.0
+    git checkout 26.3.0
     git pull
     ```
 
@@ -206,7 +178,7 @@ If you choose the source upgrade, complete the upgrade as follows:
     pip install --upgrade -e .
     ```
 
-When upgrading versions, pay attention to the version compatibility relationships. See [Release Notes](https://gitcode.com/Ascend/release-management/blob/master/MindStudio/26.2.0/release_notes.md).
+When upgrading versions, pay attention to the version compatibility relationships. See [Release Notes](https://gitcode.com/Ascend/release-management/blob/master/MindStudio/26.3.0/release_notes.md).
 
 ## 6. Appendix
 
@@ -225,4 +197,4 @@ OptiX child processes automatically strip the msModeling virtual environment and
 - If `--help` cannot display help information, first troubleshoot the virtual environment, `PYTHONPATH`, and dependency installation.
 - If the `cli` or `tensor_cast` module cannot be found, verify that the current directory is the repository root, or that `PYTHONPATH` is set correctly.
 - If the model configuration download fails, verify that the network can access Hugging Face. If the `HF_ENDPOINT` mirror is still unavailable, use a local model path instead.
-- If dependency installation fails, first verify that the virtual environment is activated. If you use `uv`, run `uv sync` again. If you use the pip method, upgrade `pip` and then run `pip install -r requirements.txt` and `pip install -e .` in sequence again, switching to a PyPI mirror when necessary.
+- If dependency installation fails, first verify that the virtual environment is activated. If you use `uv`, run `uv sync` again. If you use the pip method, upgrade `pip` and then run `pip install -e .` again, switching to a PyPI mirror when necessary.

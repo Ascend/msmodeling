@@ -18,11 +18,11 @@
 
 ### 2.1 在线安装
 
-若您的设备具备互联网访问能力，可通过一条命令自动完成工具的下载与安装。请参见昇腾社区 MindStudio [下载](https://www.hiascend.com/developer/software/mindstudio/download)页面，选择产品版本，选择“推理开发”使用场景，选择 msModeling 工具，并在安装方式中选择“在线安装”，系统将引导您完成后续操作。
+若您的设备具备互联网访问能力，可通过一条命令自动完成工具的下载与安装。请参见昇腾社区 MindStudio [下载](https://www.hiascend.com/zh/developer/software/mindstudio/download)页面，选择产品版本，选择“推理开发”使用场景，选择 msModeling 工具，并在安装方式中选择“在线安装”，系统将引导您完成后续操作。
 
 ### 2.2 离线安装
 
-对处于企业内网等无外网环境的设备，请先在可联网的机器上下载完整的离线安装包，再将其传输至目标设备进行安装。请参见昇腾社区 MindStudio [下载](https://www.hiascend.com/developer/software/mindstudio/download)页面，选择产品版本，选择“推理开发”使用场景，选择 msModeling 工具，并在安装方式中选择“离线安装”，获取对应的安装包及操作指引。
+对处于企业内网等无外网环境的设备，请先在可联网的机器上下载完整的离线安装包，再将其传输至目标设备进行安装。请参见昇腾社区 MindStudio [下载](https://www.hiascend.com/zh/developer/software/mindstudio/download)页面，选择产品版本，选择“推理开发”使用场景，选择 msModeling 工具，并在安装方式中选择“离线安装”，获取对应的安装包及操作指引。
 
 ### 2.3 源码安装
 

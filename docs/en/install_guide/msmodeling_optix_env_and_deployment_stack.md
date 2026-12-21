@@ -2,7 +2,7 @@
 
 Typical scenario: vLLM or MindIE is already deployed in the system, and msModeling is installed separately in a uv virtual environment.
 
-**1. Install msModeling (`uv`)**
+## 1. Installing msModeling (uv)
 
 ```bash
 cd /path/to/msmodeling
@@ -11,7 +11,7 @@ uv sync
 
 To verify: run `uv run msmodeling optix --help`.
 
-**2. Confirm That the System Deployment Stack Is Available**
+## 2. Confirming That the System Deployment Stack Is Available
 
 You can first run `deactivate` to exit the msModeling venv, and then check the commands in the system. For example:
 
@@ -25,9 +25,9 @@ vllm --help
 For MindIE scenarios, confirm that `mindieservice_daemon` is available, or that the installation pointed to by `MIES_INSTALL_PATH` is correct.
 
 > [!NOTE]
-> For the full deployment of the deployment stack, see [VLLM Server](https://docs.vllm.ai/projects/ascend/en/latest/quick_start.html), [MindIE Service](https://atomgit.com/Ascend/MindIE-Motor/blob/master/docs/en/user_guide/quick_start.md), and [AISBench Benchmark Tool Deployment](https://gitee.com/aisbench/benchmark/blob/master/README.md).
+> For the full deployment of the deployment stack, see [VLLM Server](https://docs.vllm.ai/projects/ascend/en/latest/quick_start.html), [MindIE Service](https://gitcode.com/Ascend/MindIE-Motor/blob/v3.3.0/docs/en/user_guide/quick_start.md), and [AISBench Benchmark Tool Deployment](https://gitee.com/aisbench/benchmark/blob/master/README.md).
 
-**3. Optional: Specify the Deployment Root Directory**
+## 3. Optional: Specifying the Deployment Root Directory
 
 Configure this only when the system PATH cannot find the correct command:
 
@@ -35,14 +35,14 @@ Configure this only when the system PATH cannot find the correct command:
 export OPTIX_DEPLOY_PATH=/path/to/custom-deploy-root
 ```
 
-You can also write it into `optix/config.toml`. For field descriptions, see [Configuration File Description](../user_guide/optix/configuration.md#7-configuration-file-description) in the *User Guide*, specifically "Advanced Configuration → Deployment Environment `[deploy]`":
+You can also write it into `optix/config.toml`. For field descriptions, see [Configuration File Description](../user_guide/optix/configuration.md#7-configuration-file-description), specifically "Advanced Configuration → Deployment Environment `[deploy]`":
 
 ```toml
 [deploy]
 path_prefix = "/path/to/custom-deploy-root"
 ```
 
-**4. Run OptiX for Serving Optimization Through Real-World Testing in the msModeling venv**
+## 4. Running OptiX in the msModeling Virtual Environment
 
 ```bash
 source /path/to/msmodeling/.venv/bin/activate
@@ -51,7 +51,7 @@ msmodeling optix -e vllm -b ais_bench
 
 If you set `OPTIX_DEPLOY_PATH` in the preceding step, keep it exported.
 
-**5. Confirm the Logs**
+## 5. Confirming the Logs
 
 If the startup log contains information such as `[optix/env] ... deploy command vllm → /usr/local/bin/vllm`, the subprocess uses the system deployment stack instead of the msModeling venv.
 

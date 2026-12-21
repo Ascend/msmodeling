@@ -1,3 +1,7 @@
+# OptiX Configuration Parameter Reference
+
+[User Guide](../msmodeling_optix_user_guide.md) | [Plugins and Modes](plugin_and_modes.md) | [Configuration Parameters](configuration.md) | [Commands and Results](commands_and_results.md) | [Environment and Troubleshooting](troubleshooting.md)
+
 <a id="7-configuration-file-description"></a>
 
 ## 1 Configuration File Description
@@ -17,8 +21,9 @@ The optimization configuration file is located at `./msmodeling/optix/config.tom
 | `[health_check]` | Runtime log anomaly detection (optional) | [Advanced Configuration → Log Detection](#log-detection) |
 
 <a id="optimization-parameters"></a>
+<a id="11-optimization-parameters"></a>
 
-### 1.1 Optimization Parameters
+## 2 Optimization Parameters
 
 > **Note**: You are advised to fill in the following parameters explicitly in `config.toml`. Fields such as `n_particles`, `iters`, each penalty coefficient, `ttft_slo`, `tpot_slo`, and `service` have code default values. However, for the first run, you are advised to configure them explicitly according to the service latency requirements (SLOs) to avoid default values that do not meet expectations.
 
@@ -61,15 +66,17 @@ When `ttft_penalty > 0` and `tpot_penalty = 0`, the final selector chooses the g
 > You can configure the number of seeds and the number of iterations according to the estimated time. The time consumed by a single seed is the time to start the service plus the time for the test data. For example, if it takes 15 min for you to start the service and complete the test, and you are willing to spend 8 hours on optimization, you can run about 50 seeds in total. You are advised to set `n_particles=8` and `iters=4` (the number of seeds is about twice the number of iterations).
 
 <a id="benchmark-tool-parameters"></a>
+<a id="12-benchmark-tool-parameters"></a>
 
-### 1.2 Benchmark Tool Parameters
+## 3 Benchmark Tool Parameters
 
 <details open>
 <summary>Using the AISBench Benchmark Tool</summary>
 
 <a id="aisbench-tool-parameters"></a>
+<a id="13-aisbench-tool-parameters"></a>
 
-### 1.3 AISBench Tool Parameters
+### 3.1 AISBench Tool Parameters
 
 When you use the ais_bench benchmark tool, modify the `[ais_bench.command]` parameters in `config.toml`. You can refer to [AISBench Quick Start](https://github.com/AISBench/benchmark/blob/master/docs/source_zh_cn/get_started/quick_start.md) for modification.
 
@@ -85,14 +92,14 @@ When you use the ais_bench benchmark tool, modify the `[ais_bench.command]` para
 <summary>Using the vllm_benchmark Benchmark Tool</summary>
 
 <a id="vllm_benchmark-tool-parameters"></a>
+<a id="14-vllm_benchmark-tool-parameters"></a>
 
-### 1.4 `vllm_benchmark` Tool Parameters
+### 3.2 `vllm_benchmark` Tool Parameters
 
 When you use the vllm_benchmark benchmark tool, modify the `[vllm_benchmark.command]` parameters in `config.toml`:
 
 | Parameter | Optional/Required | Description |
 | --- | --- | --- |
-| --mode | Optional | Optimization process. `standard` is the existing general optimization process, which can include PSO search and FineTune, and is also the default value. `pd_disagg` searches Prefill and Decode separately and then recommends a ratio. It is enabled only when you explicitly specify `--mode pd_disagg`. If you do not pass this parameter, the legacy optimization process is used. |
 | host | Required | Host IP address. It must be consistent with the `host` in `[vllm.command]`. You can set it to `127.0.0.1`. |
 | port | Required | Port number. It must be consistent with the `port` in `[vllm.command]`. |
 | model | Required | Model path. It must be consistent with the `model` in `[vllm.command]`. |
@@ -103,15 +110,17 @@ When you use the vllm_benchmark benchmark tool, modify the `[vllm_benchmark.comm
 </details>
 
 <a id="serving-parameters"></a>
+<a id="15-serving-parameters"></a>
 
-### 1.5 Serving Parameters
+## 4 Serving Parameters
 
 <details open>
 <summary>Using the vLLM Serving Framework</summary>
 
 <a id="vllm-serving-parameters"></a>
+<a id="16-vllm-serving-parameters"></a>
 
-### 1.6 vLLM Serving Parameters
+### 4.1 vLLM Serving Parameters
 
 When you use the vLLM framework, modify the `[vllm.command]` parameters in `config.toml`:
 
@@ -133,8 +142,9 @@ others = ""
 | others | Optional | Appends fixed parameters. Use spaces to separate parameters. For example, `--tensor-parallel-size 2 --no-enable-prefix-caching`. The default is empty. |
 
 <a id="vllm-custom-parameter-optimization"></a>
+<a id="17-vllm-custom-parameter-optimization"></a>
 
-### 1.7 vLLM Custom Parameter Optimization
+### 4.2 vLLM Custom Parameter Optimization
 
 The optimization tool supports adding vLLM parameters to the optimization through `[[vllm.target_field]]`. Depending on how a parameter takes effect, there are two configuration methods:
 
@@ -154,7 +164,10 @@ These variables enter the vLLM child process environment directly and are not co
 
 > **Variable reference rule**: `others` is only used for fixed parameters. To explicitly expand a field of the environment variable type, use `$` followed by the field name in uppercase.
 
-#### Example 1: vLLM Environment Variable Optimization
+<a id="example-1-vllm-environment-variable-optimization"></a>
+<a id="171-example-1-vllm-environment-variable-optimization"></a>
+
+#### 4.2.1 Example 1: vLLM Environment Variable Optimization
 
 When the parameter to be optimized is itself a vLLM environment variable, only add it to `[[vllm.target_field]]`:
 
@@ -167,7 +180,10 @@ dtype_param = ["fork", "spawn"]
 value = "fork"
 ```
 
-#### Example 2: CLI Parameter Optimization
+<a id="example-2-cli-parameter-optimization"></a>
+<a id="172-example-2-cli-parameter-optimization"></a>
+
+#### 4.2.2 Example 2: CLI Parameter Optimization
 
 After you declare `config_position = "run"`, the tool automatically renders the field name as a `--kebab-case` parameter with the same name and appends it to `vllm serve`. You do not need to reference it in `others`.
 
@@ -208,8 +224,9 @@ Generated:
 An empty string candidate indicates that the parameter is not appended. A TOML single-quoted literal can directly contain JSON double quotes. If you use a double-quoted string, write the double quotes inside the JSON as `\"`.
 
 <a id="common-vllm-optimization-fields"></a>
+<a id="18-common-vllm-optimization-fields"></a>
 
-### 1.8 Common vLLM Optimization Fields
+### 4.3 Common vLLM Optimization Fields
 
 | Field Name | `dtype` | Description |
 | --- | --- | --- |
@@ -226,10 +243,11 @@ An empty string candidate indicates that the parameter is not appended. A TOML s
 <summary>Using the MindIE Serving Framework</summary>
 
 <a id="mindie-serving-parameters"></a>
+<a id="19-mindie-serving-parameters"></a>
 
-### 1.9 MindIE Serving Parameters
+### 4.4 MindIE Serving Parameters
 
-When you use the MindIE framework, modify the `[mindie.command]` parameters in `config.toml`. You can refer to [MindIE Server Configuration Parameters](https://www.hiascend.com/document/detail/zh/mindie/20RC1/mindieservice/servicedev/mindie_service0285.html) for modification. For serving parameters, you can directly specify the parameter range. For example, to configure the optimization search space of `max_batch_size` as 10 to 400:
+When you use the MindIE framework, modify the `[mindie.command]` parameters in `config.toml`. You can refer to [MindIE Server Configuration Parameters](https://www.hiascend.com/document/detail/en/mindie/20RC1/mindieservice/servicedev/mindie_service0285.html) for modification. For serving parameters, you can directly specify the parameter range. For example, to configure the optimization search space of `max_batch_size` as 10 to 400:
 
 ```toml
 [[mindie.target_field]]
@@ -253,8 +271,9 @@ dtype_param = "max_batch_size"
 ```
 
 <a id="common-mindie-optimization-fields"></a>
+<a id="110-common-mindie-optimization-fields"></a>
 
-### 1.10 Common MindIE Optimization Fields
+### 4.5 Common MindIE Optimization Fields
 
 | Field Name | `config_position` | `dtype` | Description |
 | --- | --- | --- | --- |
@@ -270,7 +289,10 @@ dtype_param = "max_batch_size"
 
 </details>
 
-#### `target_field` Configuration File Description
+<a id="target_field-configuration-file-description"></a>
+<a id="1101-target_field-configuration-file-description"></a>
+
+#### 4.5.1 `target_field` Configuration File Description
 
 | Field | Meaning | Example |
 | --- | --- | --- |
@@ -282,7 +304,10 @@ dtype_param = "max_batch_size"
 | min/max | Lower and upper bounds of the search interval (effective for `int`/`float`/`range`). When `min == max`, the field is regarded as a constant and does not participate in the search. For `enum`, the actual candidates are given by `dtype_param`. For derived types, set both `min` and `max` to 0. | — |
 | constant | Optional. After you set a value, the field is fixed to that value and does not participate in the PSO search (the tool writes it when it automatically rewrites `CONCURRENCY`/`REQUESTRATE`). | — |
 
-#### `dtype` Types Supported by `target_field`
+<a id="dtype-types-supported-by-target_field"></a>
+<a id="1102-dtype-types-supported-by-target-field"></a>
+
+#### 4.5.2 `dtype` Types Supported by `target_field`
 
 | Category | `dtype` | Meaning | `dtype_param` Format |
 | --- | --- | --- | --- |
@@ -306,15 +331,18 @@ dtype_param = "max_batch_size"
 <details>
 <summary>Advanced Configuration</summary>
 
+## 5 Advanced Configuration
+
 <a id="deployment-environment"></a>
+<a id="111-deployment-environment"></a>
 
-### 1.11 Deployment Environment
+### 5.1 Deployment Environment
 
-When measured serving optimization starts vLLM, MindIE, or a benchmark tool, optix first removes variables related to the msmodeling virtual environment, and then locates the deployment root directory according to the following configuration. The `bin/` directory should contain `vllm`, `ais_bench`, and so on. The deployment environment configuration is located in `[deploy]` in `config.toml`:
+When measurement-based serving optimization starts vLLM, MindIE, or a benchmark tool, optix first removes variables related to the msmodeling virtual environment, and then locates the deployment root directory according to the following configuration. The `bin/` directory should contain `vllm`, `ais_bench`, and so on. The deployment environment configuration is located in `[deploy]` in `config.toml`:
 
 | Parameter | Required | Description |
 | --- | --- | --- |
-| path_prefix | Optional | Deployment root directory, used to override the default system PATH. If it is not set, the tool directly uses the system PATH after stripping the msmodeling venv, which has the same effect as `OPTIX_DEPLOY_PATH`. |
+| path_prefix | Optional | Deployment root directory. The tool prepends its `bin/` directory to the PATH after stripping the msmodeling virtual environment. If a command is not found there, the tool continues to search the original PATH. `OPTIX_DEPLOY_PATH` takes precedence over this configuration. |
 
 ```toml
 # Enable this only when the system PATH cannot find vllm, ais_bench, and so on
@@ -323,8 +351,9 @@ When measured serving optimization starts vLLM, MindIE, or a benchmark tool, opt
 ```
 
 <a id="result-storage-and-fine-tuning"></a>
+<a id="112-result-storage-and-fine-tuning"></a>
 
-### 1.12 Result Storage and Fine-Tuning
+### 5.2 Result Storage and Fine-Tuning
 
 When only the TTFT penalty is enabled (`ttft_penalty > 0` and `tpot_penalty = 0`), the final candidate comparison first selects the candidates whose TTFT is lower than the SLO, and then chooses the one with the highest generation throughput. If all candidates exceed the TTFT SLO, it chooses the one with the lowest TTFT. When FineTune is disabled, the tool stops the services that it manages itself after the retest. External services with `manage_simulator_lifecycle=false` are managed by the caller.
 
@@ -341,10 +370,11 @@ pso_top_k = 0
 ```
 
 <a id="benchmark-early-exit"></a>
+<a id="113-benchmark-early-exit"></a>
 
-### 1.13 Benchmark Early Exit
+### 5.3 Benchmark Early Exit
 
-Benchmark early exit is used to terminate ordinary PSO candidates whose performance is significantly worse than historical complete results in advance, reducing the time of measured serving optimization. This feature is disabled by default and currently supports only `-e vllm`.
+Benchmark early exit is used to terminate ordinary PSO candidates whose performance is significantly worse than historical complete results in advance, reducing the time of measurement-based serving optimization. This feature is disabled by default and currently supports only `-e vllm`.
 
 Early exit applies only to ordinary PSO evaluation. Baseline, request-rate calibration, refinement, and re-testing of the optimal candidate are not terminated in advance, ensuring that the baseline and final results are complete.
 
@@ -369,7 +399,7 @@ You are advised to enable it as follows:
 
 1. Set `action = "report"` and complete one optimization round.
 2. Check `data_storage_*.csv` and `metrics_samples_*.csv`.
-3. After confirming that there are no obvious misjudgments, change `action` to `"terminate"`.
+3. After confirming that there are no obvious misjudgments, change `action` to "terminate".
 4. Continue optimization with the same model, data set, and service load.
 
 > [!NOTE]
@@ -383,8 +413,9 @@ You are advised to enable it as follows:
 - Early exit is used to identify candidates for which the service is normal but the performance is poor. It cannot replace handling of service startup failures, health checks, or request failures.
 
 <a id="log-detection"></a>
+<a id="114-log-detection"></a>
 
-### 1.14 Log Detection
+### 5.4 Log Detection
 
 Checks for exception information in logs, distinguishes fatal errors from retryable errors, and implements intelligent error handling and retry mechanisms. The detectable error types include out of memory (OOM), device faults (NPU), network errors, and IO errors. Fatal errors (such as OOM and NPU faults) immediately stop the scheduler, and retryable errors (such as network jitter and IO failures) trigger automatic retries (up to 3 times). The log detection configuration is located in `[health_check]` in `config.toml`:
 
@@ -426,15 +457,19 @@ io_error = []
 </details>
 
 <a id="ternary-derived-type-examples"></a>
+<a id="115-ternary-derived-type-examples"></a>
 
-### 1.15 Ternary Derived Type Examples
+## 6 Ternary Derived Type Examples
 
-#### Scenario 1: `dp` Automatically Derived from the Total Number of Devices
+<a id="scenario-1-dp-automatically-derived-from-the-total-number-of-devices"></a>
+<a id="1151-scenario-1-dp-automatically-derived-from-the-total-number-of-devices"></a>
+
+### 6.1 Scenario 1: `dp` Automatically Derived from the Total Number of Devices
 
 `tp` and `pp` are adjustable parameters, and `dp` is automatically derived from the total number of devices (16) (`dp = 16 ÷ (tp × pp)`):
 
 > [!NOTE]
-> `ternary_factories` requires that the product of the dependent fields can legally derive the derived field. For `dtype = "int"`, `product` must be divisible by the product of the dependent fields. Otherwise, priority repair is triggered. Limiting the enum candidates of `tp` and `pp` so that the product is divisible by `product` is the best practice.
+> `ternary_factories` requires that the product of the dependent fields can legally derive the derived field. For `dtype = "int"`, `product` must be divisible by the product of the dependent fields. Otherwise, priority repair is triggered. Limiting the enum candidates of `tp` and `pp` so that their product divides `product` evenly is the best practice.
 
 ```toml
 # Method 1 (best practice): Limit the enum candidates of tp and pp to ensure tp × pp ≤ 16
@@ -495,12 +530,8 @@ config_position = "BackendConfig.ModelDeployConfig.ModelConfig.0.dp"
 min = 0
 max = 0
 dtype = "ternary_factories"
-dtype_param = {
-  target_names = ["tp", "pp"],
-  product = 32,
-  dtype = "int",
-  priority_policy = "balanced"   # balanced is the default, and you can omit it
-}
+# balanced is the default, and you can omit priority_policy
+dtype_param = {target_names = ["tp", "pp"], product = 32, dtype = "int", priority_policy = "balanced"}
 ```
 
 ```toml
@@ -512,13 +543,8 @@ config_position = "BackendConfig.ModelDeployConfig.ModelConfig.0.dp"
 min = 0
 max = 0
 dtype = "ternary_factories"
-dtype_param = {
-  target_names = ["tp", "pp"],
-  product = 32,
-  dtype = "int",
-  priority_policy = "fixed",
-  priority = ["tp", "pp"]        # tp has a high priority: keep tp as much as possible and adjust pp first
-}
+# tp has a high priority: keep tp as much as possible and adjust pp first
+dtype_param = {target_names = ["tp", "pp"], product = 32, dtype = "int", priority_policy = "fixed", priority = ["tp", "pp"]}
 # Example: tp=8, pp=3 (invalid):
 #   stage1: Fix tp=8 and find the nearest valid value in the pp candidates → pp=4, dp=1
 #   If stage1 fails, proceed to stage2: both fields can be adjusted, and the search is performed in ascending order of distance

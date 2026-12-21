@@ -6,7 +6,7 @@
 >
 > **This service is intended for single-user, single-host use only.** Do not run it on a multi-user shared host. If the service process runs with high privileges (root/administrator), it poses a local privilege escalation risk.
 
-This document is intended for everyday Modeling users and developers who are about to integrate the project. It helps you quickly understand what the tool can do, how to launch simulations from the Web UI or the CLI, how to interpret results, and how to configure parameters for different business scenarios.
+This document is intended for everyday msModeling users and developers who are about to integrate the project. It helps you quickly understand what the tool can do, how to launch simulations from the Web UI or the CLI, how to interpret results, and how to configure parameters for different service scenarios.
 
 If you only want to start the Web UI, run the launcher in the repository root (with the venv activated):
 
@@ -32,7 +32,7 @@ After startup, open `http://127.0.0.1:5173` in your browser. The frontend automa
 
 ## 1 Tool Positioning
 
-Modeling is a simulation tool for model inference performance analysis. Its core capabilities include:
+msModeling is a simulation tool for model inference performance analysis. Its core capabilities include:
 
 - Predict operator latency, memory usage, communication overhead, and overall inference time based on device profiles without real hardware or a full environment for running a real LLM.
 - Support LLM text inference, VL multimodal inference, Diffusion Transformer inference for video generation, and serving throughput optimization.
@@ -56,7 +56,7 @@ The entry points most relevant to you in the repository are as follows:
 
 For the complete environment setup steps (cloning the repository, creating a virtual environment, installing dependencies, and configuring `PYTHONPATH` and Hugging Face access), see the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md).
 
-> **NOTE**: The Web UI supports installation and startup from source code only; installation and startup from a whl package are not supported.
+> **NOTE**: The Web UI supports installation and startup from source code only. Installation and startup from a whl package are not supported.
 
 If the environment is already set up, starting the Web UI from the repository root generally requires no additional configuration. The tool reads model configurations, commonly from Hugging Face, ModelScope, or a local model directory. If Hugging Face is inaccessible from your network, you can select `modelscope` in the `remote-source` field of the Web UI, or configure the `HF_ENDPOINT` mirror as described in the installation guide.
 
@@ -95,7 +95,7 @@ The Web UI uses a frontend-backend separated architecture.
 cd web_ui/frontend && npm install
 ```
 
-Also ensure that the Python dependencies are installed (see the [Installation Guide](../install_guide/msmodeling_install_guide.md) for details):
+Also ensure that the Python dependencies are installed (see the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md) for details):
 
 ```bash
 uv sync  # or pip install -e .
@@ -150,7 +150,7 @@ The workspace of each Tab is divided into an upper and a lower part:
 3. Click the **▶ Run** button to submit the job. After a successful submission, a Toast notification appears (including the job ID).
 4. The result pane automatically switches to the running state, showing a spinning icon and progress text. You can view the logs or cancel the job at any time.
 5. After the job completes, the result pane shows the summary conclusion, scatter/line charts, memory analysis, operator details, and so on.
-6. If you set multi-value fields (such as a concurrency list or a TP list), the system automatically expands them into multiple cases, and the result area groups and displays them in a multi-case view.
+6. If you set multi-value fields (such as a concurrency list or a TP list), the system automatically expands them into multiple cases, and the result pane groups and displays them in a multi-case view.
 7. Click **History** in the top navigation bar to view all historical jobs. Click a job to view its results directly.
 
 > **Tip**: You cannot switch Tabs while a job is running (a warning appears). Wait for the job to complete or cancel it before switching.
@@ -182,9 +182,9 @@ VL adds image input parameters on top of the LLM simulation.
 | ep-size                              | Number of Expert Parallel workers, commonly used for MoE models |
 | num-mtp-tokens                       | Number of MTP tokens, available for models that support MTP, such as DeepSeek |
 | prefix-cache-hit-rate                | Prefix Cache hit rate, in the range [0,1), used to estimate the reuse benefit of prefill tokens |
-| quantize-linear-action               | Quantization method for Linear layers, for example, `W8A8_DYNAMIC`, `FP8`, `MXFP4`, or `HIF8`（beta） |
+| quantize-linear-action               | Quantization method for Linear layers, for example, `W8A8_DYNAMIC`, `FP8`, `MXFP4`, or `HIF8` (beta) |
 | quantize-non-expert-linear-action    | Quantization override for non-expert Linear layers, mainly used for DeepSeek V4. It applies to attention projections, dense MLP, and shared experts, while routed MoE experts still use `quantize-linear-action` |
-| quantize-attention-action            | Quantization method for KV Cache/Attention, for example, `disabled`, `int8`, `fp8`, or `hif8`（beta） |
+| quantize-attention-action            | Quantization method for KV Cache/Attention, for example, `disabled`, `int8`, `fp8`, or `hif8` (beta) |
 | image-height/image-width             | VL image size |
 
 ### 4.2 Minimal LLM Example: Single-Chip Decode
@@ -375,10 +375,10 @@ This tool simulates the Diffusion Transformer forward process and is commonly us
 | --sample-step            | Number of denoise steps |
 | --dtype                  | `float16`, `float32`, or `bfloat16` |
 | --num-devices            | Total number of devices |
-| --ulysses-size           | Ulysses sequence parallel size; without CFG parallel, must equal `--num-devices`; with CFG parallel, `--num-devices` must be twice this value |
-| --use-cfg                | Enable CFG |
-| --cfg-parallel           | Use CFG parallelism |
-| --dit-cache              | Enable DiT block cache |
+| --ulysses-size           | Ulysses sequence parallel size. Without CFG parallel, this value must equal `--num-devices`. With CFG parallel, `--num-devices` must be twice this value. |
+| --use-cfg                | Enable CFG. |
+| --cfg-parallel           | Use CFG parallelism. |
+| --dit-cache              | Enable DiT block cache. |
 | --cache-step-range       | Step range in which DiT Cache takes effect, in the `start,end` format |
 | --cache-step-interval    | Refresh the cache every N steps. 1 is equivalent to no reuse. |
 | --cache-block-range      | Block cache range, in the `start,end` format |
@@ -502,7 +502,7 @@ The deployment mode names in the Web UI are:
 | Web UI Name          | CLI Parameters | Applicable Scenario |
 | --- | --- | --- |
 | PD aggregation       | Default. Do not add `--disagg` or `--enable-optimize-prefill-decode-ratio`. | Prefill and decode are deployed together on the same type of instance. Run a baseline and compare across multiple chips first. |
-| PD disaggregation    | Add `--disagg` | Analyze prefill and decode separately, evaluating their capabilities under TTFT or TPOT constraints. |
+| PD disaggregation    | Add `--disagg`. | Analyze prefill and decode separately, evaluating their capabilities under TTFT or TPOT constraints. |
 | PD ratio             | Add `--enable-optimize-prefill-decode-ratio` and specify the number of devices per P/D instance. | In a PD-disaggregation architecture, find the ratio of prefill to decode instances. |
 
 ### 6.2 PD Aggregation: Offline Throughput Optimization
@@ -626,7 +626,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
   --prefill-devices-per-instance 4 \
   --decode-devices-per-instance 4 \
   --ttft-limit 10000 \
-  --tpot-limit 3000 \
+  --tpot-limit 3000
 ```
 
 The core idea of PD ratio is to calculate the Prefill QPS and Decode QPS separately, and then find a more balanced prefill/decode instance ratio.
@@ -832,9 +832,9 @@ You are advised to run [16,32,64,128] in the first round, and then scan finely a
 | Obvious memory pressure | Try `int8` attention or `fp8` |
 | mxfp4 scheme evaluation | Use `mxfp4`, and adjust `mxfp4-group-size` when necessary. |
 
-When evaluating A5 HIF8（beta）, select an A5 device and set `quantize-linear-action` to `HIF8`（beta）. By default, dynamic per-token activation, per-output-channel weight, and FP32 scale are used. You can configure overrides for non-expert layers with `quantize-non-expert-linear-action`.
+When evaluating A5 HIF8 (beta), select an A5 device and set `quantize-linear-action` to `HIF8` (beta). By default, dynamic per-token activation, per-output-channel weight, and FP32 scale are used. You can configure overrides for non-expert layers with `quantize-non-expert-linear-action`.
 
-Attention/KV is configured independently with `quantize-attention-action`. Selecting `HIF8`（beta） means that the KV Cache is stored in HIF8（beta） and Attention is computed in BF16 (for performance simulation only); it does not mean HIF8（beta） Attention matrix computation is used. Linear quantization options do not automatically change the Attention/KV configuration.
+Attention/KV is configured independently with `quantize-attention-action`. Selecting `HIF8` (beta) means that the KV Cache is stored in HIF8 (beta) and Attention is computed in BF16 (for performance simulation only). It does not mean that HIF8 (beta) Attention matrix computation is used. Linear quantization options do not automatically change the Attention/KV configuration.
 
 Note: The simulation tool focuses on performance and resource estimation and does not replace real accuracy evaluation. The quality of the quantized model still needs to be verified through accuracy tests.
 

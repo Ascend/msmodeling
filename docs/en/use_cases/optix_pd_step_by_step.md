@@ -1,6 +1,8 @@
-# Use Case: Searching for PD Disaggregation Serving Parameters and Instance Ratios with PSO
+# Use Case: Step-by-Step Search for PD Disaggregation Parameters and Service Deployment
 
-New to this feature? See the [Quick Start Guide](../quick_start/optix_pso_pd_disaggregation.md) first to copy the configuration, run the commands, and check the results of a concrete example. This document provides the complete parameter descriptions and advanced configurations.
+<a id="running-the-complete-process-with-a-single-command"></a>
+
+This document is intended for scenarios in which you need to deploy the P/D service manually, control each phase, or adjust the load separately. If you want to complete the search, the deployment, and the fine-tuning with a single command, use the [OptiX PSO PD Disaggregation Search: vLLM + AISBench Operation Guide](../quick_start/optix_pso_pd_disaggregation.md).
 
 When you deploy a Prefill-Decode (PD) disaggregation service, you need to determine two things: which parameters each Prefill (P) and Decode (D) instance uses, and how many instances of each to deploy. This document describes how to use OptiX to measure the processing capability of P and D separately, obtain the serving parameters and the instance ratio, and then adjust the concurrency and the request rate for the complete deployed service.
 
@@ -10,74 +12,25 @@ The whole procedure consists of three steps:
 2. Based on the search results, use your existing deployment tool to start the P and D instances and the Proxy, and configure request forwarding and KV cache transmission.
 3. Run the `standard` fine-tuning mode to benchmark the complete PD service through the Proxy and adjust the load parameters.
 
-If the complete PD service is already deployed and you only need to adjust the benchmark concurrency and request rate, you can start directly from [Step 5](#step-3-fine-tuning-the-complete-pd-service).
-
-<a id="running-the-complete-process-with-a-single-command"></a>
-
-## 1 Running the Complete Process with a Single Command
-
-The `pd_disagg.full_service.enabled` switch controls whether OptiX runs the complete pipeline. The default value is `false`. When you set it to `true`, the same command performs the P search, the D search, the ratio recommendation, the deployment of the complete PD service, and the load fine-tuning in sequence, with no manual deployment or second OptiX start in between. When you set it to `false`, OptiX runs only the P/D search and the ratio recommendation, and skips the pre-check, the deployment, and the benchmark of the complete service. You can retain the other complete service settings. Existing configurations that omit this switch are now treated as disabled. To run the complete process, add `enabled = true` explicitly.
-
-```toml
-[pd_disagg.full_service]
-enabled = true  # false: search P/D only and recommend the ratio. true: continue to deploy the complete PD service and fine-tune the load
-```
-
-When you enable the switch, you still need to fill in the load search ranges and the deployment information in the following complete process template.
-
-When you prepare the environment for the first time, install the existing PD plugin. You need to reinstall it after you run `uv sync` again:
-
-```bash
-uv pip install --python .venv/bin/python -e contrib/optix/vllm_pd_simulator
-```
-
-Copy the [complete process configuration template](examples/optix_pd_disaggregation/full_pipeline.toml), and fill in the search parameters, the model, the AISBench short names, and the devices, communication NICs, and Proxy addresses that are allowed in `cluster.hosts` and `vllm_pd.nodes` for your environment. The template shows 24 devices with 8 devices per P/D instance. The paths are resolved relative to the repository root.
-
-```bash
-uv run --no-sync msmodeling optix --mode pd_disagg -c ./pd_full.toml
-```
-
-- When the device pool uses `role="auto"`, OptiX splits it into P and D automatically according to the recommended instance counts. `prefill` and `decode` can restrict the device roles, and you must reserve enough devices for the corresponding role. You can leave devices unused, which is controlled by `use_full_device`. This process requires a flat `vllm_pd.nodes` list and does not accept the old manual group layout.
-- The serving parameters of P and D and their respective fixed startup parameters are passed to the deployment plugin automatically. The TP×DP of each side must match the number of devices per instance on that side. The current plugin requires PP=1. DP>1 applies to MoE models.
-- `full_service.target_field` configures only `CONCURRENCY`, `REQUESTRATE`, and the optional `NUM_PROMPTS`, and the first two must be present. The final phase fixes the ratio and the serving parameters, and reuses the same load settings for service fine-tuning. It does not run PSO again.
-- vLLM parameters that apply only to real PD nodes can be placed in `full_service.prefill_additional_config`/`decode_additional_config`, and they are merged into the `--additional-config` of the corresponding role, for example, `decode_additional_config = { recompute_scheduler_enable = true }`. Single-side searches do not enable them, and the searched parameters still take precedence.
-- The final phase configures the end-to-end TTFT/TPOT targets and the benchmark load separately, and uses the full output length. `vllm_benchmark` and `ais_bench` are supported, and the tool binds the Proxy address automatically. AISBench can reuse the D model configuration, which requires a single explicit model and a literal address, and the configuration file is restored after the run.
-- SSH access, the model, vLLM, CANN, the KV Connector, and the Proxy scripts must be ready before execution. The deployment plugin starts and stops the services and performs health checks. All resources must be dedicated to this test. Single-side searches still run in sequence on the devices configured on the current controller.
-
-When you set `enabled = true`, view **`output/pd_disagg/<run_id>/final_result.md`** directly after the run finishes. The command prints the path of this file at the end. The report presents the following in a single file:
-
-- The complete process status, and the throughput, TTFT, TPOT, success rate, and per-item SLO results of the complete service.
-- The final concurrency, request rate, and benchmark command overrides.
-- The final P/D serving parameters, the single-side load and metrics, the theoretical ratio, and the actual instance counts.
-- The actual machines, containers, physical devices, Proxy addresses, and the complete deployment configuration, which is embedded as JSON for direct checking and extraction.
-
-If the process fails midway, the same report records the failed phase, the error, and the phase results that are already saved. It does not mark missing metrics as meeting the target. `status="completed"` indicates that the process is complete, and `full_service.slo_met` separately indicates whether all performance targets are met.
-
-The existing `pd_disagg_summary.json`, `full_service/deployment.json`, the `phase_result.json` of each phase, and the CSV files are retained for traceability. For daily checks of the final result, you do not need to open them one by one. When `enabled = false` or the complete service is not configured, this report is not generated, and the status, files, and viewing method of step-by-step mode remain unchanged. The complete service stops automatically after it finishes.
+If the complete PD service is already deployed and you only need to adjust the benchmark concurrency and the request rate, you can start directly from [Section 4](#step-3-fine-tuning-the-complete-pd-service).
 
 <a id="preparing-the-environment-and-configuration-files"></a>
 
-<a id="1-preparing-the-environment-and-configuration-files"></a>
+## 1 Preparing the Environment and Configuration Files
 
-## 2 Preparing the Environment and Configuration Files
-
-First install OptiX as described in [Environment Preparation and Installation](../user_guide/msmodeling_optix_user_guide.md#4-environment-preparation-and-installation), and confirm that `vllm` and the benchmark tool you choose are available in the runtime environment.
+First install OptiX as described in [Environment Preparation and Installation](../user_guide/optix/plugin_and_modes.md#2-environment-preparation-and-installation), and confirm that `vllm` and the benchmark tool you choose are available in the runtime environment.
 
 This document uses `vllm_benchmark` as an example, with 16 devices, 4 devices per P instance, and 2 devices per D instance, an input of 1024 tokens, an output of 256 tokens, and 500 requests per benchmark run. These values are used only to explain the configuration method. When you use the tool in practice, replace them with your own hardware, load, and latency targets. For the configuration template and other common fields, see [optix/config.toml](../../../optix/config.toml) and [Configuration File Description](../user_guide/optix/configuration.md#7-configuration-file-description).
 
 <a id="step-1-searching-for-pd-serving-parameters"></a>
 
-<a id="2-searching-for-pd-serving-parameters"></a>
-
-## 3 Searching for P/D Serving Parameters
+## 2 Searching for P/D Serving Parameters
 
 <a id="1-setting-common-serving-information-and-the-run-mode"></a>
 
-<a id="21-setting-common-serving-information-and-the-run-mode"></a>
+### 2.1 Setting Common Serving Information and the Run Mode
 
-### 3.1 Setting Common Serving Information and the Run Mode
-
-Edit `pd_disagg_config.toml`:
+Edit `pd_disagg_config.toml`. For step-by-step execution, keep `pd_disagg.full_service.enabled = false` or omit this item. Then deploy the service manually after the search is complete:
 
 ```toml
 optimizer_strategy = "pso"
@@ -107,9 +60,7 @@ Replace `/path/to/model` with the weight directory. This example assumes that Op
 
 <a id="2-setting-the-number-of-devices-and-the-benchmark-parameters-for-both-phases"></a>
 
-<a id="22-setting-the-number-of-devices-and-the-benchmark-parameters-for-both-phases"></a>
-
-### 3.2 Setting the Number of Devices and the Benchmark Parameters for Both Phases
+### 2.2 Setting the Number of Devices and the Benchmark Parameters for Both Phases
 
 In the same file, add or modify:
 
@@ -159,7 +110,7 @@ others = "--seed 1024 --num-prompts 500 --random-input-len 1024 --random-output-
 
 The P phase sets the output length to 1 so that requests end after the first token, which mainly measures the processing capability of Prefill. The D phase enables prefix caching and runs two consecutive benchmark runs on the same group of candidates: the first run fills the cache, and the second run records the metrics. The two runs share one vLLM instance, and the warm-up result of the first round is not counted toward the search score or the ratio.
 
-The two Decode rounds must issue identical requests. Therefore, the example sets `--seed 1024` in the **benchmark command**. The input and output lengths, the number of requests, the concurrency, and the request rate must also remain consistent. Setting the seed only in `vllm serve` cannot make the benchmark requests identical. Cache warm-up can reduce the effect of Prefill on the standalone D benchmark, but the performance of the complete PD pipeline still needs to be verified in Step 5.
+The two Decode rounds must issue identical requests. Therefore, the example sets `--seed 1024` in the **benchmark command**. The input and output lengths, the number of requests, the concurrency, and the request rate must also remain consistent. Setting the seed only in `vllm serve` cannot make the benchmark requests identical. Cache warm-up can reduce the effect of Prefill on the standalone D benchmark, but the performance of the complete PD pipeline still needs to be verified in Section 4.
 
 If the current model or engine does not support prefix caching for this scenario, set `--no-enable-prefix-caching` explicitly in the standalone D benchmark and in the corresponding role of the complete PD service. In this case, the repeated benchmark runs can still warm up the runtime environment, but the standalone D requests include the Prefill cost. Therefore, their throughput cannot be regarded as pure Decode capacity.
 
@@ -181,9 +132,7 @@ A phase-level override of `others` replaces the entire string. If the common con
 
 <a id="3-configuring-the-search-space-for-serving-parameters-and-loads"></a>
 
-<a id="23-configuring-the-search-space-for-serving-parameters-and-loads"></a>
-
-### 3.3 Configuring the Search Space for Serving Parameters and Loads
+### 2.3 Configuring the Search Space for Serving Parameters and Loads
 
 Continue to add the following search fields to `pd_disagg_config.toml`. P and D each have their own complete `target_field` list. After you configure a non-empty list for a phase, that phase uses this list and no longer merges the search fields of the common plugin. Therefore, you need to list the serving parameters, the concurrency, and the request rate.
 
@@ -261,9 +210,7 @@ The `pd_disaggregation` fine-tuning of Decode adjusts the concurrency by TPOT fi
 
 <a id="how-to-modify-the-configuration-when-using-aisbench"></a>
 
-<a id="24-how-to-modify-the-configuration-when-using-aisbench"></a>
-
-### 3.4 How to Modify the Configuration When Using AISBench
+### 2.4 Benchmarking with AISBench
 
 Change the `benchmark_policy` of both phases to `"ais_bench"`, and then change the preceding `benchmark_command_overrides` to the AISBench configuration. For example, for the P phase:
 
@@ -288,9 +235,7 @@ ais_bench --models your_prefill_model_config --datasets your_prefill_dataset_con
 
 <a id="4-starting-the-search-and-viewing-the-results"></a>
 
-<a id="25-starting-the-search-and-viewing-the-results"></a>
-
-### 3.5 Starting the Search and Viewing the Results
+### 2.5 Starting the Search and Viewing the Results
 
 After you save the configuration, run:
 
@@ -304,9 +249,9 @@ In this example, the results are saved in `result/pd_disagg/<run_id>/`, where `<
 
 | File | Content to View |
 |---|---|
-| pd_disagg_summary.json | The run status, the P/D QPS, the theoretical ratio `pd_ratio`, the recommended number of instances `instances`, and the artifact paths. On success, `status` is `service_search_completed`. |
-| prefill/phase_result.json, decode/phase_result.json | The benchmark metrics of the two phases, as well as `service_params` used for deployment and `benchmark_params` used for the benchmark. |
-| pd_ratio_candidates.csv | The QPS, the ratio, and the feasible instance allocation of different P/D candidate combinations, which helps you compare other combinations. |
+| `pd_disagg_summary.json` | The run status, the P/D QPS, the theoretical ratio `pd_ratio`, the recommended number of instances `instances`, and the artifact paths. On success, `status` is `service_search_completed`. |
+| `prefill/phase_result.json`, `decode/phase_result.json` | The benchmark metrics of the two phases, as well as `service_params` used for deployment and `benchmark_params` used for the benchmark. |
+| `pd_ratio_candidates.csv` | The QPS, the ratio, and the feasible instance allocation of different P/D candidate combinations, which helps you compare other combinations. |
 | P/D phase CSV | The parameters and performance data of each candidate. You can read the specific path from the `artifacts` field of the summary. |
 
 You can also format and view the summary directly:
@@ -327,9 +272,7 @@ For the actual deployment, look at `instances.prefill` and `instances.decode`. T
 
 <a id="step-2-deploying-p-and-d-instances-and-the-proxy"></a>
 
-<a id="3-deploying-p-and-d-instances-and-the-proxy"></a>
-
-## 4 Deploying P and D Instances and the Proxy
+## 3 Deploying P and D Instances and the Proxy
 
 After you obtain the search results, deploy in the following order:
 
@@ -343,19 +286,15 @@ For example, if the Proxy exposes an OpenAI-compatible API, you can first view t
 curl http://<proxy-host>:<proxy-port>/v1/models
 ```
 
-`benchmark_params` in the results of Step 3 records the load used in the single-phase tests. After the complete service goes through the Proxy and KV cache transmission, its capacity may be different. Therefore, you need to re-measure the concurrency and the request rate next.
+`benchmark_params` in the results of Section 2 records the load used in the single-phase tests. After the complete service goes through the Proxy and KV cache transmission, its capacity may be different. Therefore, you need to re-measure the concurrency and the request rate next.
 
 <a id="step-3-fine-tuning-the-complete-pd-service"></a>
 
-<a id="4-fine-tuning-the-complete-pd-service"></a>
-
-## 5 Fine-Tuning the Complete PD Service
+## 4 Fine-Tuning the Complete PD Service
 
 <a id="1-specifying-the-proxy-address-and-the-fine-tuning-range"></a>
 
-<a id="41-specifying-the-proxy-address-and-the-fine-tuning-range"></a>
-
-### 5.1 Specifying the Proxy Address and the Fine-Tuning Range
+### 4.1 Specifying the Proxy Address and the Fine-Tuning Range
 
 Edit `pd_fine_tune.toml`. Set the following top-level fields, and replace the corresponding vLLM and benchmark configurations:
 
@@ -418,9 +357,7 @@ If you want to adjust only the concurrency, you can set the `min`, `max`, and `v
 
 <a id="2-running-fine-tuning"></a>
 
-<a id="42-running-fine-tuning"></a>
-
-### 5.2 Running Fine-Tuning
+### 4.2 Running Fine-Tuning
 
 Confirm that the Proxy is ready, and run:
 
@@ -432,16 +369,14 @@ This phase first measures the initial load and then tries to adjust the concurre
 
 <a id="faq"></a>
 
-<a id="5-faq"></a>
-
-## 6 FAQ
+## 5 FAQ
 
 | Symptom | Check Method |
 |---|---|
-| `pd_disagg` reports a lifecycle or PSO configuration error at startup | In the first phase, set `skip_pso=false` and `manage_simulator_lifecycle=true`. These settings are the opposite of those in Step 5. |
+| `pd_disagg` reports a lifecycle or PSO configuration error at startup | In the search phase, set `skip_pso=false` and `manage_simulator_lifecycle=true`. These settings are the opposite of those in Section 4. |
 | The Decode configuration fails validation after two benchmark runs | Check whether the top-level `use_request_rate_calibration` is `false`. |
 | The search ends but no integer instance is recommended | Check the three device count fields and `allocation_warning`. The total number of devices cannot necessarily be obtained by combining the device counts of a single P and a single D instance. |
 | After you change the benchmark address, the tool still connects to the old port | When you use `vllm_benchmark`, change `[vllm.command]`. When you use AISBench, check its Python model configuration. |
 | AISBench cannot find the model or dataset configuration | First run `ais_bench --models ... --datasets ... --search` with the corresponding short names to confirm that they can be resolved uniquely. |
 
-For more log descriptions and troubleshooting methods, see the [appendix of the main guide](../user_guide/optix/troubleshooting.md#10-appendix).
+For more log descriptions and troubleshooting methods, see [Environment and Troubleshooting](../user_guide/optix/troubleshooting.md#10-appendix).
