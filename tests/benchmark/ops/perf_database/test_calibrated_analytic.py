@@ -16,6 +16,14 @@
 
 """Regression tests for the calibrated analytic foundation."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import math
+from pathlib import Path
+import random
+import sqlite3
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -32,6 +40,8 @@ from tensor_cast.performance_model.calibration import (
     EmptyCalibrationDataSource,
     ProfileCalibrationDataSource,
 )
+import tensor_cast.performance_model.calibration.profile as pm
+from tensor_cast.performance_model.calibration.rules import CommunicationLatencyCurveRule
 from tensor_cast.performance_model.calibration.signature import CalibrationSignature, build_calibration_signature
 from tensor_cast.performance_model.calibration.sqlite_profile import write_sqlite_profile
 from tensor_cast.core.user_config import UserInputConfig
@@ -815,3 +825,125 @@ def test_communication_signature_normalizes_reduce_scatter_and_all_to_all_bytes(
     assert reduce_signature.features["message_bytes"] == 128
     assert all_to_all_signature.features["analytic_message_bytes"] == 64
     assert all_to_all_signature.features["message_bytes"] == 128
+
+
+def _sig(op: str, fam: str, dt: str, **f) -> CalibrationSignature:
+    return CalibrationSignature(op, fam, "TEST_DEVICE", dt, f)
+
+
+def test_prepared_curve_comm_bisect_and_numeric_guards():
+    pts = [(1.0, 0.1), (4.0, 0.2), (16.0, 0.3), (64.0, 0.5)]
+    prep = pm._prepare_curve([[64, 0.5], [1, 0.1], [16, 0.3], [4, 0.2]], "m")
+    assert pm._prepare_curve([[16, 0.45]], "s").utilization(16.0) == 0.45
+    assert all(prep.utilization(q) == pm._curve_utilization(pts, q) for q in (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0))
+    with pytest.raises(ValueError, match="outside its measured M range"):
+        prep.utilization(128.0)
+    raw, cop = PerformanceModel.Result(1e-5), "tensor_cast.all_reduce.default"
+    rule = CommunicationLatencyCurveRule(((64, 2.0), (256, 10.0)), "p", "r")
+    for b, exp_s, flag in ((64, 2e-6, False), (160, 6e-6, True)):
+        res = rule.apply(raw, _sig(cop, "communication", "bfloat16", message_bytes=b))
+        assert res.execution_time_s == pytest.approx(exp_s) and res.statistics["calibration"]["interpolated"] is flag
+    with pytest.raises(ValueError, match="outside the declared range"):
+        rule.apply(raw, _sig(cop, "communication", "bfloat16", message_bytes=512))
+    with pytest.raises(ValueError, match="latency_points_us"):
+        cfg = {"id": "bad", "type": "communication_latency_curve", "op_family": "communication"}
+        pm._ConfiguredRule("p", cfg, 10).build_rule(_sig(cop, "communication", "bfloat16"))
+    ds, nan, inf = _dense_signature, float("nan"), float("inf")
+    ps = pm._prepare_shape_aware_curves({"curves": [{"k": 1, "n": 1, "m_points": [[1, 0.5], [2, 0.6]]}]})
+    bads = ((True, 1, 1), (1, False, 1), (1, 1, nan), (1, inf, 1), (1, 1, -inf))
+    assert all(pm._shape_aware_utilization({}, ds(m=m, k=k, n=n), prepared=ps) is None for m, k, n in bads)
+    interp = {"feature": "m", "points": [{"value": 1, "slowdown_factor": 0.5}, {"value": 2, "slowdown_factor": 0.6}]}
+    ir = pm._ConfiguredRule("p", {"tc_op": "aten.mm.default", "op_family": "matmul", "interpolate": interp}, 1)
+    assert ir.matches(ds(m=1, k=1, n=1), None) == (True, None)
+    assert all(ir.matches(ds(m=b, k=1, n=1), None) == (False, "shape_out_of_range:m") for b in (True, False, nan, inf))
+
+
+def test_triangle_interpolation_exact_and_degenerate_guards(monkeypatch):
+    rng, grid = random.Random(12345), [(float(x), float(y)) for x in range(4) for y in range(4)]
+    rel = "tensor_cast/performance_model/calibration/profiles/a3_vllm018_cann85_profile.sqlite"
+    with closing(sqlite3.connect(Path(__file__).parents[4] / rel)) as db:
+        mm_doc = json.loads(db.execute("SELECT document FROM family_document WHERE family='mm'").fetchone()[0])
+    a3_cs = [(math.log2(c["k"]), math.log2(c["n"])) for c in mm_doc[4]["curves"]]
+    cases = [
+        (grid, [(1.5, 1.5), (1.0, 1.0), (1.5, 0.0), (-0.5, -0.5), (1.0, 1.0 + 1e-10)]),
+        (a3_cs, [(math.log2(k), math.log2(n)) for k, n in ((3000, 3000), (5000, 6000), (100, 100))]),
+    ]
+    for _ in range(10):
+        pts = [(rng.uniform(0, 15), rng.uniform(0, 15)) for _ in range(rng.choice((3, 5, 12, 24)))]
+        cases.append((pts, [(rng.uniform(-2, 17), rng.uniform(-2, 17))]))
+    for coords, targets in cases:
+        cands = [{"coordinates": xy, "utilization": 0.1 + 0.002 * i, "i": i} for i, xy in enumerate(coords)]
+        for t in targets:
+            got, ref = pm._find_best_triangle(coords, t), pm._triangle_interpolation(cands, t)
+            assert (got is None) == (ref is None)
+            if got and ref:
+                u = pm._sigmoid(sum(w * pm._logit(cands[i]["utilization"]) for i, w in zip(*got)))
+                assert got[0] == tuple(item["i"] for item in ref[1]) and u == pytest.approx(ref[0])
+    assert pm._find_best_triangle([(0.0, 0.0), (1e-4, 1.0), (0.0, 2.0)], (2e-5, 1.0)) is not None
+    assert pm._find_best_triangle([(0.0, 0.0), (1e-14, 1.0), (0.0, 2.0)], (0.0, 1.0)) is None
+    monkeypatch.setattr(pm.math, "atan2", MagicMock(side_effect=AssertionError("unexpected atan2")))
+    assert pm._find_best_triangle([(3.0, float(i)) for i in range(8)], (3.0, 3.5)) is None
+    assert pm._find_best_triangle([(float(i), 4.0) for i in range(8)], (3.5, 4.0)) is None
+
+
+def test_lazy_family_single_eval_gmm_dedup_retry_and_thread_safety(tmp_path, monkeypatch):
+    g0, g1 = "tensor_cast.grouped_matmul_quant.default", "tensor_cast.grouped_matmul_quant_alias.default"
+    mp = "[[1, 0.2], [64, 0.4]]"
+    profile = _write_profile(
+        tmp_path,
+        "version: 3\nid: t\ndevice: TEST_DEVICE\nsoftware_stack: cann8.5\n"
+        f"mm_models: [{{kind: dense, compute_dtype: bfloat16, domain: {{}}, curves: [{{k: 8, n: 8, m_points: {mp}}},"
+        " {k: 32, n: 8, m_points: [[1, 0.4], [64, 0.6]]}, {k: 8, n: 32, m_points: [[1, 0.6], [64, 0.8]]}]}]\n"
+        f"gmm_models: [{{variant: plain, tc_ops: [{g0}, {g1}], quantization: w8a8, input_dtype: int8,"
+        " weight_dtype: int8, distribution: balanced,"
+        f" curves: [{{num_experts: 2, k: 8, n: 16, gemm_n: 16, m_points: {mp}}}]}}]\n"
+        "communication_models: [{collective: all_reduce, tc_op: tensor_cast.all_reduce.default, dtype: bfloat16,"
+        " group_size: 2, topology_tier: 1, latency_points_us: [[128, 4.0], [256, 8.0]]}]\n",
+    )
+    with sqlite3.connect(profile) as conn:
+        orig_gmm = conn.execute("SELECT document FROM family_document WHERE family = 'gmm'").fetchone()[0]
+        conn.execute("UPDATE family_document SET document = '{corrupt' WHERE family = 'gmm'")
+    ev, pr = MagicMock(wraps=pm._shape_aware_utilization), MagicMock(wraps=pm._prepare_shape_aware_curves)
+    monkeypatch.setattr(pm, "_shape_aware_utilization", ev)
+    monkeypatch.setattr(pm, "_prepare_shape_aware_curves", pr)
+    src = ProfileCalibrationDataSource(str(profile), device_name="TEST_DEVICE", software_stack="cann8.5")
+    with closing(src._sqlite_profile):
+        sa, sb = _dense_signature(m=4, k=16, n=16), _dense_signature(m=32, k=12, n=16)
+        ra, rb = src.lookup(sa), src.lookup(sb)
+        assert ev.call_count == 2 and ra and rb and ra.utilization != rb.utilization
+        assert src.lookup(_dense_signature(m=128, k=16, n=16)) is None and ev.call_count == 3
+        cfg = src._rules_by_family["matmul"][0]
+        assert "gmm" not in src._loaded_families and cfg.matches(sa, "cann8.5") == (True, None)
+        assert cfg.build_rule(sb).utilization == rb.utilization
+        gf = dict(mm_kind="grouped", gmm_variant="plain", quantization="w8a8", compute_dtype="int8", num_experts=2)
+        gf |= dict(weight_dtype="int8", distribution="balanced", m_total=4, k=8, n=16, gemm_n=16)
+        with pytest.raises(json.JSONDecodeError):
+            src.lookup(_sig(g0, "matmul", "int8", **gf))
+        assert "gmm" not in src._loaded_families
+        with sqlite3.connect(profile) as conn:
+            conn.execute("UPDATE family_document SET document = ? WHERE family = 'gmm'", (orig_gmm,))
+        orig_load, calls, ev_in, ev_go = src._sqlite_profile.load_family, [], threading.Event(), threading.Event()
+
+        def wrapped_load(fam: str):
+            calls.append(fam)
+            if fam == "communication":
+                ev_in.set()
+                ev_go.wait(2.0)
+            return orig_load(fam)
+
+        monkeypatch.setattr(src._sqlite_profile, "load_family", wrapped_load)
+        ga, gb = src.lookup(_sig(g0, "matmul", "int8", **gf)), src.lookup(_sig(g1, "matmul", "int8", **gf))
+        assert ga and gb and ga.rule_id == gb.rule_id == "plain-w8a8-shape-aware"
+        assert gb.utilization == pytest.approx(ga.utilization) and pr.call_count == 2 and calls == ["gmm"]
+        cf = dict(collective="all_reduce", group_size=2, topology_tier=1, message_bytes=192)
+        csig = _sig("tensor_cast.all_reduce.default", "communication", "bfloat16", **cf)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(src.lookup, csig)
+            assert ev_in.wait(2.0)
+            f2 = pool.submit(src.lookup, csig)
+            ev_go.wait(0.05)
+            ev_go.set()
+            r1, r2 = f1.result(5.0), f2.result(5.0)
+        assert r1 and r2 and len(src._rules_by_family["communication"]) == 1 and calls.count("communication") == 1
+        r1.details["match_level"] = "mutated"
+        assert src.lookup(csig).details["match_level"] == "communication_curve"

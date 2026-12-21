@@ -21,6 +21,7 @@ component statistics intact: PMU engine counters cannot be added as independent
 latency components because their pipelines overlap.
 """
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -238,14 +239,17 @@ class CommunicationLatencyCurveRule(CalibrationRule):
     rule_id: str
     confidence: str = "measured"
     details: Mapping[str, Any] = field(default_factory=dict)
+    _message_bytes: tuple[int, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not self.points_us:
             raise ValueError("communication latency curve needs at least one point")
         if any(bytes_ <= 0 or latency_us < 0 for bytes_, latency_us in self.points_us):
             raise ValueError("communication latency curve points must be positive bytes and non-negative latency")
-        if any(left[0] >= right[0] for left, right in zip(self.points_us, self.points_us[1:])):
+        message_bytes = tuple(point[0] for point in self.points_us)
+        if any(left >= right for left, right in zip(message_bytes, message_bytes[1:])):
             raise ValueError("communication latency curve message bytes must be strictly increasing")
+        object.__setattr__(self, "_message_bytes", message_bytes)
 
     def apply(
         self,
@@ -256,15 +260,17 @@ class CommunicationLatencyCurveRule(CalibrationRule):
         if not isinstance(message_bytes, (int, float)):
             raise ValueError("CommunicationLatencyCurveRule requires a numeric message_bytes feature")
         message_bytes = int(message_bytes)
-        for point_bytes, latency_us in self.points_us:
-            if message_bytes == point_bytes:
-                return self._result(raw_result, message_bytes, latency_us, interpolated=False)
-        for (left_bytes, left_latency), (right_bytes, right_latency) in zip(self.points_us, self.points_us[1:]):
-            if left_bytes < message_bytes < right_bytes:
-                ratio = (message_bytes - left_bytes) / (right_bytes - left_bytes)
-                latency_us = left_latency + ratio * (right_latency - left_latency)
-                return self._result(raw_result, message_bytes, latency_us, interpolated=True)
-        raise ValueError("communication latency curve query is outside the declared range")
+        keys = self._message_bytes
+        if message_bytes < keys[0] or message_bytes > keys[-1]:
+            raise ValueError("communication latency curve query is outside the declared range")
+        index = bisect_left(keys, message_bytes)
+        right_bytes, right_latency = self.points_us[index]
+        if message_bytes == right_bytes:
+            return self._result(raw_result, message_bytes, right_latency, interpolated=False)
+        left_bytes, left_latency = self.points_us[index - 1]
+        ratio = (message_bytes - left_bytes) / (right_bytes - left_bytes)
+        latency_us = left_latency + ratio * (right_latency - left_latency)
+        return self._result(raw_result, message_bytes, latency_us, interpolated=True)
 
     def _result(
         self,

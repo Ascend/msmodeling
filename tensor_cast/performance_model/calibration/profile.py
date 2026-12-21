@@ -22,11 +22,13 @@ family builders.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 import sqlite3
-from typing import Any, Mapping, Optional
+import threading
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ...device import DeviceProfile
 from .base import CalibrationDataSource, CalibrationRule
@@ -350,6 +352,31 @@ def _curve_points(value: Any, location: str) -> list[tuple[float, float]]:
     return points
 
 
+@dataclass(frozen=True)
+class _PreparedCurve:
+    m_values: tuple[float, ...]
+    utilizations: tuple[float, ...]
+    log_m: tuple[float, ...]
+    log_norm: tuple[float, ...]
+
+    def utilization(self, m: float) -> float:
+        if len(self.m_values) == 1:
+            return self.utilizations[0]
+        if not self.m_values[0] <= m <= self.m_values[-1]:
+            raise ValueError("curve query is outside its measured M range")
+        i = bisect_left(self.m_values, m)
+        if self.m_values[i] == m:
+            return self.utilizations[i]
+        r = (math.log(m) - self.log_m[i - 1]) / (self.log_m[i] - self.log_m[i - 1])
+        return m / math.exp(self.log_norm[i - 1] + r * (self.log_norm[i] - self.log_norm[i - 1]))
+
+
+def _prepare_curve(value: Any, location: str) -> _PreparedCurve:
+    pts = _curve_points(value, location)
+    ms, us = tuple(m for m, _ in pts), tuple(u for _, u in pts)
+    return _PreparedCurve(ms, us, tuple(math.log(m) for m in ms), tuple(math.log(m / u) for m, u in pts))
+
+
 def _curve_utilization(points: list[tuple[float, float]], m: float) -> float:
     if len(points) == 1:
         return points[0][1]
@@ -397,6 +424,89 @@ def _shape_distance(left: tuple[float, ...], right: tuple[float, ...]) -> float:
     return math.sqrt(sum((left_value - right_value) ** 2 for left_value, right_value in zip(left, right)))
 
 
+def _find_best_triangle(
+    coordinates: Sequence[tuple[float, float]], target: tuple[float, float]
+) -> tuple[tuple[int, int, int], tuple[float, float, float]] | None:
+    """Find the enclosing triangle maximizing min barycentric weight with exact tie-breaking."""
+    count = len(coordinates)
+    if count < 3 or len({x for x, _ in coordinates}) < 2 or len({y for _, y in coordinates}) < 2:
+        return None
+    tx, ty = target
+    best: tuple[float, tuple[int, int, int], tuple[float, float, float]] | None = None
+
+    def eval_triple(p: int, q: int, r: int) -> None:
+        nonlocal best
+        p, q, r = sorted((p, q, r))
+        (ax, ay), (bx, by), (cx, cy) = coordinates[p], coordinates[q], coordinates[r]
+        denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if not math.isclose(denom, 0.0, abs_tol=1e-12):
+            w1 = ((by - cy) * (tx - cx) + (cx - bx) * (ty - cy)) / denom
+            w2 = ((cy - ay) * (tx - cx) + (ax - cx) * (ty - cy)) / denom
+            ws = (w1, w2, 1 - w1 - w2)
+            score = min(ws)
+            if score >= -1e-9 and (best is None or score > best[0] or (score == best[0] and (p, q, r) < best[1])):
+                best = (score, (p, q, r), ws)
+
+    rel = [((x - tx) or 0.0, (y - ty) or 0.0) for x, y in coordinates]
+    pts = sorted((math.atan2(v, u), u, v, i) for i, (u, v) in enumerate(rel) if u or v)
+    nz, has_zero = len(pts), len(pts) < count
+    if nz < 3 and not has_zero:
+        return None
+    scale = 1.0 + max(1.0, abs(tx), abs(ty), *(max(abs(x), abs(y)) for x, y in coordinates)) ** 2
+    angles, us, vs, orig = zip(*pts) if pts else ((), (), (), ())
+    pi, two_pi = math.pi, 2.0 * math.pi
+    if nz >= 3:
+        if not has_zero:  # O(C log C) convex hull outside rejection.
+            max_gap, gap_end = max((angles[i] - angles[i - 1] + (two_pi if i == 0 else 0.0), i) for i in range(nz))
+            if max_gap > pi + 1e-6:
+                bis = angles[gap_end - 1] + max_gap * 0.5 + pi
+                projs = [u * math.cos(bis) + v * math.sin(bis) for u, v in zip(us, vs)]
+                if min(projs) > 1e-6 * max(max(projs, default=0.0), 1.0):
+                    return None
+        third = two_pi / 3.0  # Seed best score via well-separated angular probes.
+        for a in range(0, nz, max(1, nz // 48)):
+            tb, tc = angles[a] + third, angles[a] - third
+            b0 = bisect_left(angles, tb - two_pi if tb > pi else tb) % nz
+            c0 = bisect_left(angles, tc + two_pi if tc <= -pi else tc) % nz
+            if a != b0 != c0 != a:
+                eval_triple(orig[a], orig[b0], orig[c0])
+    if best is not None and best[0] > 1e-4:  # Exact interior branch-and-bound.
+        u_lo, u_hi, v_lo, v_hi = min(us), max(us), min(vs), max(vs)
+        max_from = [max(u * v_hi, u * v_lo) - min(v * u_hi, v * u_lo) for u, v in zip(us, vs)]
+        max_to = [max(u_hi * v, u_lo * v) - min(v_hi * u, v_lo * u) for u, v in zip(us, vs)]
+        delta, c0_g = 1e-11 * scale, bisect_left(angles, -1e-6)
+        for a in range(bisect_right(angles, 1e-6)):
+            ua, va, oa, ang_a, max_ka = us[a], vs[a], orig[a], angles[a], max_to[a]
+            c_a_lo = bisect_left(angles, ang_a + pi - 1e-6, c0_g, nz)
+            for b in range(a + 1, bisect_right(angles, ang_a + pi + 1e-6, a + 1, nz)):
+                ub, vb = us[b], vs[b]
+                sab = ua * vb - va * ub
+                if sab <= -delta:
+                    continue
+                lo_r = (best[0] - 1e-6) / (1.0 - 2.0 * (best[0] - 1e-6))
+                tol = (1.0 + 5.0 / lo_r) * delta
+                min_s, max_s = lo_r * sab - tol, sab / lo_r + tol
+                if max_from[b] < min_s or max_ka < min_s:
+                    continue
+                c_lo = max(c_a_lo if min_s > 0.0 else c0_g, b + 1)
+                c_hi = nz if min_s <= 0.0 or angles[b] > 1e-6 else bisect_right(angles, angles[b] + pi + 1e-6, c_lo, nz)
+                for c in range(c_lo, c_hi):
+                    if min_s <= ub * vs[c] - vb * us[c] <= max_s and min_s <= us[c] * va - vs[c] * ua <= max_s:
+                        eval_triple(oa, orig[b], orig[c])
+    else:
+        eps = 1e-7 * scale
+        for i, (ui, vi) in enumerate(rel):
+            for j in range(i + 1, count):
+                uj, vj = rel[j]
+                sij = ui * vj - vi * uj
+                for k in range(j + 1, count):
+                    uk, vk = rel[k]
+                    sjk, ski = uj * vk - vj * uk, uk * vi - vk * ui
+                    if min(sij, sjk, ski) >= -eps or max(sij, sjk, ski) <= eps:
+                        eval_triple(i, j, k)
+    return (best[1], best[2]) if best is not None else None
+
+
 def _triangle_interpolation(
     candidates: list[Mapping[str, Any]], target: tuple[float, float]
 ) -> tuple[float, list[Mapping[str, Any]]] | None:
@@ -429,8 +539,31 @@ def _triangle_interpolation(
     return None if best is None else (best[1], best[2])
 
 
+def _prepare_shape_aware_curves(data: Mapping[str, Any]) -> tuple[bool, tuple[Any, ...], dict[tuple[float, ...], Any]]:
+    is_gmm = data.get("rule_type") == "gmm_utilization"
+    fields = ("k", "n", "gemm_n") if is_gmm else ("k", "n")
+    prepared_list: list[tuple[Any, ...]] = []
+    exact_mut: dict[tuple[float, ...], list[tuple[Any, ...]]] = {}
+    for curve_value in data.get("curves", []):
+        curve = _as_mapping(curve_value, "shape-aware curve")
+        try:
+            pc, cf = _prepare_curve(curve["m_points"], "shape-aware curve"), {f: int(curve[f]) for f in fields}
+        except (KeyError, TypeError, ValueError):
+            continue
+        coords = tuple(math.log2(float(cf[f])) for f in fields) if all(cf[f] > 0 for f in fields) else None
+        entry = (cf, pc, coords, str(curve.get("confidence", "measured")), curve.get("num_experts") if is_gmm else None)
+        prepared_list.append(entry)
+        if coords is not None:
+            exact_mut.setdefault(coords, []).append(entry)
+    return is_gmm, tuple(prepared_list), exact_mut
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _shape_aware_utilization(
-    data: Mapping[str, Any], signature: CalibrationSignature
+    data: Mapping[str, Any], signature: CalibrationSignature, *, prepared: Any = None
 ) -> tuple[float, str, str, dict[str, Any]] | None:
     """Resolve an MM/GMM curve with shape-aware interpolation and safe fallback.
 
@@ -438,82 +571,48 @@ def _shape_aware_utilization(
     then performed in log-shape space; curves outside the local neighbourhood
     are deliberately ignored so the caller can retain the raw analytic result.
     """
+    is_gmm, curves, exact_by_coords = _prepare_shape_aware_curves(data) if prepared is None else prepared
     features = signature.features
-    is_gmm = data.get("rule_type") == "gmm_utilization"
     m_feature = "m_total" if is_gmm else "m"
     coordinate_fields = ("k", "n", "gemm_n") if is_gmm else ("k", "n")
-    required = (m_feature, *coordinate_fields)
-    if any(feature not in features or not isinstance(features[feature], (int, float)) for feature in required):
+    if any(f not in features or not _is_number(features[f]) for f in (m_feature, *coordinate_fields)):
         return None
     target_m = float(features[m_feature])
     target_coordinates = _shape_coordinates(features, coordinate_fields)
-    candidates: list[dict[str, Any]] = []
-    for curve_value in data.get("curves", []):
-        curve = _as_mapping(curve_value, "shape-aware curve")
-        if is_gmm and curve.get("num_experts") != features.get("num_experts"):
-            continue
-        try:
-            points = _curve_points(curve["m_points"], "shape-aware curve")
-            curve_features = {field: int(curve[field]) for field in coordinate_fields}
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not points[0][0] <= target_m <= points[-1][0]:
-            continue
-        candidates.append(
-            {
-                "curve": curve,
-                "features": curve_features,
-                "points": points,
-                "coordinates": _shape_coordinates(curve_features, coordinate_fields),
-                "utilization": _curve_utilization(points, target_m),
-            }
-        )
-    if not candidates:
+    num_experts = features.get("num_experts") if is_gmm else None
+
+    def source_detail(entry: tuple[Any, ...]) -> dict[str, int]:
+        return {**entry[0], "num_experts": int(features["num_experts"])} if is_gmm else dict(entry[0])
+
+    def fits(entry: tuple[Any, ...]) -> bool:
+        return (not is_gmm or entry[4] == num_experts) and entry[1].m_values[0] <= target_m <= entry[1].m_values[-1]
+
+    for entry in exact_by_coords.get(target_coordinates, ()):
+        if fits(entry):
+            conf = entry[3] if target_m in entry[1].m_values else "interpolated"
+            details = {"interpolated_feature": m_feature, "source_curves": [source_detail(entry)]}
+            return entry[1].utilization(target_m), "curve", conf, details
+
+    eligible = [entry for entry in curves if fits(entry)]
+    if not eligible:
         return None
-
-    def source_details(items: list[Mapping[str, Any]]) -> list[dict[str, int]]:
-        result = []
-        for item in items:
-            source = dict(item["features"])
-            if is_gmm:
-                source["num_experts"] = int(features["num_experts"])
-            result.append(source)
-        return result
-
-    exact = [item for item in candidates if item["coordinates"] == target_coordinates]
-    if exact:
-        target_is_knot = any(target_m == point_m for point_m, _ in exact[0]["points"])
-        return (
-            exact[0]["utilization"],
-            "curve",
-            str(exact[0]["curve"].get("confidence", "measured")) if target_is_knot else "interpolated",
-            {"interpolated_feature": m_feature, "source_curves": source_details(exact[:1])},
-        )
+    for entry in eligible:
+        if entry[2] is None:
+            _shape_coordinates(entry[0], coordinate_fields)
 
     # Prefer a measured K/N simplex.  GMM keeps gemm_n fixed while performing
     # the K/N interpolation, after the required exact num_experts match.
-    interpolation_candidates = candidates
-    interpolation_target = target_coordinates
-    if is_gmm:
-        interpolation_candidates = [
-            {**item, "coordinates": item["coordinates"][:2]}
-            for item in candidates
-            if item["features"]["gemm_n"] == features["gemm_n"]
-        ]
-        interpolation_target = target_coordinates[:2]
-    interpolation = _triangle_interpolation(interpolation_candidates, interpolation_target)
-    if interpolation is not None:
-        utilization, sources = interpolation
-        return (
-            utilization,
-            "kn_interpolation",
-            "interpolated",
-            {"interpolated_feature": m_feature, "source_curves": source_details(sources)},
-        )
+    interp_entries = [e for e in eligible if e[0]["gemm_n"] == features["gemm_n"]] if is_gmm else eligible
+    found = _find_best_triangle([(e[2][0], e[2][1]) for e in interp_entries], target_coordinates[:2])
+    if found is not None:
+        sel = [interp_entries[idx] for idx in found[0]]
+        util = _sigmoid(sum(w * _logit(e[1].utilization(target_m)) for w, e in zip(found[1], sel)))
+        details = {"interpolated_feature": m_feature, "source_curves": [source_detail(e) for e in sel]}
+        return util, "kn_interpolation", "interpolated", details
 
     nearby = []
-    for item in candidates:
-        distance = _shape_distance(item["coordinates"], target_coordinates)
+    for item in eligible:
+        distance = _shape_distance(item[2], target_coordinates)
         if distance <= _MAX_SHAPE_FALLBACK_DISTANCE:
             nearby.append((distance, item))
     nearby.sort(key=lambda item: item[0])
@@ -521,7 +620,8 @@ def _shape_aware_utilization(
         selected = nearby[:4]
         weights = [1 / max(distance, 1e-12) for distance, _ in selected]
         utilization = _sigmoid(
-            sum(weight * _logit(item["utilization"]) for weight, (_, item) in zip(weights, selected)) / sum(weights)
+            sum(weight * _logit(item[1].utilization(target_m)) for weight, (_, item) in zip(weights, selected))
+            / sum(weights)
         )
         return (
             utilization,
@@ -529,19 +629,19 @@ def _shape_aware_utilization(
             "extrapolated",
             {
                 "interpolated_feature": m_feature,
-                "source_curves": source_details([item for _, item in selected]),
+                "source_curves": [source_detail(item) for _, item in selected],
                 "shape_distance": selected[0][0],
             },
         )
     if nearby:
         distance, nearest = nearby[0]
         return (
-            nearest["utilization"],
+            nearest[1].utilization(target_m),
             "nearest_neighbor",
             "extrapolated",
             {
                 "interpolated_feature": m_feature,
-                "source_curves": source_details([nearest]),
+                "source_curves": [source_detail(nearest)],
                 "shape_distance": distance,
             },
         )
@@ -555,8 +655,16 @@ class _ConfiguredRule:
     priority: int
     specificity: int = 0
     device_compute_efficiency: float = 1.0
+    _cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
 
-    def matches(self, signature: CalibrationSignature, software_stack: Optional[str]) -> tuple[bool, Optional[str]]:
+    def _cached(self, key: str, factory: Callable[[], Any]) -> Any:
+        if key not in self._cache:
+            self._cache[key] = factory()
+        return self._cache[key]
+
+    def matches(
+        self, signature: CalibrationSignature, software_stack: Optional[str], _out: Any = None
+    ) -> tuple[bool, Optional[str]]:
         data = self.data
         if data.get("op_family") != signature.op_family:
             return False, "op_family_mismatch"
@@ -588,8 +696,13 @@ class _ConfiguredRule:
             if expected is not None and expected != signature.features.get(feature_key):
                 return False, f"{feature_key}_mismatch"
         if data.get("type") == "shape_aware_utilization":
-            if _shape_aware_utilization(data, signature) is None:
+            resolved = _shape_aware_utilization(
+                data, signature, prepared=self._cached("shape", lambda: _prepare_shape_aware_curves(data))
+            )
+            if resolved is None:
                 return False, "no_shape_aware_match"
+            if _out is not None:
+                _out.append(resolved)
             return True, None
         shape = data.get("shape", {})
         shape = _as_mapping(shape, f"rule {data.get('id', '<unnamed>')} shape")
@@ -605,12 +718,12 @@ class _ConfiguredRule:
             if not isinstance(feature, str) or feature not in signature.features:
                 return False, f"shape_feature_missing:{feature}"
             value = signature.features[feature]
-            points = _interpolation_points(interpolation)
-            if not isinstance(value, (int, float)) or value < points[0][0] or value > points[-1][0]:
+            points = self._cached("interp", lambda: _interpolation_points(interpolation))
+            if not _is_number(value) or value < points[0][0] or value > points[-1][0]:
                 return False, f"shape_out_of_range:{feature}"
         return True, None
 
-    def build_rule(self, signature: CalibrationSignature) -> CalibrationRule:
+    def build_rule(self, signature: CalibrationSignature, shape_aware_result: Any = None) -> CalibrationRule:
         data = self.data
         rule_type = data.get("type")
         rule_id = str(data.get("id", rule_type or "unnamed"))
@@ -631,9 +744,9 @@ class _ConfiguredRule:
             utilization = data.get("utilization")
             curve = data.get("curve")
             if curve is not None:
-                points = _curve_points(curve, f"rule {rule_id} curve")
+                prepared_curve = self._cached("curve", lambda: _prepare_curve(curve, f"rule {rule_id} curve"))
                 curve_feature = str(data.get("curve_feature", "m"))
-                utilization = _curve_utilization(points, float(signature.features[curve_feature]))
+                utilization = prepared_curve.utilization(float(signature.features[curve_feature]))
                 details["interpolated_feature"] = curve_feature
             if utilization is None:
                 raise ValueError(f"mm_utilization rule {rule_id} needs utilization or curve")
@@ -650,7 +763,9 @@ class _ConfiguredRule:
                 details=details,
             )
         if rule_type == "shape_aware_utilization":
-            resolved = _shape_aware_utilization(data, signature)
+            resolved = shape_aware_result or _shape_aware_utilization(
+                data, signature, prepared=self._cached("shape", lambda: _prepare_shape_aware_curves(data))
+            )
             if resolved is None:  # Guarded by matches(); keep this failure explicit if the source changes.
                 raise ValueError(f"shape-aware utilization rule {rule_id} has no eligible curve")
             utilization, match_level, confidence, shape_details = resolved
@@ -669,16 +784,21 @@ class _ConfiguredRule:
                 details=details,
             )
         if rule_type == "communication_latency_curve":
+            cached = self._cache.get("comm")
+            if cached is not None:
+                return replace(cached, details=dict(cached.details))
             points = data.get("latency_points_us")
             if not isinstance(points, list):
                 raise ValueError(f"communication_latency_curve rule {rule_id} needs latency_points_us")
-            return CommunicationLatencyCurveRule(
+            rule = CommunicationLatencyCurveRule(
                 points_us=tuple((int(point[0]), float(point[1])) for point in points),
                 profile_id=self.profile_id,
                 rule_id=rule_id,
                 confidence=confidence,
                 details=details,
             )
+            self._cache["comm"] = rule
+            return replace(rule, details=dict(rule.details))
         raise ValueError(f"Unsupported calibration rule type: {rule_type!r}")
 
 
@@ -736,13 +856,23 @@ class ProfileCalibrationDataSource(CalibrationDataSource):
         self.device_compute_efficiency = float(device_compute_efficiency)
         self._last_lookup_diagnostic: dict[str, Any] = {"fallback_reason": "no_profile"}
         self._rules: list[_ConfiguredRule] = []
+        self._rules_by_family: dict[Any, list[_ConfiguredRule]] = {}
+        self._loaded_families: set[str] = set()
+        self._family_load_lock = threading.Lock()
         self._sqlite_profile: SQLiteCalibrationProfile | None = None
         if profile_path:
-            self._rules.extend(self._load(Path(profile_path)))
+            self._register_rules(self._load(Path(profile_path)))
 
     @property
     def last_lookup_diagnostic(self) -> dict:
         return dict(self._last_lookup_diagnostic)
+
+    def _register_rules(self, rules: list[_ConfiguredRule]) -> None:
+        self._rules.extend(rules)
+        for rule in rules:
+            self._rules_by_family.setdefault(rule.data.get("op_family"), []).append(rule)
+        for fam in {rule.data.get("op_family") for rule in rules}:
+            self._rules_by_family[fam].sort(key=lambda r: (r.priority, r.specificity), reverse=True)
 
     def _load(self, path: Path) -> list[_ConfiguredRule]:
         if not path.is_file():
@@ -761,7 +891,22 @@ class ProfileCalibrationDataSource(CalibrationDataSource):
             self._sqlite_profile.close()
             self._sqlite_profile = None
             return []
-        return self._load_sqlite_models(self._sqlite_profile.document())
+        # Load MM on startup to fail fast on deprecated defaults; lazy-load GMM/comm/attention.
+        sp = self._sqlite_profile
+        mm_doc = {"id": str(sp.id), "device": self.device_name, "software_stack": str(sp.software_stack)}
+        mm_rules = self._load_sqlite_models({**mm_doc, "mm_models": sp.load_family("mm")})
+        self._loaded_families.add("mm")
+        return mm_rules
+
+    def _load_family_once(self, family: str, loader: Callable[[Mapping[str, Any], str], list[_ConfiguredRule]]) -> None:
+        if family in self._loaded_families or self._sqlite_profile is None:
+            return
+        with self._family_load_lock:
+            if family in self._loaded_families:
+                return
+            doc = {"id": str(self._sqlite_profile.id), f"{family}_models": self._sqlite_profile.load_family(family)}
+            self._register_rules(loader(doc, str(self._sqlite_profile.software_stack)))
+            self._loaded_families.add(family)
 
     def _load_sqlite_models(self, document: Mapping[str, Any]) -> list[_ConfiguredRule]:
         """Build MM/GMM/communication rules from validated SQLite data."""
@@ -890,38 +1035,35 @@ class ProfileCalibrationDataSource(CalibrationDataSource):
                 "calibration_mode": "total_latency",
                 "curve_feature": "m_total",
             }
-            for tc_op in model["tc_ops"]:
-                configured.append(
-                    _ConfiguredRule(
-                        profile_id=str(document["id"]),
-                        data={
-                            **common,
-                            "tc_op": tc_op,
-                            "id": f"{model['variant']}-{model['quantization']}-shape-aware",
-                            "type": "shape_aware_utilization",
-                            "rule_type": "gmm_utilization",
-                            "curves": model["curves"],
-                        },
-                        priority=20,
-                        specificity=30,
-                        device_compute_efficiency=self.device_compute_efficiency,
-                    )
-                )
+            rule_data = {
+                **common,
+                "tc_ops": model["tc_ops"],
+                "id": f"{model['variant']}-{model['quantization']}-shape-aware",
+                "type": "shape_aware_utilization",
+                "curves": model["curves"],
+            }
+            configured.append(_ConfiguredRule(str(document["id"]), rule_data, 20, 30, self.device_compute_efficiency))
         return configured
 
     def lookup(self, signature: CalibrationSignature) -> Optional[CalibrationRule]:
+        op_family = signature.op_family
+        if op_family == "matmul" and signature.features.get("mm_kind") == "grouped":
+            self._load_family_once("gmm", self._load_gmm_models)
+        elif op_family == "communication":
+            self._load_family_once("communication", self._load_communication_models)
         best: Optional[_ConfiguredRule] = None
+        best_payload: Any = None
         reasons: list[str] = []
-        for configured in self._rules:
-            matched, reason = configured.matches(signature, self.software_stack)
-            if matched and (
-                best is None or (configured.priority, configured.specificity) > (best.priority, best.specificity)
-            ):
-                best = configured
-            elif reason:
+        for configured in self._rules_by_family.get(op_family, ()):
+            payload: list[Any] = []
+            matched, reason = configured.matches(signature, self.software_stack, payload)
+            if matched:
+                best, best_payload = configured, (payload[0] if payload else None)
+                break
+            if reason:
                 reasons.append(reason)
         attention_match = None
-        if self._sqlite_profile is not None and signature.op_family == "attention":
+        if best is None and self._sqlite_profile is not None and op_family == "attention":
             attention_match = self._sqlite_profile.lookup_attention(
                 tc_op=signature.tc_op,
                 dtype=signature.dtype,
@@ -959,4 +1101,4 @@ class ProfileCalibrationDataSource(CalibrationDataSource):
             "match_rule": best.data.get("id"),
             "confidence": best.data.get("confidence", "measured"),
         }
-        return best.build_rule(signature)
+        return best.build_rule(signature, shape_aware_result=best_payload)

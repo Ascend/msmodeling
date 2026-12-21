@@ -23,25 +23,50 @@ of measured attention points does not become a large YAML rule list.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+import functools
 import json
 from pathlib import Path
 import sqlite3
 import statistics
+import threading
 from typing import Any, Mapping
 
 
 SCHEMA_VERSION = 3
+_ATTENTION_CACHE_MAX_SIZE = 16384
+_SCHEMA_VALIDATION_QUERIES = (
+    ("family_document", "SELECT family, document FROM family_document LIMIT 0"),
+    ("attention_model", "SELECT id, model_id, kernel_type, tc_ops, dtype FROM attention_model LIMIT 0"),
+    ("attention_schema", "SELECT id, model_row_id, feature_names, specificity FROM attention_schema LIMIT 0"),
+    ("attention_point", "SELECT schema_id, feature_values, latency_us, sample_count FROM attention_point LIMIT 0"),
+)
 
 
 def _json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
+def _attention_cache_key(schema_id: int, values: list[Any]) -> tuple[Any, ...]:
+    if all(type(v) in (int, str, bool) or v is None for v in values):
+        return (schema_id, tuple((type(v), v) for v in values))
+    return (schema_id, "json", _json(values))
+
+
 def _mapping(value: Any, location: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{location} must be a mapping")
     return value
+
+
+def _synchronized(method: Any) -> Any:
+    @functools.wraps(method)
+    def _wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return _wrapper
 
 
 @dataclass(frozen=True)
@@ -62,26 +87,92 @@ class SQLiteCalibrationProfile:
         self.path = Path(path)
         if not self.path.is_file():
             raise ValueError(f"Analytic calibration profile does not exist: {self.path}")
-        self._connection = sqlite3.connect(f"file:{self.path.as_posix()}?mode=ro", uri=True)
-        self._connection.row_factory = sqlite3.Row
-        metadata = dict(self._connection.execute("SELECT key, value FROM metadata"))
-        if metadata.get("schema_version") != str(SCHEMA_VERSION):
-            raise ValueError(f"unsupported calibration SQLite schema: {metadata.get('schema_version')!r}")
-        self.id = metadata["id"]
-        self.device = metadata["device"]
-        self.software_stack = metadata["software_stack"]
-        self._attention_models = list(self._connection.execute("SELECT * FROM attention_model"))
-        self._attention_schemas = {
-            int(row["id"]): (int(row["model_row_id"]), tuple(json.loads(row["feature_names"])), int(row["specificity"]))
-            for row in self._connection.execute(
-                "SELECT id, model_row_id, feature_names, specificity FROM attention_schema"
-            )
-        }
+        self._closed, self._point_cursor = False, None
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+        try:
+            self._connection.row_factory = sqlite3.Row
+            metadata = dict(self._connection.execute("SELECT key, value FROM metadata"))
+            if metadata.get("schema_version") != str(SCHEMA_VERSION):
+                raise ValueError(f"unsupported calibration SQLite schema: {metadata.get('schema_version')!r}")
+            for table_name, query in _SCHEMA_VALIDATION_QUERIES:
+                try:
+                    self._connection.execute(query)
+                except sqlite3.DatabaseError as error:
+                    raise ValueError(
+                        f"invalid calibration SQLite schema in {self.path} (table {table_name}): {error}"
+                    ) from error
+            self.id, self.device, self.software_stack = metadata["id"], metadata["device"], metadata["software_stack"]
+            self._data_version = int(self._connection.execute("PRAGMA data_version").fetchone()[0])
+        except Exception:
+            self.close()
+            raise
+        self._attention_models = self._attention_schemas = self._attention_index = None
+        self._attention_point_cache: OrderedDict[Any, AttentionMatch] = OrderedDict()
+        self._attention_miss_cache: OrderedDict[Any, None] = OrderedDict()
 
+    def _require_open(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed calibration profile")
+
+    def _refresh_attention_caches_if_stale(self) -> None:
+        current = int(self._connection.execute("PRAGMA data_version").fetchone()[0])
+        if current != self._data_version:
+            self._attention_models = self._attention_schemas = self._attention_index = None
+            self._attention_point_cache.clear()
+            self._attention_miss_cache.clear()
+            self._data_version = current
+
+    def _cache_store(self, key: tuple[Any, ...], value: AttentionMatch | None) -> None:
+        target: OrderedDict[Any, Any] = self._attention_miss_cache if value is None else self._attention_point_cache
+        target[key] = value
+        target.move_to_end(key)
+        while len(target) > _ATTENTION_CACHE_MAX_SIZE:
+            target.popitem(last=False)
+
+    @_synchronized
     def close(self) -> None:
-        self._connection.close()
+        if not self._closed:
+            self._closed = True
+            if self._point_cursor is not None:
+                self._point_cursor.close()
+                self._point_cursor = None
+            self._connection.close()
 
-    def document(self) -> dict[str, Any]:
+    @_synchronized
+    def load_family(self, family: str) -> list[Any]:
+        """Read and parse one non-attention family document from SQLite."""
+        self._require_open()
+        row = self._connection.execute("SELECT document FROM family_document WHERE family = ?", (family,)).fetchone()
+        return json.loads(row[0]) if row is not None else []
+
+    def _ensure_attention_metadata(self) -> tuple[list[sqlite3.Row], dict[int, tuple[int, tuple[str, ...], int]]]:
+        if self._attention_models is None or self._attention_schemas is None:
+            self._attention_models = list(self._connection.execute("SELECT * FROM attention_model"))
+            rows = self._connection.execute("SELECT id, model_row_id, feature_names, specificity FROM attention_schema")
+            self._attention_schemas = {
+                int(r["id"]): (int(r["model_row_id"]), tuple(json.loads(r["feature_names"])), int(r["specificity"]))
+                for r in rows
+            }
+        return self._attention_models, self._attention_schemas
+
+    def _ensure_attention_index(self) -> dict[tuple[str, str], tuple[tuple[Any, ...], ...]]:
+        if self._attention_index is None:
+            models, schemas = self._ensure_attention_metadata()
+            by_model: dict[int, list[tuple[int, tuple[str, ...], int]]] = {}
+            for sid, (mid, names, spec) in schemas.items():
+                by_model.setdefault(mid, []).append((sid, names, spec))
+            grouped: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+            for m in models:
+                mid, rid, kt = int(m["id"]), f"{m['model_id']}-exact", str(m["kernel_type"])
+                for op in dict.fromkeys(json.loads(m["tc_ops"])) if mid in by_model else ():
+                    bucket = grouped.setdefault((str(op), str(m["dtype"])), [])
+                    bucket.extend((-spec, mid, sid, rid, kt, names) for sid, names, spec in by_model[mid])
+            self._attention_index = {k: tuple(sorted(v)) for k, v in grouped.items()}
+        return self._attention_index
+
+    @_synchronized
+    def document(self, *, include_attention: bool = True) -> dict[str, Any]:
         """Return the compact model document for incremental builders.
 
         MM/GMM/communication are stored as compact JSON family documents.
@@ -90,14 +181,18 @@ class SQLiteCalibrationProfile:
         later attention build wants to append another kernel family without
         dropping the existing points.
         """
+        self._require_open()
         families = {
             row["family"]: json.loads(row["document"])
             for row in self._connection.execute("SELECT family, document FROM family_document")
         }
         attention_models: list[dict[str, Any]] = []
-        for model in self._attention_models:
+        if include_attention:
+            self._refresh_attention_caches_if_stale()
+        models, schemas = self._ensure_attention_metadata() if include_attention else ([], {})
+        for model in models:
             curves: list[dict[str, Any]] = []
-            for schema_id, (model_row_id, names, _specificity) in self._attention_schemas.items():
+            for schema_id, (model_row_id, names, _specificity) in schemas.items():
                 if model_row_id != int(model["id"]):
                     continue
                 for point in self._connection.execute(
@@ -137,32 +232,45 @@ class SQLiteCalibrationProfile:
             "attention_models": attention_models,
         }
 
+    @_synchronized
     def lookup_attention(self, *, tc_op: str, dtype: str | None, features: Mapping[str, Any]) -> AttentionMatch | None:
-        candidates: list[tuple[int, sqlite3.Row, int, tuple[str, ...]]] = []
-        for model in self._attention_models:
-            if dtype != model["dtype"] or tc_op not in json.loads(model["tc_ops"]):
+        self._require_open()
+        if dtype is None:
+            return None
+        self._refresh_attention_caches_if_stale()
+        feature_count = len(features)
+        entries = self._ensure_attention_index().get((tc_op, dtype), ())
+        for _neg_spec, _mid, schema_id, rule_id, kernel_type, names in entries:
+            if feature_count < len(names):
                 continue
-            for schema_id, (model_row_id, names, specificity) in self._attention_schemas.items():
-                if model_row_id != int(model["id"]):
-                    continue
-                if all(name in features for name in names):
-                    candidates.append((specificity, model, schema_id, names))
-        for _specificity, model, schema_id, names in sorted(candidates, key=lambda item: item[0], reverse=True):
-            key = _json([features[name] for name in names])
-            row = self._connection.execute(
+            try:
+                values = [features[name] for name in names]
+            except KeyError:
+                continue
+            cache_key = _attention_cache_key(schema_id, values)
+            hit = self._attention_point_cache.get(cache_key)
+            if hit is not None:
+                self._attention_point_cache.move_to_end(cache_key)
+                return hit
+            if cache_key in self._attention_miss_cache:
+                self._attention_miss_cache.move_to_end(cache_key)
+                continue
+            json_key = cache_key[2] if len(cache_key) == 3 else _json(values)
+            if self._point_cursor is None:
+                self._point_cursor = self._connection.cursor()
+                self._point_cursor.row_factory = None
+            row = self._point_cursor.execute(
                 "SELECT latency_us, sample_count FROM attention_point WHERE schema_id = ? AND feature_values = ?",
-                (schema_id, key),
+                (schema_id, json_key),
             ).fetchone()
-            if row is not None:
-                return AttentionMatch(
-                    profile_id=self.id,
-                    rule_id=f"{model['model_id']}-exact",
-                    kernel_type=str(model["kernel_type"]),
-                    latency_us=float(row["latency_us"]),
-                    confidence="aggregated" if int(row["sample_count"]) > 1 else "measured",
-                    sample_count=int(row["sample_count"]),
-                    feature_names=names,
-                )
+            if row is None:
+                self._cache_store(cache_key, None)
+                continue
+            cnt = int(row[1])
+            conf = "aggregated" if cnt > 1 else "measured"
+            match = AttentionMatch(self.id, rule_id, kernel_type, float(row[0]), conf, cnt, names)
+            self._cache_store(cache_key, match)
+            return match
         return None
 
 
