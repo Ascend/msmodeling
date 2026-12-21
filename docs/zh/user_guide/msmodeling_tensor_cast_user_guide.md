@@ -306,7 +306,7 @@ usage: text_generate.py [-h]
                         [--quantize-linear-action {DISABLED,W8A16_STATIC,W8A8_STATIC,W4A8_STATIC,W8A16_DYNAMIC,W8A8_DYNAMIC,W4A8_DYNAMIC,FP8,W4A4_MXFP,W4A8_MXFP,W8A8_MXFP,HIF8}]
                         [--quantize-non-expert-linear-action {DISABLED,W8A16_STATIC,W8A8_STATIC,W4A8_STATIC,W8A16_DYNAMIC,W8A8_DYNAMIC,W4A8_DYNAMIC,FP8,W4A4_MXFP,W4A8_MXFP,W8A8_MXFP,HIF8}]
                         [--quantize-lmhead] [--mxfp4-group-size mxfp4_GROUP_SIZE]
-                        [--quantize-attention-action {DISABLED,INT8,FP8,HIF8}] [--graph-log-path GRAPH_LOG_DIR]
+                        [--quantize-attention-action {DISABLED,INT8,FP8,HIF8,MXFP8,MXFP4}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
                         [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
                         [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--op-efficiency-match {invocation,operator}] [--tp-size TP_SIZE]
@@ -358,7 +358,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | --quantize-non-expert-linear-action | Quantization Options | 可选 | 为 attention 投影、dense MLP、shared experts 等非 expert 线性层指定独立量化方式。<br>1. 类型：Str。<br>2. 参考值：`DISABLED`、`W8A16_STATIC`、`W8A8_STATIC`、`W4A8_STATIC`、`W8A16_DYNAMIC`、`W8A8_DYNAMIC`、`W4A8_DYNAMIC`、`FP8`、`W4A4_MXFP`、`W4A8_MXFP`、`W8A8_MXFP`、`HIF8`。<br>3. 默认值：`DISABLED`。<br>4. 取值大小写及下划线/连字符写法均可，例如 `DISABLED` 与 `disabled`。 |
 | --quantize-lmhead | Quantization Options | 可选 | 仅当 `--quantize-linear-action` 非 `DISABLED` 时，对 lm head 启用相同策略的量化并解除默认输出头排除；不影响其他模型排除规则。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
 | --mxfp4-group-size | Quantization Options | 可选 | 指定 MXFP4 量化的 group size。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`32`。 |
-| --quantize-attention-action | Quantization Options | 可选 | 指定 KV cache 量化方式。<br>1. 类型：Str。<br>2. 参考值：`DISABLED`、`INT8`、`FP8`、`HIF8`。<br>3. 默认值：`DISABLED`。<br>4. 取值大小写及下划线/连字符写法均可，例如 `DISABLED` 与 `disabled`、`INT8` 与 `int8`。<br>5. MiMo V2 Flash 不支持 `HIF8` KV Cache，配置解析阶段会明确报错；不限制其独立的 Linear HIF8 量化。 |
+| --quantize-attention-action | Quantization Options | 可选 | 指定 KV cache 量化方式。<br>1. 类型：Str。<br>2. 参考值：`DISABLED`、`INT8`、`FP8`、`HIF8`、`MXFP8`、`MXFP4`。<br>3. 默认值：`DISABLED`。<br>4. 取值大小写及下划线/连字符写法均可，例如 `DISABLED` 与 `disabled`、`INT8` 与 `int8`。<br>5. MiMo V2 Flash 不支持 `HIF8` KV Cache，配置解析阶段会明确报错；不限制其独立的 Linear HIF8 量化。 |
 | --graph-log-path | Debugging Options | 可选 | 指定编译图日志输出**目录**，仅在 compile 路径调试时使用。各 pass 会在该目录下写出多个 dump 文件。<br>1. 类型：Str。<br>2. 取值范围：目录路径。<br>3. 默认值：`None`。 |
 | --dump-input-shapes | Debugging Options | 可选 | 输出输入 shape 信息，便于排查模型输入配置。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
 | --dump-op-bound-results | Debugging Options | 可选 | 在结果表中输出算子级 memory、communication、MMA、GP bound 比例。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |

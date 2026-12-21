@@ -428,6 +428,16 @@ def build_calibration_signature(
     elif op_name.startswith("tensor_cast.attention"):
         family = "attention"
         features = _attention_features(tensors, op_invoke_info.kwargs)
+        if op_invoke_info.func == torch.ops.tensor_cast.attention_quant.default:
+            named = get_named_args(op_invoke_info, min_args=15)
+            if named.get("value_scale") is not None:
+                mxfp = "mxfp4" if first_tensor.dtype == torch.int4 else "mxfp8"
+                features.update(
+                    logical_format=mxfp,
+                    kv_layout="PA_NZ",
+                    kv_heads=int(tensors[1].size(1)),
+                    kv_len=max(named["seq_lens_values"]),
+                )
     elif op_name == "tensor_cast.sparse_attn_sharedkv.default" and hif8:
         family = "attention"
         named = get_named_args(op_invoke_info)
@@ -497,6 +507,6 @@ def build_calibration_signature(
         tc_op=op_name,
         op_family=family,
         device=device_name,
-        dtype="hif8" if hif8 else _dtype_name(first_tensor),
+        dtype=features.get("logical_format", _dtype_name(first_tensor)),
         features=features,
     )

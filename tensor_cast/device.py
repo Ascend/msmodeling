@@ -129,6 +129,8 @@ class DeviceProfile:
     host_transfer_efficiency: float = 1.0
 
     static_cost: StaticCost = field(default_factory=StaticCost)
+    # CANN QFA's offline default when the device's Cube/Vector counts are unknown.
+    cube_and_vector_core_counts: tuple[int, int] = (36, 72)
 
     # TODO: add cache properties
 
@@ -843,6 +845,7 @@ class A5:
     A950_486T_128G = DeviceProfile(
         name="ATLAS_950_486T_128G",
         vendor="HUAWEI",
+        cube_and_vector_core_counts=(32, 64),
         **Chip.C486T,
         **Mem.M128G_1_6T,
         host_bandwidth_bytes_ps=112 * 1e9,

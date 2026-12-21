@@ -16,10 +16,38 @@
 
 """Physical cache layout capabilities supplied by attention backends."""
 
-from dataclasses import dataclass
 import inspect
+from dataclasses import dataclass
+from math import prod
 
 import torch
+
+
+MXFP8_KV_PAGE_SIZE = 512
+
+
+def mxfp_cache_shapes(heads, head_dim, page_size, packed):
+    """PA_NZ packet sections in physical order: K, K descale, V, V descale."""
+    payload = (heads, head_dim // (64 if packed else 32), page_size, 32)
+    return (
+        payload,
+        (heads, page_size // 16, head_dim // 64, 16, 2),
+        payload,
+        (heads, head_dim // 16, page_size // 64, 16, 2),
+    )
+
+
+def mxfp_cache_views(cache, heads, head_dim, page_size, dtype):
+    """Expose four strided views of the base packet allocation to QFA."""
+    offset = 0
+    packed = dtype == torch.int4
+    views = []
+    for index, shape in enumerate(mxfp_cache_shapes(heads, head_dim, page_size, packed)):
+        view_dtype = torch.float8_e8m0fnu if index % 2 else (torch.uint8 if packed else dtype)
+        strides = (cache.stride(0), *(prod(shape[i + 1 :]) for i in range(len(shape))))
+        views.append(cache.view(view_dtype).as_strided((cache.size(0), *shape), strides, offset))
+        offset += prod(shape)
+    return views[0], views[1], views[2], views[3]
 
 
 @dataclass(frozen=True)

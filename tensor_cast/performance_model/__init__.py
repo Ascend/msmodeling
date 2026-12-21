@@ -26,6 +26,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from .. import config as tensor_cast_config  # noqa: F401
 from .. import ops  # noqa: F401
+from ..core.quantization.datatypes import MXFP8_GROUP_SIZE
 from ..device import DeviceProfile, require_hif8_support
 from ..ops.mla import local_mla_phase_token_counts
 from ..utils import HIF8_STORAGE_DTYPE, is_fp8_dtype, performance_dtype, SimFormat
@@ -554,13 +555,61 @@ def _hif8_kv_cache_write_properties(info):
 def _(
     op_invoke_info: OpInvokeInfo,
 ) -> OpInvokeInfo.PerformanceProperties:
-    assert len(op_invoke_info.args) == 4
-    key = op_invoke_info.args[0]
-    value = op_invoke_info.args[1]
-    kv_cache = op_invoke_info.args[2]
+    args = get_named_args(op_invoke_info)
+    properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={"kv_cache"})
+    key, value = args["key"], args["value"]
+    key_scale = args.get("key_scale")
+    cache_dtype = args["kv_cache"].dtype if key_scale is None else None
+    properties.memory_write_bytes = bytes_of_tensor(key, cache_dtype) + bytes_of_tensor(value, cache_dtype)
+    if key_scale is not None:
+        properties.memory_write_bytes += bytes_of_tensor(key_scale)
+        # The separate scale scatter uses block, segment and lane indices.
+        properties.memory_read_bytes += 3 * bytes_of_tensor(args["slot_mapping"])
+        properties.extra_static_cost_count = 1
+    return properties
 
-    properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={2})
-    properties.memory_write_bytes += bytes_of_tensor(key, kv_cache.dtype) + bytes_of_tensor(value, kv_cache.dtype)
+
+def _mxfp_attention_properties(info, args):
+    query, key = args["query"], args["key"]
+    seq_lens, query_lens = args["seq_lens_values"], args["query_lens_values"]
+    properties = info.get_memory_access_properties(
+        exclude_input_ids={"key", "value", "kv_scale", "value_scale", "block_table", "attention_mask", "schedule"}
+    )
+    page_size, fragment_bytes = key.shape[-2:]
+    payload_bytes = key.size(1) * key.size(2) * fragment_bytes
+    cache_tokens = sum(seq_lens)
+    group_size = MXFP8_GROUP_SIZE
+    v_scale_groups = sum((length + group_size - 1) // group_size for length in seq_lens)
+    table_entries = sum((length + page_size - 1) // page_size for length in seq_lens)
+    _, heads, head_dim = query.shape
+    # K scales run along D. V scales run along the token axis and need a
+    # scale for the last (possibly partial) group of each request.
+    scale_row = key.size(1) * head_dim
+    # Include QFA metadata preparation: reread the lengths and write the first
+    # schedule row. The second row is reserved for backward.
+    schedule_bytes = bytes_of_tensor(args["schedule"]) // 2
+    properties.extra_static_cost_count = 1
+    properties.memory_write_bytes += schedule_bytes
+    properties.memory_read_bytes += (
+        2 * cache_tokens * payload_bytes  # K and V payloads only
+        + cache_tokens * (scale_row // group_size)
+        + v_scale_groups * scale_row
+        + bytes_of_elements(table_entries, args["block_table"].dtype)
+        + schedule_bytes
+        + bytes_of_tensor(args["query_start_loc"])
+        + bytes_of_tensor(args["seq_lens"])
+    )
+    score_elements = heads * sum(q * (s - q) + q * (q + 1) // 2 for q, s in zip(query_lens, seq_lens))
+    if args["attention_mask"] is not None:
+        # Long queries reuse the fixed mask across tiles. Count row reads,
+        # with the mask width bounding the traffic per row.
+        mask_width = args["attention_mask"].size(-1)
+        properties.memory_read_bytes += sum(q * min(q, mask_width) for q in query_lens)
+    _accumulate_compute_ops(properties, query.dtype, mma_ops=4 * score_elements * head_dim)
+    packed = query.dtype == torch.int4
+    _accumulate_compute_ops(properties, torch.float16 if packed else torch.float32, gp_ops=4 * score_elements)
+    # Probability quantization stays inside QFA with the score tiles.
+    _accumulate_compute_ops(properties, torch.float32, gp_ops=score_elements * (2 if packed else 1))
     return properties
 
 
@@ -1215,16 +1264,16 @@ def _hif8_kv_attention_properties(info):
 def _(
     op_invoke_info: OpInvokeInfo,
 ) -> OpInvokeInfo.PerformanceProperties:
-    assert len(op_invoke_info.args) == 15
-    query = op_invoke_info.args[0]
-    key = op_invoke_info.args[1]
-    request_total_seq_lens = op_invoke_info.args[6]
-    query_lens = op_invoke_info.args[7]
-    query_scale = op_invoke_info.args[8]
+    named = get_named_args(op_invoke_info)
+    if named.get("value_scale") is not None:
+        return _mxfp_attention_properties(op_invoke_info, named)
+    query, key = named["query"], named["key"]
+    request_total_seq_lens, query_lens = named["seq_lens"], named["query_lens"]
+    query_scale = named["query_scale"]
     is_query_scaled = query_scale is not None and (
         _tensor_value_unavailable(query_scale) or not torch.isclose(query_scale, torch.tensor(1.0))
     )
-    out_dtype = op_invoke_info.args[14]
+    out_dtype = named["out_dtype"]
     query_lens, request_total_seq_lens = _normalize_query_lens_and_request_total_seq_lens(
         query, query_lens, request_total_seq_lens
     )
@@ -2987,6 +3036,19 @@ def _estimate_default(
 
 
 register_op_estimator(None, None, supports_op_efficiency=True)(_estimate_default)
+
+
+@register_op_estimator(torch.ops.tensor_cast.attention_quant.default, None, supports_op_efficiency=True)
+def _estimate_quantized_attention(info, device_profile, *, op_efficiency=None):
+    args = get_named_args(info)
+    if args.get("value_scale") is not None:
+        dtype = args["query"].dtype
+        peak = _get_device_ops_for_dtype(device_profile.mma_ops, dtype)
+        if peak is None or not math.isfinite(peak) or peak <= 0:
+            raise ValueError(
+                f"MXFP attention requires a positive {performance_dtype(dtype)} MMA rate on {device_profile.name}"
+            )
+    return _estimate_default(info, device_profile, op_efficiency=op_efficiency)
 
 
 @register_op_estimator(torch.ops.tensor_cast.dynamic_quantize_symmetric.default, None, supports_op_efficiency=True)

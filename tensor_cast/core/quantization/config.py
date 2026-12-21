@@ -22,6 +22,7 @@ config of quantization
 import torch
 
 from ...model_config import (
+    AttentionQuantConfig,
     LinearQuantConfig,
     MultiheadLatentAttentionQuantConfig,
     QuantConfig,
@@ -74,6 +75,8 @@ def create_linear_quant_config(quantize_linear_action: QuantizeLinearAction, **k
 
 
 def create_attention_quant_config(quantize_attention_action: QuantizeAttentionAction):
+    if quantize_attention_action in (QuantizeAttentionAction.MXFP8, QuantizeAttentionAction.MXFP4):
+        return AttentionQuantConfig(quant_type=get_attention_quant_type(quantize_attention_action))
     if quantize_attention_action == QuantizeAttentionAction.HIF8:
         # Static per-layer scale shared by K/V. Q/probability and MLA projection
         # weights are deliberately not quantized by this storage-only recipe.

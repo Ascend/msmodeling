@@ -30,7 +30,7 @@ from tensor_cast.core.input_generator import (
     _resolve_draft_kv_cache_num_blocks,
     _resolve_dspark_kv_cache_num_blocks,
     _resolve_indexer_cache_dtype,
-    _resolve_main_kv_cache_dtype,
+    _resolve_main_kv_cache_format,
     _resolve_sparse_attention_indexer_cache_width,
     _resolve_sparse_attention_kv_cache_width,
     _resolve_v4_kv_cache_size,
@@ -937,34 +937,26 @@ class TestDeepseekV4KvCacheHelpers:
         assert _is_v4_model(model) is expected
 
     @patch("tensor_cast.core.input_generator.get_attention_quant_config")
-    def test_resolve_main_kv_cache_dtype_v4_uses_attention_quant(self, mock_get_attn_quant):
+    def test_resolve_main_kv_cache_format_uses_attention_quant(self, mock_get_attn_quant):
         model = MagicMock()
         model.model_config.dtype = torch.bfloat16
-        model.model_config.hf_config = MagicMock(model_type="deepseek_v4")
         model.text_config = None
 
-        for quant_dtype in (torch.float8_e4m3fn, torch.int8):
-            mock_get_attn_quant.return_value = MagicMock(get_quant_dtype=lambda dtype=quant_dtype: dtype)
-            assert _resolve_main_kv_cache_dtype(model, 0) == quant_dtype
-
-    @patch("tensor_cast.core.input_generator.get_attention_quant_config")
-    def test_resolve_main_kv_cache_dtype_non_v4_uses_attention_quant(self, mock_get_attn_quant):
-        mock_get_attn_quant.return_value = MagicMock(get_quant_dtype=lambda: torch.float8_e4m3fn)
-        model = MagicMock()
-        model.model_config.dtype = torch.bfloat16
-        model.model_config.hf_config = MagicMock(model_type="deepseek_v32")
-        model.text_config = None
-
-        assert _resolve_main_kv_cache_dtype(model, 0) == torch.float8_e4m3fn
+        for model_type, quant_dtype in (("deepseek_v4", torch.int8), ("deepseek_v32", torch.float8_e4m3fn)):
+            model.model_config.hf_config = MagicMock(model_type=model_type)
+            mock_get_attn_quant.return_value = MagicMock(
+                get_quant_dtype=lambda dtype=quant_dtype: dtype, is_mxfp_kv=False
+            )
+            assert _resolve_main_kv_cache_format(model, 0) == (quant_dtype, False)
 
     @patch("tensor_cast.core.input_generator.get_attention_quant_config", return_value=None)
-    def test_resolve_main_kv_cache_dtype_non_v4_fallback_to_model_dtype(self, _mock_get_attn_quant):
+    def test_resolve_main_kv_cache_format_non_v4_fallback_to_model_dtype(self, _mock_get_attn_quant):
         model = MagicMock()
         model.model_config.dtype = torch.bfloat16
         model.model_config.hf_config = MagicMock(model_type="deepseek_v32")
         model.text_config = None
 
-        assert _resolve_main_kv_cache_dtype(model, 0) == torch.bfloat16
+        assert _resolve_main_kv_cache_format(model, 0) == (torch.bfloat16, False)
 
     @patch("tensor_cast.core.input_generator.get_attention_quant_config")
     def test_resolve_indexer_cache_dtype_uses_attention_quant(self, mock_get_attn_quant):

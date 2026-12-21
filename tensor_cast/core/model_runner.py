@@ -24,6 +24,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from math import ceil
 from typing import Any, Callable, Dict, Iterable, List, Optional, TYPE_CHECKING
 
 import torch
@@ -1170,7 +1171,8 @@ class ModelRunner:
         return get_inputs_num_bytes(self.model, requests, self.user_input.block_size)
 
     def get_kv_cache_num_bytes(self, num_tokens: int) -> int:
-        return get_kv_cache_info(self.model, 1, 1) * num_tokens
+        _, bytes_per_token = get_kv_cache_info(self.model, 1, self.user_input.block_size)
+        return ceil(bytes_per_token * num_tokens)
 
     def _aggregate_runtime_events(self, event_list, perf_model_name: Optional[str] = None) -> List[Dict]:
         aggregated: Dict[str, Dict[str, float]] = {}

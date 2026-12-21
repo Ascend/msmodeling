@@ -77,3 +77,5 @@ class QuantizeAttentionAction(StrEnum):
     INT8 = "INT8"
     FP8 = "FP8"
     HIF8 = "HIF8"
+    MXFP8 = "MXFP8"
+    MXFP4 = "MXFP4"

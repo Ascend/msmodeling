@@ -167,6 +167,9 @@ class WorkloadCache:
 
     def make_model_key(self, user_input: Any) -> str:
         values = {field: getattr(user_input, field, None) for field in _MODEL_KEY_FIELDS}
+        if values["quantize_attention_action"] in ("MXFP4", "MXFP8"):
+            profile = DeviceProfile.all_device_profiles[user_input.device]
+            values["qfa_schedule_cores"] = sum(profile.cube_and_vector_core_counts)
         return self._digest(values)
 
     def make_workload_key(self, model_key: str, requests: list, generate_inputs_func: Callable) -> str:

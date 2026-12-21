@@ -182,6 +182,7 @@ class ConfigResolver:
             dtype=_resolve_model_dtype(self.hf_config),
             attention_cls=AttentionTensorCast,
             quant_linear_cls=TensorCastQuantLinear,
+            device_name=user_input.device if user_input is not None else None,
         )
         self.model_config.hf_config = self.hf_config
         self.model_config.trust_remote_code = not auto_loader.is_transformers_natively_supported

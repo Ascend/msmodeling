@@ -325,6 +325,9 @@ class TestWorkloadCache(TestCase):
             cache.make_model_key(_user_input("DEVICE_A", tp_size=1)),
             cache.make_model_key(_user_input("DEVICE_A", tp_size=2)),
         )
+        mxfp128, mxfp144 = (_user_input(f"ATLAS_950_486T_{size}G") for size in (128, 144))
+        mxfp128.quantize_attention_action = mxfp144.quantize_attention_action = "MXFP8"
+        self.assertNotEqual(cache.make_model_key(mxfp128), cache.make_model_key(mxfp144))
 
     def test_workload_key_is_shape_sensitive(self):
         cache = WorkloadCache()

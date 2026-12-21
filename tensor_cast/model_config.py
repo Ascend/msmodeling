@@ -218,6 +218,10 @@ class AttentionQuantConfig:
         """HIF8 storage with BF16 compute, independent of Linear quantization."""
         return self.quant_type == AttentionQuantType.HIF8
 
+    @property
+    def is_mxfp_kv(self) -> bool:
+        return self.quant_type in (AttentionQuantType.MXFP8, AttentionQuantType.MXFP4)
+
     def get_quant_dtype(self) -> torch.dtype:
         return get_torch_dtype_from_quant_type(self.quant_type)
 
@@ -731,6 +735,7 @@ class ModelConfig:
     is_compile_enabled: bool = False
     """Whether the model will be compiled after construction. Compiled MTP layers
     must run directly because region replay can lose its begin marker."""
+    device_name: Optional[str] = None
 
     def __post_init__(self):
         # TODO: Use Pydantic to add data validation.

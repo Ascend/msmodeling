@@ -59,7 +59,9 @@ def _(
     value: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    key_scale: Optional[torch.Tensor] = None,
 ) -> None:
+    """Write new K/V rows and optional K descales into the cache."""
     pass
 
 
@@ -217,9 +219,13 @@ def _(
     query_offset: Optional[torch.Tensor],
     kv_scale: torch.Tensor,
     kv_offset: Optional[torch.Tensor],
-    attention_prob_scale: torch.Tensor,
+    attention_prob_scale: Optional[torch.Tensor],
     attention_prob_offset: Optional[torch.Tensor],
     out_dtype: Optional[torch.dtype],
+    value_scale: Optional[torch.Tensor] = None,
+    seq_lens_values: Optional[list[int]] = None,
+    query_lens_values: Optional[list[int]] = None,
+    schedule: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Quantized version of normal attention: MHA/GQA/MQA
@@ -239,6 +245,9 @@ def _(
         query_scale/query_offset: quant param for query, per-tensor or per-token
         kv_scale/kv_offset: quant param for KV cache, per-tensor or per channel (along head_size)
         attention_prob_scale/attention_prob_offset: quant param for input of the second BMM
+
+    With value_scale, Q is TND, K/V are PA_NZ, kv_scale is the paged K descale,
+    and the host length values describe the requests even during graph capture.
     """
     if out_dtype is None:
         out_dtype = query.dtype

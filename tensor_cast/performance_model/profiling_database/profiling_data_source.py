@@ -2955,6 +2955,15 @@ class ProfilingDataSource(DataSourcePerformanceModel):
         if is_hif8_op_from_info(op_invoke_info):
             self.last_miss_reason = "hif8_requires_verified_profile"
             return None
+        if (
+            op_invoke_info.func == torch.ops.tensor_cast.attention_quant.default
+            and get_named_args(op_invoke_info, min_args=15).get("value_scale") is not None
+        ) or (
+            op_invoke_info.func == torch.ops.tensor_cast.reshape_and_cache.default
+            and get_named_args(op_invoke_info, min_args=4).get("key_scale") is not None
+        ):
+            self.last_miss_reason = "mxfp_requires_verified_profile"
+            return None
         mappings = self._op_mapping.get("operator_mappings", {})
         mapping = mappings.get(func_str)
         if mapping is None:

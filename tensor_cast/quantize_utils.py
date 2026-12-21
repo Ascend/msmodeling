@@ -73,6 +73,8 @@ class AttentionQuantType(Enum):
     INT8 = auto()
     FP8 = auto()
     HIF8 = auto()
+    MXFP8 = auto()
+    MXFP4 = auto()
 
 
 def get_attention_quant_type(action: QuantizeAttentionAction) -> AttentionQuantType:
@@ -88,6 +90,8 @@ _QUANT_TYPE_TO_TORCH_DTYPE_MAP = {
     AttentionQuantType.INT8: torch.int8,
     AttentionQuantType.FP8: torch.float8_e4m3fn,
     AttentionQuantType.HIF8: torch.uint8,  # Storage only; dedicated KV ops compute in BF16.
+    AttentionQuantType.MXFP8: torch.float8_e4m3fn,
+    AttentionQuantType.MXFP4: DTYPE_FP4,
 }
 
 

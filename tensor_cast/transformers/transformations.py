@@ -1963,6 +1963,21 @@ def quantize_attention(
 
     attention_configs = model.model_config.quant_config.attention_configs
     default_attention_config = attention_configs.get(-1)
+    if any(cfg is not None and cfg.is_mxfp_kv for cfg in attention_configs.values()):
+        from ..core.input_generator import _shard_kv_heads, kv_cache_excluded_layer_indices
+
+        parallel = model.model_config.parallel_config
+        if model.model_config.mla_config is not None or parallel.decode_context_parallel_size > 1:
+            raise ValueError("MXFP attention requires full MHA/GQA without decode context parallelism")
+        if getattr(model.hf_config, "model_type", None) in {
+            "mimo_v2_flash",
+            "minimax_m3",
+            "minimax_m3_vl",
+            "qwen4_exp",
+        }:
+            raise ValueError("MXFP attention is unavailable for this model's specialized attention backend")
+        kv_heads = _shard_kv_heads(model.text_config.num_key_value_heads, parallel.tensor_parallel_size)
+        excluded_layers = kv_cache_excluded_layer_indices(model)
     draft_attn_idxs = _draft_attention_layer_indices(model)
     hif8_mla_layers = set()
 
@@ -1999,10 +2014,25 @@ def quantize_attention(
                 continue
             if i not in model.attention_by_layers:
                 continue
-            _bind_attention_quant_config(
-                model.attention_by_layers[i], attention_configs.get(i, default_attention_config)
-            )
             attention_layer = model.attention_by_layers[i]
+            layer_config = attention_configs.get(i, default_attention_config)
+            if layer_config is not None and layer_config.is_mxfp_kv:
+                if i in excluded_layers:
+                    continue
+                head_dim = model.head_dim
+                packed = layer_config.get_quant_dtype() == torch.int4
+                if head_dim % 64 or (packed and head_dim != 128):
+                    raise ValueError(
+                        "MXFP8 attention requires head_dim divisible by 64 and MXFP4 requires head_dim=128"
+                    )
+                width = kv_heads * head_dim
+                # Meta caches reserve space for V descale without copying checkpoint values.
+                model.register_buffer(f"attention_{i}_v_descale", torch.empty(width, dtype=torch.uint8, device="meta"))
+                reciprocal = torch.empty(width, dtype=model.model_config.dtype, device="meta")
+                model.register_buffer(f"attention_{i}_v_reciprocal", reciprocal)
+                layer_config = dataclasses.replace(layer_config, kv_scale=reciprocal)
+                attention_layer.mxfp_head_dim = head_dim
+            _bind_attention_quant_config(attention_layer, layer_config)
             if attention_layer.quant_config is not None and attention_layer.quant_config.is_hif8_kv:
                 # attention_by_layers is a plain dict, not a registered ModuleDict.
                 # Anchor its persistent scale on the owning model for weight-size

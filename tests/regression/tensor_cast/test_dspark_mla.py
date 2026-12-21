@@ -202,7 +202,7 @@ def test_latent_cache_dcp_allocates_whole_pages_per_request(tmp_path, monkeypatc
         _inner=SimpleNamespace(draft=draft, draft_hf_config=cfg),
     )
     monkeypatch.setattr(generator, "kv_cache_excluded_layer_indices", lambda _: [])
-    monkeypatch.setattr(generator, "_resolve_main_kv_cache_dtype", lambda *_: torch.bfloat16)
+    monkeypatch.setattr(generator, "_resolve_main_kv_cache_format", lambda *_: (torch.bfloat16, False))
     caches, _ = generator._get_kv_cache_info(
         model, 100, 128, batch_size=2, total_kv_tokens=2050, request_seq_lens=[1025, 1025], draft_tail_tokens=4
     )

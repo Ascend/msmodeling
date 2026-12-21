@@ -20,6 +20,8 @@ from typing import Optional, TYPE_CHECKING
 import torch
 
 from .. import ops  # noqa: F401
+from ..core.cache_layout import mxfp_cache_views
+from ..core.quantization.datatypes import MXFP8_GROUP_SIZE
 from ..parallel_group import _DEFAULT_PG, ParallelGroup
 from ..performance_model import _PREDICTIVE_DECODING_THRESHOLD, _tensor_value_unavailable
 
@@ -126,6 +128,11 @@ class AttentionMetadataBase:
 
     compressed_slot_mapping: Optional[torch.Tensor] = None
     """Logical compressed-cache slots for CSA2 source writes."""
+
+    mxfp_qfa_inputs: Optional[
+        dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]]
+    ] = None
+    """QFA block table, lengths, causal mask and schedule buffer by physical page size."""
 
     pcp_restore_idx: Optional[torch.Tensor] = None
     """Row permutation undoing DualChunkSwap after a PCP-group all_gather.
@@ -296,6 +303,7 @@ class AttentionTensorCast(AttentionBase):
     # attention layers. Defaults to the singleton no-op group so vision attention
     # and any unpatched layer leave the decode path untouched.
     dcp_group: ParallelGroup = _DEFAULT_PG
+    mxfp_head_dim: int
 
     def forward(
         self,
@@ -307,6 +315,14 @@ class AttentionTensorCast(AttentionBase):
         attention_meta: Optional[AttentionMetadataBase] = None,
         **kwargs,
     ) -> torch.Tensor:
+        quant = self.quant_config
+        hif8_kv = quant is not None and quant.is_hif8_kv
+        mxfp_kv = quant is not None and quant.is_mxfp_kv
+        if mxfp_kv and (kv_cache is None or attention_meta is None):
+            raise ValueError("MXFP attention requires a paged KV cache")
+        tc_ops = torch.ops.tensor_cast
+        out_dtype = query.dtype
+        block_table = attention_meta.block_table_tensor if attention_meta else None
         query_start_loc = attention_meta.query_start_loc if attention_meta else None
         seq_lens = attention_meta.seq_lens if attention_meta else None
         query_lens = attention_meta.query_lens if attention_meta else None
@@ -322,7 +338,8 @@ class AttentionTensorCast(AttentionBase):
         # model reads ``key.size(-2)``, which DCP does not grow) would under-count
         # the KV read by dcp and bias the search toward DCP.
         apply_dcp = (
-            getattr(self, "dcp_group", _DEFAULT_PG).world_size > 1
+            not mxfp_kv
+            and getattr(self, "dcp_group", _DEFAULT_PG).world_size > 1
             and query.ndim == 2
             and attention_meta is not None
             and attention_meta.is_dcp_decode
@@ -336,78 +353,110 @@ class AttentionTensorCast(AttentionBase):
             # attn_output below to survive (mirrors deepseek_v4's KV-producer binding).
             gathered_query = self.dcp_group.all_gather(query, dim=-1)
 
-        hif8_kv = self.quant_config is not None and self.quant_config.is_hif8_kv
         if hif8_kv:
-            out_dtype = query.dtype
             if attention_meta is not None:
                 if kv_cache is None:
                     raise ValueError("HIF8 KV attention metadata requires a KV cache")
-                torch.ops.tensor_cast.hif8_kv_cache_write(
-                    key, value, kv_cache, attention_meta.slot_mapping, self.quant_config.kv_scale
-                )
+                tc_ops.hif8_kv_cache_write(key, value, kv_cache, attention_meta.slot_mapping, quant.kv_scale)
                 key, value = kv_cache[0], kv_cache[1]
             else:
-                key = torch.ops.tensor_cast.quantize_hif8(key, self.quant_config.kv_scale)
-                value = torch.ops.tensor_cast.quantize_hif8(value, self.quant_config.kv_scale)
-            attn_output = torch.ops.tensor_cast.attention_hif8_kv(
+                key = tc_ops.quantize_hif8(key, quant.kv_scale)
+                value = tc_ops.quantize_hif8(value, quant.kv_scale)
+            attn_output = tc_ops.attention_hif8_kv(
                 query.to(torch.bfloat16),
                 key,
                 value,
                 attention_mask,
-                attention_meta.block_table_tensor if attention_meta is not None else None,
+                block_table,
                 query_start_loc,
                 seq_lens,
                 query_lens,
-                self.quant_config.kv_scale,
+                quant.kv_scale,
                 key.shape[-1],
                 value.shape[-1],
                 None,
             ).to(out_dtype)
         elif attention_meta is not None:
-            if self.quant_config is not None:
-                kv_scale = self.quant_config.kv_scale
-                kv_offset = self.quant_config.kv_offset
-                key = torch.ops.tensor_cast.quantize(key, kv_scale, kv_offset, kv_cache.dtype)
-                value = torch.ops.tensor_cast.quantize(value, kv_scale, kv_offset, kv_cache.dtype)
-            if not (key.dtype == value.dtype == kv_cache.dtype):
+            key_scale = None
+            if quant is not None:
+                kv_dtype = quant.get_quant_dtype() if mxfp_kv else kv_cache.dtype
+                kv_offset = None if mxfp_kv else quant.kv_offset
+                if mxfp_kv:
+                    head_dim = self.mxfp_head_dim
+                    quantize = (
+                        tc_ops.dynamic_quantize_mxfp4 if kv_dtype == torch.int4 else tc_ops.dynamic_quantize_mxfp8
+                    )
+                    query, query_scale = quantize(query.unflatten(-1, (-1, head_dim)), MXFP8_GROUP_SIZE)
+                    key, key_scale = quantize(key.unflatten(-1, (-1, head_dim)), MXFP8_GROUP_SIZE)
+                else:
+                    key = tc_ops.quantize(key, quant.kv_scale, kv_offset, kv_dtype)
+                value = tc_ops.quantize(value, quant.kv_scale, kv_offset, kv_dtype)
+                if mxfp_kv:
+                    # Scatter uses [tokens, heads, head_dim].
+                    value = value.unflatten(-1, (-1, head_dim))
+            if not mxfp_kv and not (key.dtype == value.dtype == kv_cache.dtype):
                 raise ValueError(
                     f"Expect key, value and kv_cache dtype match but got {key.dtype}, {value.dtype}, {kv_cache.dtype}"
                 )
-            torch.ops.tensor_cast.reshape_and_cache(key, value, kv_cache, attention_meta.slot_mapping)
-            key = kv_cache[0]
-            value = kv_cache[1]
-        if not hif8_kv and self.quant_config is not None and attention_meta is not None:
-            out_dtype = query.dtype
-            query = torch.ops.tensor_cast.quantize(
-                query,
-                self.quant_config.query_scale,
-                self.quant_config.query_offset,
-                kv_cache.dtype,
-            )
-            attn_output = torch.ops.tensor_cast.attention_quant(
+            tc_ops.reshape_and_cache(key, value, kv_cache, attention_meta.slot_mapping, key_scale=key_scale)
+            if not mxfp_kv:
+                key, value = kv_cache[0], kv_cache[1]
+
+        if not hif8_kv and quant is not None and attention_meta is not None:
+            paged_args = {}
+            if mxfp_kv:
+                page_size, kv_heads = kv_cache.size(1), key.size(1)
+                key, kv_scale, value, value_scale = mxfp_cache_views(
+                    kv_cache, kv_heads, query.size(-1), page_size, query.dtype
+                )
+                block_table, query_start_loc, seq_lens, attention_mask, schedule = attention_meta.mxfp_qfa_inputs[
+                    page_size
+                ]
+                query_scale = query_scale.unflatten(-1, (-1, 2))
+                # N2TGD only changes the query scale layout. Prefill still needs a causal mask.
+                if query.dtype == torch.int4 or query.size(1) // kv_heads * max(attention_meta.query_lens_values) <= 80:
+                    query_scale = query_scale.unflatten(1, (kv_heads, -1)).transpose(0, 1).contiguous()
+                query_lens = None
+                query_offset = prob_scale = prob_offset = None
+                paged_args = dict(
+                    value_scale=value_scale,
+                    seq_lens_values=attention_meta.seq_lens_values,
+                    query_lens_values=attention_meta.query_lens_values,
+                    schedule=schedule,
+                )
+            else:
+                query_scale, kv_scale = quant.query_scale, quant.kv_scale
+                query_offset = quant.query_offset
+                prob_scale, prob_offset = quant.attention_prob_scale, quant.attention_prob_offset
+                query = tc_ops.quantize(query, query_scale, query_offset, kv_cache.dtype)
+            attn_output = tc_ops.attention_quant(
                 query,
                 key,
                 value,
                 attention_mask,
-                attention_meta.block_table_tensor if attention_meta is not None else None,
+                block_table,
                 query_start_loc,
                 seq_lens,
                 query_lens,
-                self.quant_config.query_scale,
-                self.quant_config.query_offset,
-                self.quant_config.kv_scale,
-                self.quant_config.kv_offset,
-                self.quant_config.attention_prob_scale,
-                self.quant_config.attention_prob_offset,
+                query_scale,
+                query_offset,
+                kv_scale,
+                kv_offset,
+                prob_scale,
+                prob_offset,
                 out_dtype,
+                **paged_args,
             )
+            if mxfp_kv:
+                # The allocating QFA wrapper copies into the caller's output buffer.
+                attn_output = attn_output.flatten(1).clone()
         elif not hif8_kv:
-            attn_output = torch.ops.tensor_cast.attention(
+            attn_output = tc_ops.attention(
                 query,
                 key,
                 value,
                 attention_mask,
-                attention_meta.block_table_tensor if attention_meta is not None else None,
+                block_table,
                 query_start_loc,
                 seq_lens,
                 query_lens,
