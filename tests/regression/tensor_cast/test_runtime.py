@@ -386,9 +386,9 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
         _assert_close(actual_execution_time, 5.99e-6)
 
     def test_linear_attn_chunk_rule_includes_scratch_memory_and_extra_static(self):
-        batch_size, seq_len, num_heads, head_dim = 1, 65, 4, 16
-        query = torch.randn(batch_size, seq_len, num_heads, head_dim, device="meta", dtype=torch.float16)
-        key = torch.randn(batch_size, seq_len, num_heads, head_dim, device="meta", dtype=torch.float16)
+        batch_size, seq_len, num_heads, head_dim = 1, 65, 32, 128
+        query = torch.randn(batch_size, seq_len, num_heads // 2, head_dim, device="meta", dtype=torch.float16)
+        key = torch.randn_like(query)
         value = torch.randn(batch_size, seq_len, num_heads, head_dim, device="meta", dtype=torch.float16)
         beta = torch.randn(batch_size, seq_len, num_heads, device="meta", dtype=torch.float16)
         g = torch.randn(batch_size, seq_len, num_heads, device="meta", dtype=torch.float32)
@@ -399,12 +399,21 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             Runtime(perf_model, device_profile, memory_tracker=MemoryTracker(device_profile)) as runtime,
             torch.no_grad(),
         ):
-            torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(query, key, value, beta, g, 64, 0, 1)
+            out, _ = torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(query, key, value, beta, g, 64, 0, 1)
 
+        self.assertEqual(out.shape, value.shape)
         self.assertEqual(len(runtime.event_list), 1)
         properties = runtime.event_list[0].op_invoke_info.get_perf_properties()
+        self.assertEqual(properties.memory_write_bytes, out.nbytes + 4 * batch_size * num_heads * head_dim**2)
         self.assertGreater(properties.memory_readwrite_bytes, 0)
         self.assertGreater(properties.extra_static_cost_count, 0)
+
+        with self.assertRaisesRegex(ValueError, "beta and g head counts must match value"):
+            torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(query, key, value, beta[..., :1], g, 64, 0, 1)
+        with self.assertRaisesRegex(ValueError, "equal Q/K head counts"):
+            torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(query, key[:, :, :1], value, beta, g, 64, 0, 1)
+        with self.assertRaisesRegex(ValueError, "equal Q/K head dimensions"):
+            torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(query, key[..., :-1], value, beta, g, 64, 0, 1)
 
     def test_linear_attn_causal_conv_eager(self):
         batch_size, conv_dim, seq_len = 1, 1536, 8
@@ -465,8 +474,8 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
         self.assertEqual(len(runtime.event_list), 1)
 
     def test_linear_attn_fused_gdn_gating_eager(self):
-        batch_size, seq_len, num_k_heads, head_k_dim = 1, 4, 4, 16
-        num_v_heads = 4
+        batch_size, seq_len, num_k_heads, head_k_dim = 1, 4, 16, 128
+        num_v_heads = 32
         query = torch.randn(batch_size, seq_len, num_k_heads, head_k_dim, device="meta", dtype=torch.float16)
         key = torch.randn(batch_size, seq_len, num_k_heads, head_k_dim, device="meta", dtype=torch.float16)
         b = torch.randn(batch_size, seq_len, num_v_heads, device="meta", dtype=torch.float16)
@@ -484,17 +493,16 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
                 query, key, b, a, a_log, dt_bias, num_v_heads
             )
 
-        expected_shape = (batch_size, seq_len, num_v_heads, head_k_dim)
-        self.assertEqual(query_out.shape, expected_shape)
-        self.assertEqual(key_out.shape, expected_shape)
+        self.assertEqual(query_out.shape, query.shape)
+        self.assertEqual(key_out.shape, key.shape)
         self.assertEqual(beta.shape, (batch_size, seq_len, num_v_heads))
         self.assertEqual(g.shape, (batch_size, seq_len, num_v_heads))
         self.assertEqual(len(runtime.event_list), 1)
 
     def test_linear_attn_recurrent_gated_delta_rule_eager(self):
         batch_size, seq_len, num_heads, head_dim = 1, 1, 4, 16
-        query = torch.randn(batch_size, seq_len, num_heads, head_dim, device="meta", dtype=torch.float16)
-        key = torch.randn(batch_size, seq_len, num_heads, head_dim, device="meta", dtype=torch.float16)
+        query = torch.randn(batch_size, seq_len, num_heads // 2, head_dim, device="meta", dtype=torch.float16)
+        key = torch.randn_like(query)
         value = torch.randn(batch_size, seq_len, num_heads, head_dim, device="meta", dtype=torch.float16)
         beta = torch.randn(batch_size, seq_len, num_heads, device="meta", dtype=torch.float16)
         g = torch.randn(batch_size, seq_len, num_heads, device="meta", dtype=torch.float32)
@@ -512,7 +520,14 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
         properties = runtime.event_list[0].op_invoke_info.get_perf_properties()
         # State memory read/write should be present
         self.assertGreater(properties.memory_read_bytes, 0)
-        self.assertGreater(properties.memory_write_bytes, 0)
+        self.assertEqual(properties.memory_write_bytes, out.nbytes + 4 * batch_size * num_heads * head_dim**2)
+
+        with self.assertRaisesRegex(ValueError, "beta and g head counts must match value"):
+            torch.ops.tensor_cast.linear_attn_recurrent_gated_delta_rule(query, key, value, beta, g[..., :1], 1, 1)
+        with self.assertRaisesRegex(ValueError, "positive multiple"):
+            torch.ops.tensor_cast.linear_attn_recurrent_gated_delta_rule(
+                query, key, value[:, :, :3], beta[..., :3], g[..., :3], 1, 1
+            )
 
     def test_linear_attn_gated_rmsnorm_eager(self):
         batch_size, seq_len, num_heads, head_dim = 1, 8, 4, 16

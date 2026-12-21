@@ -324,7 +324,7 @@ def _chunk_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpInvoke
 
     batch_size = query.size(0)
     seq_len = query.size(1)
-    num_v_heads = query.size(2)
+    num_v_heads = value.size(2)
     head_k_dim = query.size(3)
     head_v_dim = value.size(3)
 
@@ -370,7 +370,7 @@ def _recurrent_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpIn
 
     batch_size = query.size(0)
     seq_len = query.size(1)
-    num_v_heads = query.size(2)
+    num_v_heads = value.size(2)
     head_k_dim = query.size(3)
     head_v_dim = value.size(3)
 

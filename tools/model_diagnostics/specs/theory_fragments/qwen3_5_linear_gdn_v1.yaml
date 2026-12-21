@@ -19,8 +19,8 @@ stages:
           INPUT[0]: {shape: "[T, Lk_lin, Klin]", dtype: ACT}
           INPUT[1]: {shape: "[T, Lk_lin, Klin]", dtype: ACT}
           INPUT[2]: {shape: "[T, Lv_lin]", dtype: ACT}
-          OUTPUT[0]: {shape: "[T, Lv_lin, Vlin]", dtype: ACT}
-          OUTPUT[1]: {shape: "[T, Lv_lin, Vlin]", dtype: ACT}
+          OUTPUT[0]: {shape: "[T, Lk_lin, Klin]", dtype: ACT}
+          OUTPUT[1]: {shape: "[T, Lk_lin, Klin]", dtype: ACT}
     runtime:
       boundary_operators: [rms_norm, rms_norm_dynamic_quant_symmetric, rms_norm_quant]
       ignored_operator_groups: [norm_math_with_add, sigmoid_scaffold, quantization, dtype_cast, slice_select, cat_split, layout_permute, shape_views, tensor_storage, broadcast_shapes]
@@ -32,7 +32,7 @@ stages:
     modules:
       - name: linear_attn_chunk_gated_delta_rule
         tensors:
-          INPUT[0]: {shape: "[T, Lv_lin, Vlin]", dtype: ACT}
+          INPUT[0]: {shape: "[T, Lk_lin, Klin]", dtype: ACT}
           OUTPUT[0]: {shape: "[T, Lv_lin, Vlin]", dtype: ACT}
     runtime:
       boundary_operators: [linear_attn_chunk_gated_delta_rule, linear_attn_recurrent_gated_delta_rule]

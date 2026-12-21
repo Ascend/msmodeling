@@ -66,10 +66,9 @@ def _(
     dt_bias: torch.Tensor,
     num_v_heads: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    batch_size, seq_len, _, head_k_dim = query.shape
-    out_shape = (batch_size, seq_len, num_v_heads, head_k_dim)
-    query_out = torch.empty(out_shape, dtype=query.dtype, device=query.device)
-    key_out = torch.empty(out_shape, dtype=key.dtype, device=key.device)
+    batch_size, seq_len = query.shape[:2]
+    query_out = torch.empty_like(query, memory_format=torch.contiguous_format)
+    key_out = torch.empty_like(key, memory_format=torch.contiguous_format)
     beta = torch.empty((batch_size, seq_len, num_v_heads), dtype=b.dtype, device=b.device)
     g = torch.empty((batch_size, seq_len, num_v_heads), dtype=torch.float32, device=a.device)
     return query_out, key_out, beta, g
@@ -118,6 +117,19 @@ def _(
     return torch.empty_like(output)
 
 
+def _validate_delta_rule_heads(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, beta: torch.Tensor, g: torch.Tensor
+) -> None:
+    num_q_heads = query.size(2)
+    num_v_heads = value.size(2)
+    if query.size(3) != key.size(3):
+        raise ValueError("Gated delta rule requires equal Q/K head dimensions")
+    if num_q_heads == 0 or key.size(2) != num_q_heads or num_v_heads == 0 or num_v_heads % num_q_heads:
+        raise ValueError("Gated delta rule requires equal Q/K head counts and a positive multiple of them for V")
+    if beta.size(2) != num_v_heads or g.size(2) != num_v_heads:
+        raise ValueError("Gated delta rule beta and g head counts must match value")
+
+
 @register_tensor_cast_op("linear_attn_chunk_gated_delta_rule")
 def _(
     query: torch.Tensor,
@@ -130,14 +142,9 @@ def _(
     state_write_passes: int,
     initial_state: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    del key, beta, g, chunk_size, state_read_passes, state_write_passes
-    batch_size, seq_len, num_v_heads, _ = query.shape
-    head_v_dim = value.shape[-1]
-    output = torch.empty(
-        (batch_size, seq_len, num_v_heads, head_v_dim),
-        dtype=query.dtype,
-        device=query.device,
-    )
+    del chunk_size, state_read_passes, state_write_passes
+    _validate_delta_rule_heads(query, key, value, beta, g)
+    output = torch.empty(value.shape, dtype=query.dtype, device=query.device)
     final_state = (
         torch.empty_like(initial_state)
         if initial_state is not None
@@ -167,14 +174,9 @@ def _(
         not query_lens or any(n < 1 for n in query_lens) or sum(query_lens) != query.shape[0] * query.shape[1]
     ):
         raise ValueError("Recurrent request lengths do not cover packed tokens")
-    del key, beta, g, state_read_passes, state_write_passes
-    batch_size, seq_len, num_v_heads, _ = query.shape
-    head_v_dim = value.shape[-1]
-    return torch.empty(
-        (batch_size, seq_len, num_v_heads, head_v_dim),
-        dtype=query.dtype,
-        device=query.device,
-    )
+    del state_read_passes, state_write_passes
+    _validate_delta_rule_heads(query, key, value, beta, g)
+    return torch.empty(value.shape, dtype=query.dtype, device=query.device)
 
 
 @register_tensor_cast_op("linear_attn_gated_rmsnorm")
