@@ -75,6 +75,7 @@ import argparse
 import json
 import os
 import tempfile
+from collections.abc import MutableMapping
 from pathlib import Path
 import re
 import sys
@@ -109,6 +110,51 @@ ENGINES = ("vllm", "mindie")
 FIELD_SECTIONS = (*ENGINES, "vllm_pd")
 #: --target-field 允许的字段（键名即 TOML 字段）
 _TF_FIELDS = ("name", "config_position", "dtype", "min", "max", "value", "dtype_param")
+COMMON_TARGET_FIELD_KEYS = {"name", "config_position", "dtype", "value", "constant"}
+#: target_field dtype 元数据（单一来源）：结构键集合 + 依赖引用形态 + 是否要求 target 先声明。
+#: ref 形态对应 optimizer 运行时 dtype_param 的真实读取方式（optix/config/config.py）：
+#:   scalar        dtype_param 本身就是 target name（ratio / share）
+#:   target_name   dtype_param["target_name"]（factories / times / le_enum）
+#:   target_names  dtype_param["target_names"] 列表（ternary_factories / ternary_times）
+#: 仅 le_enum 标 order_sensitive：运行时空值转换按「已处理前缀」查找 target，target 必须声明在前。
+DTYPE_SPEC = {
+    "float": {"keys": {"min", "max"}},
+    "int": {"keys": {"min", "max"}},
+    "bool": {"keys": {"min", "max"}},
+    "str": {"keys": {"min", "max"}},
+    "enum": {"keys": {"min", "max", "dtype_param"}},
+    "range": {"keys": {"min", "max", "dtype_param"}},
+    "ratio": {"keys": {"min", "max", "dtype_param"}, "ref": "scalar"},
+    "share": {"keys": {"min", "max", "dtype_param"}, "ref": "scalar"},
+    "factories": {"keys": {"min", "max", "dtype_param"}, "ref": "target_name"},
+    "times": {"keys": {"min", "max", "dtype_param"}, "ref": "target_name"},
+    "le_enum": {"keys": {"min", "max", "dtype_param"}, "ref": "target_name", "order_sensitive": True},
+    "ternary_factories": {"keys": {"min", "max", "dtype_param"}, "ref": "target_names"},
+    "ternary_times": {"keys": {"min", "max", "dtype_param"}, "ref": "target_names"},
+}
+_DEFAULT_DTYPE_SPEC = {"keys": {"min", "max", "dtype_param"}}
+
+
+def _dtype_spec(dtype) -> dict:
+    return DTYPE_SPEC.get(str(dtype or "float").strip() or "float", _DEFAULT_DTYPE_SPEC)
+
+
+def dtype_refs(field: dict) -> list:
+    """字段依赖的其他 target_field 名（按 DTYPE_SPEC 解析；无依赖或未知 dtype 返回空）。"""
+    spec = _dtype_spec(field.get("dtype"))
+    shape = spec.get("ref")
+    param = field.get("dtype_param")
+    if shape == "scalar":
+        return [param] if isinstance(param, str) and param else []
+    if shape == "target_name":
+        name = param.get("target_name") if isinstance(param, dict) else None
+        return [str(name)] if name else []
+    if shape == "target_names":
+        names = param.get("target_names") if isinstance(param, dict) else None
+        return [str(n) for n in names if isinstance(n, str) and n] if isinstance(names, list) else []
+    return []
+
+
 #: command 段中约定为字符串的字段（optix custom_command.py: port: str = ""；config.toml 占位
 #: port = "port"）。coerce 的数字推断不得作用其上，否则纯数字值会被写成 int 导致类型不符。
 _STRING_COMMAND_FIELDS = {"port"}
@@ -326,10 +372,81 @@ def upsert_target_field(doc, engine: str, updates: dict) -> str:
     fields = _aot_or_new(table, "target_field")
     for item in fields:
         if item.get("name") == updates.get("name"):
+            _guard_target_field(engine, item, updates)
             item.update(updates)
             return "updated"
+    _guard_target_field(engine, None, updates)
     fields.append(updates)
     return "added"
+
+
+def _guard_target_field(engine: str, item: dict | None, updates: dict) -> None:
+    """Validate dtype transitions and structural keys before either update path."""
+    raw_dtype = updates.get("dtype")
+    if raw_dtype is not None and not str(raw_dtype).strip():
+        raise ValueError(
+            f"target_field [{engine}] {updates.get('name')}: 显式空 dtype 不接受；"
+            "省略 dtype 表示沿用默认或现有定义，请直接不传该键"
+        )
+    # OptimizerConfigField.dtype defaults to float; legacy empty values use the same default.
+    old_dtype = None if item is None else str(item.get("dtype") or "float")
+    new_dtype = str(raw_dtype or old_dtype or "float").strip()
+    if item is not None and new_dtype != old_dtype:
+        raise ValueError(
+            f"target_field [{engine}] {item.get('name')}: dtype change on upsert is not supported "
+            f"({old_dtype} -> {new_dtype}); remove and re-add the field with the complete new definition "
+            f"(combine --remove-target-field engine={engine} name={item.get('name')} with --target-field "
+            "in one command to replace it in place)"
+        )
+    allowed = COMMON_TARGET_FIELD_KEYS | _dtype_spec(new_dtype)["keys"]
+    foreign = set(updates) - allowed
+    if foreign:
+        raise ValueError(
+            f"target_field [{engine}] {updates.get('name')}: dtype={new_dtype} 不接受结构键 "
+            f"{sorted(foreign)}；不要在 upsert 里合并另一套定义，请先 --remove-target-field 再重建"
+        )
+
+
+def _target_fields(doc, engine: str):
+    table = doc.get(engine)
+    if table is None:
+        return None
+    if not isinstance(table, MutableMapping):
+        raise ValueError(f"[{engine}] 段不是表（{type(table).__name__}），无法操作 target_field")
+    return table.get("target_field")
+
+
+def remove_target_field(doc, engine: str, name: str) -> str:
+    """target_field 列表按 name 删除条目，返回 'removed'；缺失时抛 ValueError。
+
+    dtype 变更必须走「先删后建」：merge 语义只覆盖显式传入的键，跨类型合并会残留
+    旧 dtype 的结构键（min/max/dtype_param/choices），写出自相矛盾的定义。
+    """
+    fields = _target_fields(doc, engine)
+    if not fields:
+        raise ValueError(f"target_field [{engine}] 无定义，无法删除 {name}")
+    for index, item in enumerate(fields):
+        if item.get("name") == name:
+            del fields[index]
+            return "removed"
+    raise ValueError(f"target_field [{engine}] 不存在 name={name}")
+
+
+def replace_target_field(doc, engine: str, name: str, updates: dict) -> str:
+    """按 name 原位整体替换条目（不 merge、保留声明顺序），返回 'replaced'。
+
+    供同一条命令里 --remove-target-field 与 --target-field 同名配对使用：追加到末尾会
+    改变声明顺序（le_enum 依赖的 target 须先声明），原位替换则保持运行时的解算结果。
+    """
+    fields = _target_fields(doc, engine)
+    if not fields:
+        raise ValueError(f"target_field [{engine}] 无定义，无法替换 {name}")
+    _guard_target_field(engine, None, updates)
+    for index, item in enumerate(fields):
+        if item.get("name") == name:
+            fields[index] = updates
+            return "replaced"
+    raise ValueError(f"target_field [{engine}] 不存在 name={name}")
 
 
 # ---------------------------------------------------------------- check（确定性门禁）
@@ -347,6 +464,52 @@ def _target_field_names(doc) -> set:
             if f.get("name"):
                 names.add(str(f["name"]))
     return names
+
+
+def schema_violations(doc) -> set:
+    """target_field 内部一致性违规集合：(engine, field_name, kind, target)。
+
+    kind:
+      - "missing_ref": 依赖型字段（DTYPE_SPEC.ref）引用的 target 不在同引擎 target_field 中；
+        运行时退化为静默错误（ratio 保留原比例、factories/times IndexError、le_enum 回退最小值等）。
+      - "order":       order_sensitive dtype 的 target 声明在其后；运行时空值转换按
+        「已处理前缀」查找 target 失败（le_enum 要求 target 先声明）。
+    """
+    violations = set()
+    for engine in FIELD_SECTIONS:
+        table = doc.get(engine)
+        fields = table.get("target_field") if isinstance(table, MutableMapping) else None
+        if not fields:
+            continue
+        index_by_name = {}
+        for index, item in enumerate(fields):
+            name = item.get("name")
+            if name:
+                index_by_name.setdefault(str(name), index)
+        for index, item in enumerate(fields):
+            field_name = str(item.get("name") or "")
+            spec = _dtype_spec(item.get("dtype"))
+            for target in dtype_refs(item):
+                target_index = index_by_name.get(target)
+                if target_index is None:
+                    violations.add((engine, field_name, "missing_ref", target))
+                elif spec.get("order_sensitive") and target_index > index:
+                    violations.add((engine, field_name, "order", target))
+    return violations
+
+
+def describe_violation(violation) -> str:
+    engine, field_name, kind, target = violation
+    if kind == "missing_ref":
+        return (
+            f"target_field [{engine}] {field_name} 依赖的 target {target!r} 不存在；"
+            "请在写盘的同一条命令里重建该字段（--target-field），或一并删除/重建依赖方"
+        )
+    return (
+        f"target_field [{engine}] {field_name} 依赖的 target {target!r} 声明在其后；"
+        "该 dtype 要求 target 先声明——请在同一条命令里同时传 --remove-target-field 与 "
+        "--target-field 做原位替换（保持声明顺序）"
+    )
 
 
 def check_protocol(doc) -> list:
@@ -426,6 +589,7 @@ def run_checks(content: str, doc) -> bool:
         check_service_semantics(doc)
     except ValueError as exc:
         errors.append(str(exc))
+    errors += [describe_violation(v) for v in sorted(schema_violations(doc))]
     warnings = check_unwired_params(doc)
     set_errors, notes = validate_settings(content)
     errors += set_errors
@@ -545,7 +709,16 @@ def main(argv=None) -> int:
         metavar="k=v",
         default=[],
         help="按 (engine,name) upsert 一个 target_field 块，可重复；"
-        "必填 engine/name，可选 min/max/dtype/value/config_position/dtype_param",
+        "必填 engine/name，可选 min/max/dtype/value/config_position/dtype_param；"
+        "dtype 变更需同命令同时传 --remove-target-field 与 --target-field（同名配对 → 原位整体替换）",
+    )
+    ap.add_argument(
+        "--remove-target-field",
+        action="append",
+        nargs="+",
+        metavar="k=v",
+        default=[],
+        help="按 (engine,name) 删除一个 target_field 块，可重复；必填 engine/name",
     )
     ap.add_argument(
         "--prepare-speculation",
@@ -577,6 +750,10 @@ def main(argv=None) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"✗ TOML 解析失败: {e}")
         return 1
+
+    # delta 门禁基线：只拒绝本次编辑「新增」的引用/顺序违规，遗留配置仍可编辑无关字段；
+    # --check 另做全量报告（见 run_checks）。
+    baseline_violations = schema_violations(doc)
 
     if args.check_only:
         content = tomlkit.dumps(doc)
@@ -610,13 +787,57 @@ def main(argv=None) -> int:
         for ev in args.append_others:
             engine, _, text = ev.partition("=")
             append_others(doc, engine, text)
+        remove_ops = []
+        for pairs in args.remove_target_field:
+            engine, name, spec = _parse_target_field(pairs)
+            if spec:
+                raise ValueError(f"--remove-target-field 只接受 engine/name，收到额外键: {sorted(spec)}")
+            remove_ops.append((engine, name))
+        target_ops = []
         for pairs in args.target_field:
             engine, name, spec = _parse_target_field(pairs)
-            action = upsert_target_field(doc, engine, {"name": name, **spec})
+            target_ops.append((engine, name, {"name": name, **spec}))
+        # 同一 (engine,name) 同时出现在 --remove-target-field 与 --target-field → 原位整体替换：
+        # 保持声明顺序（删除后 append 会挪到末尾，可能破坏 le_enum 等顺序约定）。
+        replacements = {}
+        for engine, name, updates in target_ops:
+            key = (engine, name)
+            if key in remove_ops and key not in replacements:
+                replacements[key] = updates
+        removed_engines: set = set()
+        for engine, name in remove_ops:
+            removed_engines.add(engine)
+            if (engine, name) in replacements:
+                continue
+            remove_target_field(doc, engine, name)
+            print(f"✓ 删除 target_field: [{engine}] {name}")
+        replaced: set = set()
+        for engine, name, updates in target_ops:
+            key = (engine, name)
+            if key in replacements and key not in replaced:
+                replace_target_field(doc, engine, name, updates)
+                replaced.add(key)
+                print(f"✓ 原位替换 target_field: [{engine}] {name}")
+                continue
+            action = upsert_target_field(doc, engine, updates)
             print(f"{'✓ 更新' if action == 'updated' else '✓ 新增'} target_field: [{engine}] {name}")
+        # 删空 MindIE target_field 会让 MindieConfig 回退 default_support_field，静默
+        # 启用整套默认搜索轴（检视 202107781）：写盘前显式拦截；同命令已重建则放行。
+        if "mindie" in removed_engines:
+            mindie_table = doc.get("mindie") if isinstance(doc.get("mindie"), dict) else None
+            mindie_fields = (mindie_table or {}).get("target_field") if mindie_table is not None else None
+            if not mindie_fields:
+                raise ValueError(
+                    "target_field [mindie] 删除后为空：MindieConfig.target_field 缺省会回退 "
+                    "default_support_field，静默启用整套默认搜索轴；请用 --target-field 重建完整定义，"
+                    "或确认配置加载与寻优器显式支持空列表后再操作"
+                )
         if args.prepare_speculation is not None:
             prepare_speculation(doc, json.loads(args.prepare_speculation))
         check_service_semantics(doc)
+        introduced = schema_violations(doc) - baseline_violations
+        if introduced:
+            raise ValueError("；".join(describe_violation(v) for v in sorted(introduced)))
     except ValueError as e:
         print(f"✗ {e}")
         return 2

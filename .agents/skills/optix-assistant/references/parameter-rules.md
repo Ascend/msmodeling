@@ -81,6 +81,10 @@ benchmark 类型会影响 benchmark 侧 target field 和性能指标解释，但
 `python <SKILL_ROOT>/scripts/config_writer.py --config <path> --target-field engine=<engine> name=<NAME> config_position=<Z> dtype=<D> [value=<V>] [min=<MIN>] [max=<MAX>] [dtype_param=<json>]`，
 且只对**引擎段**（mindie/vllm）生成（`--target-field` 的 `engine` 只接受引擎段）。vLLM 服务参数自 `#825` 起是 `run` 字段，由字段模型渲染成 `--kebab-case`（`Scheduler.update_data_field`），**不再需要** `--flag $NAME` 两步接线，写命令也不再带 `--cli-arg`，避免双写。`ais_bench` 相关字段（含 CONCURRENCY/REQUESTRATE 等 scheduler env）保留在 `target_fields` 和 `notes` 中，不写入 `toml_snippet` 的 target-field 块、也不生成写命令，因为当前 Settings loader 对 `ais_bench` target field 的处理存在兼容风险。
 
+**dtype 变更必须先删后建**：`--target-field` 对已有字段只做同类型更新；跨类型重定义（如 int → enum）会被拒绝（exit 2），须先用 `--remove-target-field engine=<engine> name=<NAME>` 删除旧定义，再以完整新定义（`dtype` 及其配套键 `min`/`max` 或 `dtype_param`，加 `value`/`config_position`）重新 upsert。merge 语义不会清理未显式传入的旧键，直接换 dtype 会残留 `min`/`max`/`dtype_param` 并写出矛盾定义。同一条命令里同名同时传 `--remove-target-field` 与 `--target-field` 会做**原位整体替换**（保留声明顺序，新定义独占全部键），可一条命令完成重建。
+
+**target_field 引用与声明顺序**：依赖型 dtype（`dtype_param` 引用的 target 须存在于同引擎 `target_field`）——`ratio`/`share` 的 `dtype_param` 是 target name；`factories`/`times`/`le_enum` 是 `dtype_param.target_name`；`ternary_factories`/`ternary_times` 是 `dtype_param.target_names`。缺失 target 时运行时会静默算错或报错（ratio 保留原比例、factories/times 索引失败、le_enum 回退最小值），因此写盘会拒绝**本次编辑新增**的悬空引用（exit 2）；同命令重建 target（或用 `--remove-target-field` 一并移除依赖方）后最终态自洽即放行。`le_enum` 额外要求 target 声明在其之前（运行时按已处理前缀查找），因此不支持顺序的跨命令先删后加，须用上面的同命令原位替换；其他依赖型 dtype 不要求顺序。`--check`/`--check-only` 会全量报告既有配置中的悬空引用与顺序违规（含手工改坏的历史配置）。
+
 ## 运行中新增字段（agent 模式）
 
 `config.toml` 自 Round 0 装配完成后冻结，运行期间不得修改；`--target-field` 仅用于 Round 0 装配与 config 模式。`context.search_space` 是运行期参数定义的唯一事实源，执行器按它装配引擎参数与环境变量。

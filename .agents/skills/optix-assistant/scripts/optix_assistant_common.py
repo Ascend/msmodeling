@@ -23,6 +23,7 @@ import hashlib
 import re
 import shlex
 import tomlkit
+from collections.abc import MutableMapping
 from pathlib import Path
 from math import isclose
 from typing import Any, Dict, List, Optional, Tuple
@@ -308,13 +309,22 @@ def merge_others(existing: str, new: str) -> str:
 # "$VAR-masked json.loads" rule live in ONE implementation.
 # ---------------------------------------------------------------------------
 def table_or_create(parent: Any, key: str) -> Any:
-    """Return the child table at parent[key], creating it as a tomlkit
-    Table when absent (a plain dict would serialize into malformed TOML).
+    """Return the existing table at parent[key], creating it as a tomlkit
+    Table only when absent.
+
+    Representation-agnostic: a section split around other sections is an
+    OutOfOrderTableProxy (and tests use plain dicts), none of which is a
+    tomlkit.items.Table. Overwriting such a child with a fresh table dropped
+    sibling configuration, so an existing non-mapping value is rejected
+    instead of replaced.
     """
     child = parent.get(key)
-    if not isinstance(child, tomlkit.items.Table):
+    if child is None:
         child = tomlkit.table()
         parent[key] = child
+        return child
+    if not isinstance(child, MutableMapping):
+        raise ValueError(f"{key!r} 已存在但不是表（{type(child).__name__}），拒绝覆盖")
     return child
 
 

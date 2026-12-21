@@ -116,7 +116,12 @@ def write_nested_model_config(tmp_path, model_type="qwen3_5"):
 
 
 def assert_handoff_commands_parse(handoff, tmp_path):
-    """Verify handoff commands run through config_writer (skip on encoding issues)."""
+    """Verify handoff commands run through config_writer (skip on encoding issues).
+
+    Commands are applied cumulatively to the same temp config (write mode, as the agent runs
+    them): config_writer rejects a command that would leave a target_field reference dangling,
+    so dependent fields require their target to be written first.
+    """
     config_script = REPO_ROOT / CONFIG_SKILL_SCRIPT_PATH
     if not config_script.exists():
         return
@@ -127,7 +132,7 @@ def assert_handoff_commands_parse(handoff, tmp_path):
             # 生成命令以可移植的 "python" 开头，本机可能只有 python3：换当前解释器执行
             if args and args[0] == "python":
                 args[0] = sys.executable
-            args += ["--dry-run", "--config", str(config_path)]
+            args += ["--config", str(config_path)]
             result = subprocess.run(args, cwd=REPO_ROOT, text=True, capture_output=True, encoding="utf-8")
             # Skip if subprocess fails due to encoding (Windows GBK limitation)
             if result.returncode != 0 and "UnicodeEncodeError" not in result.stderr:
