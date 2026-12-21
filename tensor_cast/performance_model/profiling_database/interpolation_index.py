@@ -18,15 +18,19 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
+import math
+from numbers import Real
 import statistics
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from .interpolation_math import (
+    PreparedGridInterpolator,
     build_interpolation_details,
-    find_boundary,
-    griddata_linear_interp,
+    find_boundary_sorted,
     linear_interp,
     validate_interpolated_latency,
     validate_positive_latency,
@@ -34,6 +38,10 @@ from .interpolation_math import (
 
 
 RegimeKey = tuple[tuple[str, Any], ...]
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+_MAX_MATCH_CACHE_ENTRIES = 4096
+_MAX_EXACT_SLICE_CACHE_ENTRIES = 2048
+_MAX_MATCHER_SLICE_CACHE_ENTRIES = 2048
 
 
 @dataclass
@@ -96,6 +104,124 @@ def _key_dict(key: RegimeKey) -> dict[str, Any]:
     return {name: value for name, value in key}
 
 
+def _clone_candidate_point(pt: CandidatePoint) -> CandidatePoint:
+    c = copy.copy(pt)
+    c.axes, c.input_shapes = dict(pt.axes), list(pt.input_shapes)
+    c.input_dtypes, c.input_formats = list(pt.input_dtypes), list(pt.input_formats)
+    c.row_meta = copy.deepcopy(pt.row_meta) if pt.row_meta else {}
+    return c
+
+
+def _has_nan(values: tuple[Any, ...]) -> bool:
+    return any(isinstance(value, Real) and value != value for value in values)
+
+
+def _lru_get(cache: OrderedDict[Any, Any], lock: threading.Lock, key: Any) -> tuple[Any, bool]:
+    with lock:
+        try:
+            value = cache.get(key)
+        except TypeError:
+            return None, False
+        if value is not None:
+            cache.move_to_end(key)
+        return value, True
+
+
+def _lru_put(cache: OrderedDict[Any, Any], lock: threading.Lock, key: Any, value: Any, max_entries: int) -> None:
+    with lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+
+
+def _split_fixed_axes(
+    target_axes: Mapping[str, float], selected: set[str], axis_matchers: Any
+) -> tuple[tuple[str, ...], list[tuple[str, Callable[[float, float], bool]]], tuple[Any, ...]]:
+    fixed = [a for a in target_axes if a not in selected]
+    matchers = [(a, axis_matchers[a]) for a in fixed if axis_matchers and axis_matchers.get(a) is not None]
+    matcher_set = {a for a, _ in matchers}
+    exact_fixed = tuple(sorted(a for a in fixed if a not in matcher_set))
+    return exact_fixed, matchers, tuple(target_axes[a] for a in exact_fixed)
+
+
+class _CandidateSlice:
+    """Lazily cached per-slice interpolation structures for one axis projection."""
+
+    __slots__ = ("_axis_sorted_values", "_grid_data", "_prepared_grid", "candidates", "selected_axes")
+
+    def __init__(self, selected_axes: tuple[str, ...], candidates: tuple[CandidatePoint, ...]) -> None:
+        self.selected_axes, self.candidates = selected_axes, candidates
+        self._axis_sorted_values: Optional[dict[str, tuple[float, ...]]] = None
+        self._grid_data: Optional[tuple[dict[tuple[float, ...], CandidatePoint], dict[str, Any]]] = None
+        self._prepared_grid: Optional[tuple[PreparedGridInterpolator, tuple[CandidatePoint, ...]]] = None
+
+    def bounds_for_target(self, target_axes: Mapping[str, float]) -> Optional[dict[str, tuple[float, float]]]:
+        if self._axis_sorted_values is None:
+            self._axis_sorted_values = {
+                a: tuple(sorted({v for pt in self.candidates if math.isfinite(v := float(pt.axes[a]))}))
+                for a in self.selected_axes
+            }
+        bounds: dict[str, tuple[float, float]] = {}
+        for axis in self.selected_axes:
+            if (b := find_boundary_sorted(self._axis_sorted_values[axis], float(target_axes[axis]))) is None:
+                return None
+            bounds[axis] = b
+        return bounds
+
+    def _get_grid_data(self) -> tuple[dict[tuple[float, ...], CandidatePoint], dict[str, Any]]:
+        if self._grid_data is not None:
+            return self._grid_data
+        axes, dim = self.selected_axes, len(self.selected_axes)
+        by_coord = CandidateGroup._point_map(self.candidates, axes)
+        axis_counts = {axes[i]: len({coord[i] for coord in by_coord}) for i in range(dim)}
+        deg = tuple(a for a, cnt in axis_counts.items() if cnt < 2)
+        reason = "unique_point_count_lt_min" if len(by_coord) < dim + 1 else ("degenerate_axes" if deg else None)
+        quality: dict[str, Any] = {
+            "unique_point_count": len(by_coord),
+            "min_unique_point_count": dim + 1,
+            "axis_unique_counts": axis_counts,
+            "degenerate_axes": deg,
+            "rejected": reason is not None,
+            "rejected_reason": reason,
+        }
+        grid_data = self._grid_data = (by_coord, quality)
+        return grid_data
+
+    def copy_grid_quality(self) -> dict[str, Any]:
+        _, q = self._get_grid_data()
+        return {**q, "axis_unique_counts": dict(q["axis_unique_counts"]), "degenerate_axes": list(q["degenerate_axes"])}
+
+    def try_1d(
+        self, target_axes: Mapping[str, float], bounds: Mapping[str, tuple[float, float]]
+    ) -> Optional[tuple[float, list[CandidatePoint]]]:
+        by_coord, _ = self._get_grid_data()
+        axis = self.selected_axes[0]
+        lo, hi = bounds[axis]
+        lo_pt, hi_pt = by_coord.get((lo,)), by_coord.get((hi,))
+        if lo_pt is None or hi_pt is None:
+            return None
+        lat = linear_interp(float(target_axes[axis]), lo, lo_pt.latency_us, hi, hi_pt.latency_us)
+        return lat, ([lo_pt] if lo == hi else [lo_pt, hi_pt])
+
+    def try_griddata(
+        self, target_axes: Mapping[str, float]
+    ) -> tuple[Optional[tuple[float, list[CandidatePoint]]], dict[str, Any]]:
+        cached = self._prepared_grid
+        if cached is None:
+            by_coord, _ = self._get_grid_data()
+            unique_pts = tuple(by_coord.values())
+            prepared = PreparedGridInterpolator(list(by_coord), [pt.latency_us for pt in unique_pts])
+            if not prepared.retryable_failure:
+                self._prepared_grid = (prepared, unique_pts)
+        else:
+            prepared, unique_pts = cached
+        latency, details = prepared.query(tuple(float(target_axes[a]) for a in self.selected_axes), return_details=True)
+        if latency is None:
+            return None, details
+        return (latency, [unique_pts[int(i)] for i in details.get("simplex_vertex_indices", [])]), details
+
+
 class CandidateGroup:
     """Candidate points in one exact/regime group."""
 
@@ -107,8 +233,32 @@ class CandidateGroup:
         points: Sequence[CandidatePoint],
     ):
         self.regime_key = regime_key
-        self.points = list(points)
+        self._points: tuple[CandidatePoint, ...] = ()
         self.last_diagnostics: dict[str, Any] = {}
+        self._valid_points: tuple[CandidatePoint, ...] = ()
+        self._bucket_indexes: dict[Any, dict[tuple[Any, ...], tuple[CandidatePoint, ...]]] = {}
+        self._exact_slice_cache: OrderedDict[Any, _CandidateSlice] = OrderedDict()
+        self._slice_by_points_cache: OrderedDict[Any, _CandidateSlice] = OrderedDict()
+        self._slice_cache_lock = threading.Lock()
+        self._derived_cache: dict[str, Any] = {}
+        self.replace_points(points)
+
+    @property
+    def points(self) -> list[CandidatePoint]:
+        return [_clone_candidate_point(point) for point in self._points]
+
+    @property
+    def point_count(self) -> int:
+        return len(self._points)
+
+    def replace_points(self, points: Sequence[CandidatePoint]) -> None:
+        self._points = tuple(_clone_candidate_point(point) for point in points)
+        self._valid_points = tuple(pt for pt in self._points if validate_positive_latency(pt.latency_us))
+        self._bucket_indexes.clear()
+        with self._slice_cache_lock:
+            self._exact_slice_cache.clear()
+            self._slice_by_points_cache.clear()
+        self._derived_cache.clear()
 
     def interpolate(
         self,
@@ -133,18 +283,19 @@ class CandidateGroup:
                 attempts.append({"axes": list(axes), "status": "missing_target_axis"})
                 continue
 
-            candidates = self._filter_candidates(target_axes, axes, axis_matchers=axis_matchers)
-            if len(candidates) < 2:
+            slice_obj, candidate_count = self._resolve_slice(target_axes, axes, axis_matchers=axis_matchers)
+            if slice_obj is None:
                 attempts.append(
                     {
                         "axes": list(axes),
                         "status": "insufficient_filtered_candidates",
-                        "candidate_count": len(candidates),
+                        "candidate_count": candidate_count,
                     }
                 )
                 continue
 
-            bounds = self._bounds_for_axes(candidates, target_axes, axes)
+            candidates = slice_obj.candidates
+            bounds = slice_obj.bounds_for_target(target_axes)
             if bounds is None:
                 attempts.append(
                     {
@@ -156,7 +307,7 @@ class CandidateGroup:
                 continue
 
             if len(axes) == 1:
-                linear = self._try_1d(candidates, target_axes, axes, bounds)
+                linear = slice_obj.try_1d(target_axes, bounds)
                 if linear is None:
                     attempts.append(
                         {
@@ -195,7 +346,7 @@ class CandidateGroup:
                 )
 
             if len(axes) >= 2:
-                grid_quality = self._grid_quality(candidates, axes)
+                grid_quality = slice_obj.copy_grid_quality()
                 if grid_quality["rejected"]:
                     attempts.append(
                         {
@@ -206,7 +357,7 @@ class CandidateGroup:
                         }
                     )
                     continue
-                griddata, grid_details = self._try_griddata(candidates, target_axes, axes)
+                griddata, grid_details = slice_obj.try_griddata(target_axes)
                 if griddata is not None:
                     latency, matched_points = griddata
                     grid_extra = {
@@ -253,7 +404,65 @@ class CandidateGroup:
         self.last_diagnostics = {"attempts": attempts, "status": "failed"}
         return None
 
-    def _filter_candidates(
+    def _get_bucket_index(
+        self, required_axes: tuple[str, ...], exact_fixed_axes: tuple[str, ...]
+    ) -> dict[tuple[Any, ...], tuple[CandidatePoint, ...]]:
+        schema = (required_axes, exact_fixed_axes)
+        if (existing := self._bucket_indexes.get(schema)) is not None:
+            return existing
+        raw: dict[tuple[Any, ...], list[CandidatePoint]] = {}
+        all_req = required_axes + exact_fixed_axes
+        for pt in self._valid_points:
+            if any(a not in pt.axes for a in all_req) or _has_nan(fkey := tuple(pt.axes[a] for a in exact_fixed_axes)):
+                continue
+            try:
+                raw.setdefault(fkey, []).append(pt)
+            except TypeError:
+                continue
+        buckets = self._bucket_indexes[schema] = {k: tuple(v) for k, v in raw.items()}
+        return buckets
+
+    def _lookup_candidates(
+        self, target: Mapping[str, float], selected: Sequence[str], split: tuple[Any, ...], axis_matchers: Any
+    ) -> tuple[tuple[CandidatePoint, ...], bool]:
+        fixed, matchers, fkey = split
+        req = tuple(sorted(set(selected) | {a for a, _ in matchers}))
+        try:
+            base = self._get_bucket_index(req, fixed).get(fkey, ())
+        except TypeError:
+            return tuple(self._filter_candidates_scan(target, selected, axis_matchers=axis_matchers)), False
+        if not matchers or not base:
+            return base, True
+        specs = tuple((a, fn, float(target[a])) for a, fn in matchers)
+        return tuple(pt for pt in base if all(fn(float(pt.axes[a]), tv) for a, fn, tv in specs)), True
+
+    def _resolve_slice(
+        self, target_axes: Mapping[str, float], selected_axes: tuple[str, ...], axis_matchers: Any = None
+    ) -> tuple[Optional[_CandidateSlice], int]:
+        split = _split_fixed_axes(target_axes, set(selected_axes), axis_matchers)
+        fixed, matchers, fkey = split
+        if _has_nan(fkey):
+            return None, 0
+        if not matchers:
+            key: Any = (selected_axes, fixed, fkey)
+            cache, limit = self._exact_slice_cache, _MAX_EXACT_SLICE_CACHE_ENTRIES
+            if (cached := _lru_get(cache, self._slice_cache_lock, key)[0]) is not None:
+                return cached, len(cached.candidates)
+            cands, cacheable = self._lookup_candidates(target_axes, selected_axes, split, None)
+        else:
+            cands, _ = self._lookup_candidates(target_axes, selected_axes, split, axis_matchers)
+            key = (selected_axes, tuple(id(pt) for pt in cands))
+            cache, limit, cacheable = self._slice_by_points_cache, _MAX_MATCHER_SLICE_CACHE_ENTRIES, True
+        if len(cands) < 2:
+            return None, len(cands)
+        if matchers and (cached := _lru_get(cache, self._slice_cache_lock, key)[0]) is not None:
+            return cached, len(cands)
+        slice_obj = _CandidateSlice(selected_axes, cands)
+        if cacheable:
+            _lru_put(cache, self._slice_cache_lock, key, slice_obj, limit)
+        return slice_obj, len(cands)
+
+    def _filter_candidates_scan(
         self,
         target_axes: Mapping[str, float],
         selected_axes: Sequence[str],
@@ -262,7 +471,7 @@ class CandidateGroup:
     ) -> list[CandidatePoint]:
         selected = set(selected_axes)
         candidates = []
-        for point in self.points:
+        for point in self._valid_points:
             if any(axis not in point.axes for axis in selected_axes):
                 continue
             matched = True
@@ -282,25 +491,17 @@ class CandidateGroup:
                 if point_value != target_value:
                     matched = False
                     break
-            if matched and validate_positive_latency(point.latency_us):
+            if matched:
                 candidates.append(point)
         return candidates
 
-    @staticmethod
-    def _bounds_for_axes(
-        candidates: Sequence[CandidatePoint],
-        target_axes: Mapping[str, float],
-        selected_axes: Sequence[str],
-    ) -> Optional[dict[str, tuple[float, float]]]:
-        bounds = {}
-        for axis in selected_axes:
-            values = [point.axes[axis] for point in candidates if axis in point.axes]
-            boundary = find_boundary(values, float(target_axes[axis]))
-            if boundary is None:
-                return None
-            lo, hi = boundary
-            bounds[axis] = (lo, hi)
-        return bounds
+    def _filter_candidates(
+        self, target_axes: Mapping[str, float], selected_axes: Sequence[str], *, axis_matchers: Any = None
+    ) -> list[CandidatePoint]:
+        split = _split_fixed_axes(target_axes, set(selected_axes), axis_matchers)
+        if _has_nan(split[2]):
+            return []
+        return list(self._lookup_candidates(target_axes, selected_axes, split, axis_matchers)[0])
 
     @staticmethod
     def _point_map(
@@ -332,69 +533,6 @@ class CandidateGroup:
             }
             by_coord[coord] = merged
         return by_coord
-
-    def _try_1d(
-        self,
-        candidates: Sequence[CandidatePoint],
-        target_axes: Mapping[str, float],
-        selected_axes: Sequence[str],
-        bounds: Mapping[str, tuple[float, float]],
-    ) -> Optional[tuple[float, list[CandidatePoint]]]:
-        by_coord = self._point_map(candidates, selected_axes)
-        axis = selected_axes[0]
-        lo, hi = bounds[axis]
-        lower = by_coord.get((lo,))
-        upper = by_coord.get((hi,))
-        if lower is None or upper is None:
-            return None
-        latency = linear_interp(float(target_axes[axis]), lo, lower.latency_us, hi, upper.latency_us)
-        matched = [lower] if lo == hi else [lower, upper]
-        return latency, matched
-
-    def _try_griddata(
-        self,
-        candidates: Sequence[CandidatePoint],
-        target_axes: Mapping[str, float],
-        selected_axes: Sequence[str],
-    ) -> tuple[Optional[tuple[float, list[CandidatePoint]]], dict[str, Any]]:
-        by_coord = CandidateGroup._point_map(candidates, selected_axes)
-        point_coords = list(by_coord)
-        unique_points = list(by_coord.values())
-        latencies = [point.latency_us for point in unique_points]
-
-        target = tuple(float(target_axes[axis]) for axis in selected_axes)
-        latency, details = griddata_linear_interp(point_coords, latencies, target, return_details=True)
-        if latency is None:
-            return None, details
-        simplex_indices = details.get("simplex_vertex_indices", [])
-        matched_points = [unique_points[int(index)] for index in simplex_indices]
-        return (latency, matched_points), details
-
-    @staticmethod
-    def _grid_quality(
-        candidates: Sequence[CandidatePoint],
-        selected_axes: Sequence[str],
-    ) -> dict[str, Any]:
-        by_coord = CandidateGroup._point_map(candidates, selected_axes)
-        dim = len(selected_axes)
-        min_unique_points = dim + 1
-        axis_unique_counts = {
-            axis: len({float(point.axes[axis]) for point in candidates if axis in point.axes}) for axis in selected_axes
-        }
-        degenerate_axes = [axis for axis, count in axis_unique_counts.items() if count < 2]
-        rejected_reason = None
-        if len(by_coord) < min_unique_points:
-            rejected_reason = "unique_point_count_lt_min"
-        elif degenerate_axes:
-            rejected_reason = "degenerate_axes"
-        return {
-            "unique_point_count": len(by_coord),
-            "min_unique_point_count": min_unique_points,
-            "axis_unique_counts": axis_unique_counts,
-            "degenerate_axes": degenerate_axes,
-            "rejected": rejected_reason is not None,
-            "rejected_reason": rejected_reason,
-        }
 
     @staticmethod
     def _shape_rule(method: str, dim: int) -> str:
@@ -476,7 +614,7 @@ class CandidateGroup:
             axes=selected_axes,
             details=details,
             shape_match_rule=self._shape_rule(method, dim),
-            matched_points=list(matched_points),
+            matched_points=[_clone_candidate_point(point) for point in matched_points],
         )
 
     @staticmethod
@@ -551,6 +689,9 @@ class CandidateIndex:
             grouped.setdefault(point.regime_key, []).append(point)
         for key, group_points in grouped.items():
             self._candidate_groups[key] = CandidateGroup(key, group_points)
+        self._group_entries = tuple((_key_dict(k), grp) for k, grp in self._candidate_groups.items())
+        self._match_cache: OrderedDict[Any, tuple[CandidateGroup, ...]] = OrderedDict()
+        self._match_cache_lock = threading.Lock()
 
     def candidate_groups_matching(
         self,
@@ -559,14 +700,21 @@ class CandidateIndex:
         allow_extra_fields: Optional[set[str]] = None,
         required_target_fields: Optional[set[str]] = None,
     ) -> list[CandidateGroup]:
-        target = _key_dict(target_key)
-        allow_extra_fields = allow_extra_fields or set()
-        required_target_fields = required_target_fields or set()
-        if any(field not in target for field in required_target_fields):
+        allow_extra_fields = frozenset(allow_extra_fields) if allow_extra_fields else _EMPTY_FROZENSET  # type: ignore[assignment]
+        required_target_fields = frozenset(required_target_fields) if required_target_fields else _EMPTY_FROZENSET  # type: ignore[assignment]
+        target = _key_dict(target_key) if required_target_fields else None
+        if target is not None and not required_target_fields.issubset(target):
             return []
+
+        cache_key = (target_key, allow_extra_fields, required_target_fields)
+        cached, cacheable = _lru_get(self._match_cache, self._match_cache_lock, cache_key)
+        if cached is not None:
+            return list(cached)
+        if target is None:
+            target = _key_dict(target_key)
+
         matches = []
-        for key, candidate_group in self._candidate_groups.items():
-            candidate = _key_dict(key)
+        for candidate, candidate_group in self._group_entries:
             mismatch = False
             for required_field in required_target_fields:
                 if required_field in target and required_field not in candidate:
@@ -585,4 +733,7 @@ class CandidateIndex:
             if mismatch:
                 continue
             matches.append(candidate_group)
+
+        if cacheable:
+            _lru_put(self._match_cache, self._match_cache_lock, cache_key, tuple(matches), _MAX_MATCH_CACHE_ENTRIES)
         return matches

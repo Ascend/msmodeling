@@ -18,8 +18,9 @@
 
 from __future__ import annotations
 
-import math
+from bisect import bisect_left
 import logging
+import math
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
@@ -67,12 +68,144 @@ def find_boundary(values: Sequence[float], target: float) -> Optional[tuple[floa
     return max(below), min(above)
 
 
+def find_boundary_sorted(sorted_values: Sequence[float], target: float) -> Optional[tuple[float, float]]:
+    """Find the closest lower/upper boundary in an ascending sequence of finite floats."""
+    if len(sorted_values) == 0:
+        return None
+    target_value = float(target)
+    if not math.isfinite(target_value) or target_value < sorted_values[0] or target_value > sorted_values[-1]:
+        return None
+    index = bisect_left(sorted_values, target_value)
+    upper = float(sorted_values[index])
+    return (upper, upper) if upper == target_value else (float(sorted_values[index - 1]), upper)
+
+
 def linear_interp(x: float, x0: float, y0: float, x1: float, y1: float) -> float:
     """One-dimensional linear interpolation."""
     if x1 == x0:
         return float(y0)
     t = (x - x0) / (x1 - x0)
     return float(y0 + t * (y1 - y0))
+
+
+def _import_linear_nd_interpolator() -> tuple[Any, Optional[dict[str, Any]]]:
+    try:
+        from scipy.interpolate import LinearNDInterpolator
+    except ImportError as exc:
+        logger.debug("griddata_linear_interp scipy unavailable; falling back to analytic path", exc_info=True)
+        return None, {"failure_reason": "scipy_unavailable", "exception_type": type(exc).__name__}
+    return LinearNDInterpolator, None
+
+
+def _log_scipy_exception(exc: Exception, point_count: int) -> None:
+    if isinstance(exc, MemoryError):
+        logger.warning("griddata_linear_interp encountered MemoryError with %d points; falling back", point_count)
+        logger.debug("griddata_linear_interp MemoryError details", exc_info=exc)
+    else:
+        logger.debug("griddata_linear_interp scipy exception; falling back to analytic path", exc_info=exc)
+
+
+class PreparedGridInterpolator:
+    """Reusable 2D/3D SciPy Delaunay linear interpolator over a fixed point grid."""
+
+    def __init__(
+        self, points: Sequence[Sequence[float]], values: Sequence[float], *, _interpolator_cls: Any = None
+    ) -> None:
+        self._dim = self._point_count = 0
+        self._interpolator: Any = None
+        self._has_positive_value = self.retryable_failure = False
+        self._build_failure: Optional[tuple[int, dict[str, Any]]] = None
+
+        if _interpolator_cls is None:
+            interpolator_cls, imp_err = _import_linear_nd_interpolator()
+            if imp_err is not None:
+                self._build_failure = (1, imp_err)
+                return
+            pts = np.array(points, dtype=float, copy=True)
+            vals = np.array(values, dtype=float, copy=True)
+            if pts.ndim != 2 or vals.ndim != 1:
+                self._build_failure = (2, {"failure_reason": "invalid_array_rank"})
+                return
+            self._dim, self._point_count = int(pts.shape[1]), len(pts)
+            if len(pts) != len(vals):
+                self._build_failure = (3, {"failure_reason": "shape_mismatch"})
+            elif self._dim not in (2, 3) or len(pts) < self._dim + 1:
+                self._build_failure = (4, {"failure_reason": "insufficient_points"})
+            elif not np.isfinite(pts).all() or not np.isfinite(vals).all():
+                self._build_failure = (5, {"failure_reason": "non_finite_input"})
+            if self._build_failure is not None:
+                return
+        else:
+            interpolator_cls, pts, vals = _interpolator_cls, points, values  # type: ignore[assignment]
+            self._dim, self._point_count = int(pts.shape[1]), len(pts)
+
+        if np.linalg.matrix_rank(pts - pts[0]) < self._dim:
+            self._build_failure = (6, {"failure_reason": "degenerate_point_cloud"})
+            return
+        try:
+            interpolator = interpolator_cls(pts, vals)
+        except Exception as exc:
+            _log_scipy_exception(exc, self._point_count)
+            self._build_failure = (7, {"failure_reason": "scipy_exception", "exception_type": type(exc).__name__})
+            self.retryable_failure = isinstance(exc, MemoryError)
+            return
+        self._interpolator = interpolator
+        self._has_positive_value = bool(np.any(vals > 0.0))
+
+    @property
+    def ready(self) -> bool:
+        return self._interpolator is not None
+
+    def query(
+        self, target: Sequence[float], *, return_details: bool = False
+    ) -> Optional[float] | tuple[Optional[float], dict[str, Any]]:
+        """Evaluate linear interpolation at target using the cached triangulation."""
+        stage, fdet = self._build_failure or (0, None)
+        if stage == 1:
+            return (None, dict(fdet or {})) if return_details else None
+        t = np.asarray(target, dtype=float)
+        if t.ndim != 1:
+            err: dict[str, Any] = {"failure_reason": "invalid_array_rank"}
+        elif stage == 2:
+            err = dict(fdet or {})
+        elif self._dim != t.shape[0]:
+            err = {"failure_reason": "shape_mismatch"}
+        elif stage in (3, 4):
+            err = dict(fdet or {})
+        elif not np.isfinite(t).all():
+            err = {"failure_reason": "non_finite_input"}
+        else:
+            return self._query_validated(t, return_details=return_details)
+        return (None, err) if return_details else None
+
+    def _query_validated(
+        self, target_array: np.ndarray, *, return_details: bool = False
+    ) -> Optional[float] | tuple[Optional[float], dict[str, Any]]:
+        if self._build_failure is not None:
+            return (None, dict(self._build_failure[1])) if return_details else None
+        try:
+            result = self._interpolator(target_array.reshape(1, -1))
+            simplex_index = int(self._interpolator.tri.find_simplex(target_array))
+        except Exception as exc:
+            _log_scipy_exception(exc, self._point_count)
+            err = {"failure_reason": "scipy_exception", "exception_type": type(exc).__name__}
+            return (None, err) if return_details else None
+        if result is None or len(result) == 0:
+            return (None, {"failure_reason": "empty_result"}) if return_details else None
+        latency = float(result[0])
+        if simplex_index < 0 or not math.isfinite(latency):
+            return (None, {"failure_reason": "outside_convex_hull"}) if return_details else None
+        details: dict[str, Any] = {}
+        if return_details:
+            dim, tri = self._dim, self._interpolator.tri
+            t = tri.transform[simplex_index]
+            b = np.dot(t[:dim], target_array - t[dim])
+            details["simplex_vertex_indices"] = tri.simplices[simplex_index].tolist()
+            details["barycentric_weights"] = np.append(b, 1.0 - b.sum()).tolist()
+        if not (validate_positive_latency(latency) and self._has_positive_value):
+            details["failure_reason"] = "latency_guard_rejected"
+            return (None, details) if return_details else None
+        return (latency, details) if return_details else latency
 
 
 def griddata_linear_interp(
@@ -88,13 +221,9 @@ def griddata_linear_interp(
     convex hull, scipy numerical failures, NaN, Inf, or negative latency.
     """
     details: dict[str, Any] = {}
-    try:
-        from scipy.interpolate import LinearNDInterpolator
-    except ImportError as exc:
-        logger.debug("griddata_linear_interp scipy unavailable; falling back to analytic path", exc_info=True)
-        details["failure_reason"] = "scipy_unavailable"
-        details["exception_type"] = type(exc).__name__
-        return (None, details) if return_details else None
+    interpolator_cls, import_failure = _import_linear_nd_interpolator()
+    if import_failure is not None:
+        return (None, dict(import_failure)) if return_details else None
 
     point_array = np.asarray(points, dtype=float)
     value_array = np.asarray(values, dtype=float)
@@ -113,50 +242,9 @@ def griddata_linear_interp(
     if not np.isfinite(point_array).all() or not np.isfinite(value_array).all() or not np.isfinite(target_array).all():
         details["failure_reason"] = "non_finite_input"
         return (None, details) if return_details else None
-    if np.linalg.matrix_rank(point_array - point_array[0]) < dim:
-        details["failure_reason"] = "degenerate_point_cloud"
-        return (None, details) if return_details else None
 
-    try:
-        interpolator = LinearNDInterpolator(point_array, value_array)
-        result = interpolator(target_array.reshape(1, -1))
-        simplex_index = int(interpolator.tri.find_simplex(target_array))
-    except Exception as exc:
-        if isinstance(exc, MemoryError):
-            logger.warning(
-                "griddata_linear_interp encountered MemoryError with %d points; falling back to analytic path",
-                len(point_array),
-            )
-            logger.debug("griddata_linear_interp MemoryError details", exc_info=True)
-        else:
-            logger.debug("griddata_linear_interp scipy exception; falling back to analytic path", exc_info=True)
-        details["failure_reason"] = "scipy_exception"
-        details["exception_type"] = type(exc).__name__
-        return (None, details) if return_details else None
-
-    if result is None or len(result) == 0:
-        details["failure_reason"] = "empty_result"
-        return (None, details) if return_details else None
-    latency = float(result[0])
-    if simplex_index < 0 or not math.isfinite(latency):
-        details["failure_reason"] = "outside_convex_hull"
-        return (None, details) if return_details else None
-
-    simplex_indices = interpolator.tri.simplices[simplex_index]
-    transform = interpolator.tri.transform[simplex_index]
-    barycentric = np.dot(transform[:dim], target_array - transform[dim])
-    barycentric = np.append(barycentric, 1.0 - barycentric.sum())
-
-    details.update(
-        {
-            "simplex_vertex_indices": simplex_indices.tolist(),
-            "barycentric_weights": barycentric.tolist(),
-        }
-    )
-    if not validate_interpolated_latency(latency, value_array.tolist()):
-        details["failure_reason"] = "latency_guard_rejected"
-        return (None, details) if return_details else None
-    return (latency, details) if return_details else latency
+    prepared = PreparedGridInterpolator(point_array, value_array, _interpolator_cls=interpolator_cls)
+    return prepared._query_validated(target_array, return_details=return_details)
 
 
 def _jsonable(value: Any) -> Any:

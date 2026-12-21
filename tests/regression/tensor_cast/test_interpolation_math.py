@@ -19,7 +19,9 @@ import math
 import pytest
 
 from tensor_cast.performance_model.profiling_database.interpolation_math import (
+    PreparedGridInterpolator,
     find_boundary,
+    find_boundary_sorted,
     griddata_linear_interp,
     linear_interp,
     validate_interpolated_latency,
@@ -197,3 +199,46 @@ def test_validate_interpolated_latency_requires_positive_value_and_candidate():
     assert validate_interpolated_latency(0.5, [10.0, 20.0])
     assert validate_interpolated_latency(10.0, [10.0, 20.0])
     assert not validate_interpolated_latency(10.0, [0.0, math.nan])
+
+
+def test_find_boundary_sorted_and_prepared_grid(monkeypatch):
+    from unittest.mock import MagicMock
+    import numpy as np
+
+    scipy_i, sq = pytest.importorskip("scipy.interpolate"), [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+    vals, a1, b = (10.0, 25.0, 50.0, 100.0), np.array([1.0]), find_boundary_sorted(np.array([0.0, 1.0]), 0.5)
+    assert all(find_boundary_sorted(vals, t) == find_boundary(vals, t) for t in (0, 10, 17.5, 50, 100, 150, math.nan))
+    assert find_boundary_sorted((), 1.0) is find_boundary_sorted(np.array([], dtype=float), 0.5) is None
+    assert find_boundary_sorted(a1, 1.0) == (1.0, 1.0) and find_boundary_sorted(a1, 0.5) is None
+    assert b == (0.0, 1.0) and type(b[0]) is type(b[1]) is float
+    monkeypatch.setattr(scipy_i, "LinearNDInterpolator", builds := MagicMock(wraps=scipy_i.LinearNDInterpolator))
+    monkeypatch.setattr(np.linalg, "matrix_rank", ranks := MagicMock(wraps=np.linalg.matrix_rank))
+    sv, p2, p3 = [1.0, 2.0, 11.0, 12.0], sq[:2], [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)]
+    pgi = PreparedGridInterpolator(pts := np.array(sq, dtype=float), arr_v := np.array(sv, dtype=float))
+    pts[:], arr_v[:] = 999.0, -5.0
+    val, det = pgi.query((0.5, 0.5), return_details=True)
+    det["simplex_vertex_indices"].append(999)
+    assert pgi.ready and not pgi.retryable_failure and val == pytest.approx(6.5)
+    assert pgi.query((0.25, 0.75)) == pytest.approx(8.75) and builds.call_count == ranks.call_count == 1
+    assert len(pgi.query((0.5, 0.5), return_details=True)[1]["simplex_vertex_indices"]) == 3
+    monkeypatch.setattr(np, "isfinite", isf := MagicMock(wraps=np.isfinite))
+    assert (
+        griddata_linear_interp(sq, sv, (0.5, 0.5), return_details=True)[0] == pytest.approx(6.5) and isf.call_count == 3
+    )
+    for cp, cv, ct, reason in (
+        ([0.0, 1.0], [1.0, 2.0], (0.5, 0.5), "invalid_array_rank"),
+        (sq, sv, [[0.5, 0.5]], "invalid_array_rank"),
+        (p2, [1.0, 2.0], (0.5, 0.5, 0.5), "shape_mismatch"),
+        (p2, [1.0, 2.0], (0.5, math.nan), "insufficient_points"),
+        (p3, [1.0, 2.0, 3.0], (0.5, math.nan), "non_finite_input"),
+        (p3, [1.0, 2.0, 3.0], (0.5, 0.5), "degenerate_point_cloud"),
+        (sq[:3], [0.0, 0.0, 0.0], (0.25, 0.25), "latency_guard_rejected"),
+    ):
+        gv, gd = griddata_linear_interp(cp, cv, ct, return_details=True)
+        pv, pd = (inst := PreparedGridInterpolator(cp, cv)).query(ct, return_details=True)
+        pd["failure_reason"] = "mutated"
+        assert gv is pv is None and gd["failure_reason"] == reason and not inst.retryable_failure
+        assert inst.query(ct, return_details=True)[1]["failure_reason"] == reason
+    for exc_cls, retryable in ((ValueError, False), (MemoryError, True)):
+        monkeypatch.setattr(scipy_i, "LinearNDInterpolator", MagicMock(side_effect=exc_cls("boom")))
+        assert not (inst := PreparedGridInterpolator(sq[:3], sv[:3])).ready and inst.retryable_failure is retryable

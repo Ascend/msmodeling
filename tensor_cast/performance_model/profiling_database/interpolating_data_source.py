@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import weakref
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from itertools import combinations
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -168,6 +169,46 @@ def _candidate_latency_cols(preferred_col: str) -> tuple[str, ...]:
         "Duration(us)",
     )
     return tuple(dict.fromkeys(cols))
+
+
+class _ColumnarRow(Mapping[str, Any]):
+    """Lightweight Series-compatible row view backed by columnar tuples."""
+
+    __slots__ = ("_values", "index")
+
+    def __init__(self, col_index: dict[str, int], values: tuple[Any, ...]) -> None:
+        self.index = col_index
+        self._values = values
+
+    def __getitem__(self, key: str) -> Any:
+        return self._values[self.index[key]]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        pos = self.index.get(key)
+        return default if pos is None else self._values[pos]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.index
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.index)
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+
+def _iter_dataframe_rows(df: pd.DataFrame) -> Iterator[tuple[int, Any]]:
+    """Yield (row_index, row_view) pairs via columnar extraction without pd.Series allocation."""
+    if len(df) == 0:
+        return
+    if not df.columns.is_unique:
+        yield from ((idx, row) for idx, (_, row) in enumerate(df.iterrows()))
+        return
+    if df.columns.empty:
+        yield from ((i, _ColumnarRow({}, ())) for i in range(len(df)))
+        return
+    col_index = {col: idx for idx, col in enumerate(df.columns)}
+    yield from ((i, _ColumnarRow(col_index, vals)) for i, vals in enumerate(df.itertuples(index=False, name=None)))
 
 
 def _infer_attention_input_layout(q_shape: Tuple[int, ...], head_dim: int = 0) -> Optional[str]:
@@ -574,7 +615,7 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
     ) -> tuple[CandidateIndex, dict[str, int]]:
         points: list[CandidatePoint] = []
         rejected_reasons: dict[str, int] = {}
-        for row_index, (_, row) in enumerate(df.iterrows()):
+        for row_index, row in _iter_dataframe_rows(df):
             point, reason = candidate_builder(row, row_index)
             if point is not None:
                 points.append(point)
@@ -685,7 +726,7 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
         if latency_col is None:
             latency_col = kernel_type
             kernel_type = ""
-        if not isinstance(row, pd.Series):
+        if not isinstance(row, (pd.Series, _ColumnarRow)):
             row = pd.Series(row)
 
         base = getattr(self, "base", None)
@@ -866,7 +907,7 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
         latency_col = self.base._latency_col(df)
         points = []
         rejected_reasons: dict[str, int] = {}
-        for row_index, (_, row) in enumerate(df.iterrows()):
+        for row_index, row in _iter_dataframe_rows(df):
             point, reason = self._candidate_from_compute_row_with_reason(
                 row,
                 kernel_type,
@@ -1786,9 +1827,10 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
     def _compute_candidate_group_rank(candidate_group: CandidateGroup) -> tuple[int, int]:
         fields = dict(candidate_group.regime_key)
         input_formats = fields.get("input_formats")
+        n_pts = candidate_group.point_count if hasattr(candidate_group, "point_count") else len(candidate_group.points)
         if isinstance(input_formats, tuple) and input_formats and all(fmt == "ND" for fmt in input_formats):
-            return 0, -len(candidate_group.points)
-        return 1, -len(candidate_group.points)
+            return 0, -n_pts
+        return 1, -n_pts
 
     @staticmethod
     def _candidate_latency_column_selection(point: CandidatePoint) -> Optional[str]:
@@ -1801,6 +1843,10 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
     def _latency_column_pure_candidate_group_attempts(
         cls, candidate_group: CandidateGroup
     ) -> list[tuple[str, CandidateGroup]]:
+        derived_cache = getattr(candidate_group, "_derived_cache", None)
+        if derived_cache is not None and "latency_column_attempts" in derived_cache:
+            return list(derived_cache["latency_column_attempts"])
+
         preferred_column_points: list[CandidatePoint] = []
         alternate_column_points: list[CandidatePoint] = []
         unlabeled_points: list[CandidatePoint] = []
@@ -1814,6 +1860,8 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
                 unlabeled_points.append(point)
 
         if not preferred_column_points and not alternate_column_points:
+            if derived_cache is not None:
+                derived_cache["latency_column_attempts"] = (("all", candidate_group),)
             return [("all", candidate_group)]
 
         attempts: list[tuple[str, CandidateGroup]] = []
@@ -1824,6 +1872,8 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
         ):
             if points:
                 attempts.append((label, CandidateGroup(candidate_group.regime_key, points)))
+        if derived_cache is not None:
+            derived_cache["latency_column_attempts"] = tuple(attempts)
         return attempts
 
     def _interpolate_compute_target(
@@ -2337,7 +2387,7 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
             "has_quant_col": has_quant_col,
         }
         points = []
-        for row_index, (_, row) in enumerate(df.iterrows()):
+        for row_index, row in _iter_dataframe_rows(df):
             point = self._candidate_from_attention_row(
                 row,
                 kernel_type,
@@ -2683,7 +2733,7 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
         latency_col = self.base._latency_col(df)
         dataframe_fingerprint = self._dataframe_fingerprint(df)
         candidates: list[dict[str, Any]] = []
-        for row_index, (_, row) in enumerate(df.iterrows()):
+        for row_index, row in _iter_dataframe_rows(df):
             source_workload = self._fia_row_workload(kernel_type, dataframe_fingerprint, row_index, row)
             if source_workload is None or source_workload["q_shape"] != q_shape:
                 continue
@@ -2786,6 +2836,10 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
 
     @staticmethod
     def _sqrt_seq_group(candidate_group: CandidateGroup) -> CandidateGroup:
+        derived_cache = getattr(candidate_group, "_derived_cache", None)
+        if derived_cache is not None and "sqrt_seq_group" in derived_cache:
+            return derived_cache["sqrt_seq_group"]
+
         transformed_points = []
         for point in candidate_group.points:
             if "seq" not in point.axes or point.axes["seq"] < 0:
@@ -2795,7 +2849,27 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
             row_meta["pre_transform_axes"] = dict(point.axes)
             axes["seq"] = math.sqrt(axes["seq"])
             transformed_points.append(replace(point, axes=axes, row_meta=row_meta))
-        return CandidateGroup(candidate_group.regime_key, transformed_points)
+        transformed = CandidateGroup(candidate_group.regime_key, transformed_points)
+        if derived_cache is not None:
+            derived_cache["sqrt_seq_group"] = transformed
+        return transformed
+
+    @staticmethod
+    def _attention_batch_partition(
+        candidate_group: CandidateGroup,
+    ) -> tuple[bool, Optional[CandidateGroup], int, tuple[float, ...]]:
+        cache = getattr(candidate_group, "_derived_cache", None)
+        if cache is not None and "attention_batch_partition" in cache:
+            return cache["attention_batch_partition"]
+        pts = candidate_group.points
+        batchless = [pt for pt in pts if "batch" not in pt.axes]
+        n_batched = len(pts) - len(batchless)
+        grp = CandidateGroup(candidate_group.regime_key, batchless) if n_batched and batchless else None
+        vals = tuple(sorted({float(pt.axes["batch"]) for pt in pts})) if n_batched and not batchless else ()
+        part = (n_batched > 0, grp, n_batched, vals)
+        if cache is not None:
+            cache["attention_batch_partition"] = part
+        return part
 
     def _interpolate_attention_target(
         self,
@@ -2863,22 +2937,22 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
             batch_axis_status: Optional[str] = None
             batch_axis_details: dict[str, Any] = {}
             active_candidate_group = candidate_group
-            if any("batch" in point.axes for point in candidate_group.points) and "batch" not in target_axes:
+            bp = (
+                self._attention_batch_partition(candidate_group) if "batch" not in target_axes else (False, None, 0, ())
+            )
+            if bp[0]:
                 if target_batch_axis is not None:
                     target_axes["batch"] = target_batch_axis
                 else:
-                    batchless_points = [point for point in candidate_group.points if "batch" not in point.axes]
-                    if batchless_points:
+                    _, batchless_group, dropped_batched_count, batch_values = bp
+                    if batchless_group is not None:
                         batch_axis_status = "batch_axis_filtered"
-                        batch_axis_details = {
-                            "dropped_batched_candidates": len(candidate_group.points) - len(batchless_points)
-                        }
-                        active_candidate_group = CandidateGroup(candidate_group.regime_key, batchless_points)
+                        batch_axis_details = {"dropped_batched_candidates": dropped_batched_count}
+                        active_candidate_group = batchless_group
                     else:
-                        batch_values = {float(point.axes["batch"]) for point in candidate_group.points}
                         if len(batch_values) == 1:
                             batch_axis_status = "batch_axis_constant"
-                            batch_value = next(iter(batch_values))
+                            batch_value = batch_values[0]
                             target_axes["batch"] = batch_value
                             batch_axis_details = {"batch": batch_value}
                         else:
@@ -4524,7 +4598,7 @@ class InterpolatingDataSource(DataSourcePerformanceModel):
             return None
 
         candidate_groups = index.candidate_groups_matching(target.regime_key)
-        candidate_count = sum(len(group.points) for group in candidate_groups)
+        candidate_count = sum(g.point_count if hasattr(g, "point_count") else len(g.points) for g in candidate_groups)
         if not candidate_groups:
             self._record_miss(
                 "insufficient_filtered_candidates",
