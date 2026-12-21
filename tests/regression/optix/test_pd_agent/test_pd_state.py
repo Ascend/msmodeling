@@ -18,7 +18,12 @@
 import json
 import time
 import pytest
-from optix.optimizer.agentic.pd_state import check_search_budget, resolve_search_budget, search_summary
+from optix.optimizer.agentic.pd_state import (
+    check_search_budget,
+    pd_remaining_slots,
+    resolve_search_budget,
+    search_summary,
+)
 
 
 def record(root, name, **values):
@@ -135,6 +140,35 @@ def test_verification_budget_is_separate_and_frozen(tmp_path):
     path.write_text(json.dumps(policy), encoding="utf-8")
     with pytest.raises(ValueError, match="changed"):
         check_verification_budget(tmp_path)
+
+
+def test_pd_remaining_slots_cases(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPTIX_PD_TOTAL_MAX_TRIALS", raising=False)
+    assert pd_remaining_slots(tmp_path, max_rounds=3, purpose="search") == (3, "PD pd_budget.json")
+    check_search_budget(tmp_path, {"max_trials": 1})
+    record(tmp_path, "failed", outcome="failed")
+    assert pd_remaining_slots(tmp_path, max_rounds=3, purpose="search") == (0, "PD pd_budget.json")
+
+    scopes = ("bootstrap", "baseline", "prefill_probe", "decode_probe", "search", "verification")
+    budgets = {scope: {"max_trials": 4, "time_limit_seconds": 600} for scope in scopes}
+    budgets["total"] = {"max_trials": 8, "time_limit_seconds": 3600}
+    (tmp_path / "pd_workflow.json").write_text(json.dumps({"version": 1, "budgets": budgets}), encoding="utf-8")
+    (tmp_path / "pd_budget.json").unlink()
+    (tmp_path / "pd_deployments" / "failed" / "deployment.json").unlink()
+    for name, purpose in (("bootstrap", "bootstrap"), ("baseline", "baseline"), ("search-1", "search")):
+        record(tmp_path, name, purpose=purpose)
+    assert pd_remaining_slots(tmp_path, max_rounds=8, purpose="search") == (1, "PD pd_workflow.json")
+
+    (tmp_path / "pd_workflow.json").unlink()
+    (tmp_path / "pd_verification_budget.json").write_text(
+        json.dumps(
+            {"required_repetitions": 2, "aggregation": "median_fitness", "max_trials": 4, "time_limit_seconds": 3600}
+        ),
+        encoding="utf-8",
+    )
+    record(tmp_path, "repeat-1", purpose="verification_winner")
+    record(tmp_path, "repeat-2", purpose="verification_baseline")
+    assert pd_remaining_slots(tmp_path, purpose="verification_winner") == (2, "PD pd_verification_budget.json")
 
 
 def test_search_budget_excludes_bootstrap_and_verification(tmp_path):

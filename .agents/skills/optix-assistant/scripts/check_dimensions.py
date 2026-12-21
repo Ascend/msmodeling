@@ -41,7 +41,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # run 目录发现逻辑与 metrics_gate 等脚本共享，抽到 optix_assistant_common
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from optix_assistant_common import find_run_dir  # noqa: E402
+from optix_assistant_common import find_run_dir, resolve_workflow_budget  # noqa: E402
 
 INDEX_FILE = "dimension_index.json"
 #: 单维度 trial 上限的缺省值：context 里没有 budgets.max_trials 时才使用。
@@ -154,22 +154,19 @@ def build_matrix(
 
 
 def resolve_budget_cap(context: Dict[str, Any], dimensions: int, explicit: Optional[int]) -> Tuple[int, str]:
-    """单维度 trial 上限：显式值优先，否则按总预算在可动维度间均分。
+    """单维度 trial 上限：显式值优先，否则按 run 级预算在可动维度间均分。
 
     将每维度上限固定为 3，在预算大、维度少（或反之）的场景都会失真，
-    所以默认从 ``context.budgets.max_trials`` 推导；预算缺失才回落到常量。
+    所以默认从共享的 workflow 预算解析（Agent 上限为 max_rounds，否则 total_trials，
+    再按 max_rounds × max_trials，最后退单轮）推导；预算缺失才回落到常量。
     """
     if explicit is not None:
         return max(1, explicit), "--max-trials-per-dim 显式指定"
-    budget = (context.get("budgets") or {}).get("max_trials")
-    try:
-        budget_value = int(budget)
-    except (TypeError, ValueError):
-        budget_value = 0
-    if budget_value > 0 and dimensions > 0:
+    budget_value, budget_source = resolve_workflow_budget(context)
+    if budget_value is not None and dimensions > 0:
         cap = max(MIN_TRIALS_PER_DIM, math.ceil(budget_value / dimensions))
-        return cap, f"按预算 max_trials={budget_value} / {dimensions} 个可动维度均分"
-    return DEFAULT_MAX_TRIALS_PER_DIM, f"无 budgets.max_trials，用缺省值 {DEFAULT_MAX_TRIALS_PER_DIM}"
+        return cap, f"按 run 级预算 {budget_source}={budget_value} / {dimensions} 个可动维度均分"
+    return DEFAULT_MAX_TRIALS_PER_DIM, f"无 trial 预算，用缺省值 {DEFAULT_MAX_TRIALS_PER_DIM}"
 
 
 def cmd(args: argparse.Namespace) -> int:

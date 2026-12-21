@@ -475,8 +475,8 @@ fitness = 0.4 * (gen_speed_target / speed)         # 吞吐项，量级通常 2-
   ① `search_space` 里每个可动维度是否至少移动到过 2 个取值；
   ② 是否有**未被触碰**的维度（`uncovered` / `pinned_off_default`）；
   ③ 是否有**单维度 trial 数超上限**（`over_budget`）。上限默认按
-  `context.budgets.max_trials ÷ 可动维度数` 均分（下限 2），可用
-  `--max-trials-per-dim` 显式指定，脚本会打印上限及其来源。
+  run 级预算（Agent 为 `max_rounds`，受显式 `total_trials` 约束）÷ 可动维度数
+  均分（下限 2），可用 `--max-trials-per-dim` 显式指定，脚本会打印上限及其来源。
   典型反例（某次 PD 64k 场景，20 trial / 9 个可动维度）：单个维度打了 20 个
   trial，而 `MAX_NUM_SEQS_decode`、`GPU_MEMORY_UTILIZATION_decode` 一次未动，
   报告却写"收敛"。未移动的维度必须在 `dimension_index.json` 标 `retired` 并写理由

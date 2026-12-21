@@ -46,7 +46,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 # run 目录发现逻辑与 check_dimensions 等脚本共享，抽到 optix_assistant_common
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from optix_assistant_common import extract_noise_band, find_run_dir, validate_noise_sigma  # noqa: E402
+from optix_assistant_common import (
+    count_executed_trials,
+    extract_noise_band,
+    find_run_dir,
+    resolve_workflow_budget,
+    validate_noise_sigma,
+)  # noqa: E402
 
 #: Fitness weights used by ``PerformanceTuner`` (they sum to 1).
 WEIGHT_GEN = 0.4
@@ -158,6 +164,24 @@ def parse_rounds(spec: str) -> Optional[set]:
     return rounds or None
 
 
+def _trial_record(trial: Dict[str, Any], rnd: int) -> Optional[Dict[str, Any]]:
+    perf = trial.get("performance") or {}
+    fitness, gen = trial.get("fitness"), perf.get("generate_speed")
+    if trial.get("error") or fitness is None or gen in (None, 0) or trial.get("early_exit"):
+        return None
+    return {
+        "round": rnd,
+        "candidate_id": trial.get("candidate_id") or f"round-{rnd}",
+        "params": trial.get("params") or {},
+        "fitness": float(fitness),
+        "generate_speed": float(gen),
+        "ttft": float(perf.get("time_to_first_token") or 0.0),
+        "tpot": float(perf.get("time_per_output_token") or 0.0),
+        "success_rate": float(perf.get("success_rate") or 0.0),
+        "elapsed_seconds": float(trial.get("elapsed_seconds") or 0.0),
+    }
+
+
 def load_trials(run_dir: Path, rounds: Optional[set] = None) -> List[Dict[str, Any]]:
     """Successful trials in round order (failed/early-exit trials are skipped)."""
     trials: List[Dict[str, Any]] = []
@@ -170,24 +194,9 @@ def load_trials(run_dir: Path, rounds: Optional[set] = None) -> List[Dict[str, A
         if rounds is not None and rnd not in rounds:
             continue
         for trial in payload.get("trials") or []:
-            perf = trial.get("performance") or {}
-            fitness = trial.get("fitness")
-            gen = perf.get("generate_speed")
-            if trial.get("error") or fitness is None or gen in (None, 0) or trial.get("early_exit"):
-                continue
-            trials.append(
-                {
-                    "round": rnd,
-                    "candidate_id": trial.get("candidate_id") or f"round-{rnd}",
-                    "params": trial.get("params") or {},
-                    "fitness": float(fitness),
-                    "generate_speed": float(gen),
-                    "ttft": float(perf.get("time_to_first_token") or 0.0),
-                    "tpot": float(perf.get("time_per_output_token") or 0.0),
-                    "success_rate": float(perf.get("success_rate") or 0.0),
-                    "elapsed_seconds": float(trial.get("elapsed_seconds") or 0.0),
-                }
-            )
+            record = _trial_record(trial, rnd)
+            if record is not None:
+                trials.append(record)
     return trials
 
 
@@ -732,14 +741,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if z_power is None:
         raise SystemExit(f"ERROR: unsupported --power {args.power}; choose from {sorted(Z_POWER)}")
 
-    budgets = load_context(run_dir).get("budgets") or {}
-    budget_raw = budgets.get("max_trials")
-    try:
-        budget_max = int(budget_raw) if budget_raw is not None else None
-    except (TypeError, ValueError):
-        budget_max = None
+    context = load_context(run_dir)
+    budgets = context.get("budgets") or {}
+    budget_max, budget_source = resolve_workflow_budget(context)
 
     names = list(report["arms"])
+    pending: List[Tuple[Dict[str, Any], int, int]] = []
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
             left, right = report["arms"][names[i]], report["arms"][names[j]]
@@ -755,7 +762,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
             n_have = min(left["n"], right["n"])
 
             # paired estimate when the two arms alternate in adjacent rounds
-            paired = _paired_sigma(groups[names[i]], groups[names[j]], metric_getter)
+            paired_stats = _paired_stats(groups[names[i]], groups[names[j]], metric_getter)
+            paired, n_paired_have = paired_stats if paired_stats else (None, 0)
             n_paired = None
             if paired is not None and paired > 0:
                 n_paired = math.ceil(((z_alpha + z_power) ** 2) * (paired**2) / (target**2))
@@ -763,31 +771,69 @@ def cmd_compare(args: argparse.Namespace) -> int:
             # 终止判定（检视 202107780）：人工确认接受的过宽 σ 与超预算的补测需求
             # 都不是可执行指令——给 noise_dominant/unmeasurable 让工作流终止并在
             # final_report 记录，而不是按 required_repetitions 补测几万次。
+            pair = {
+                "left": names[i],
+                "right": names[j],
+                "relative_diff": round(rel_diff, 6),
+                "relative_sigma": round(sigma_rel, 6),
+                "n_have": n_have,
+                "n_required": n_required,
+                "paired_relative_sigma": round(paired, 6) if paired is not None else None,
+                "n_paired_have": n_paired_have if n_paired is not None else None,
+                "n_required_paired": n_paired,
+                "target_delta": target,
+                "budget_max": budget_max,
+                "budget_source": budget_source,
+            }
             if band_acked and 2 * sigma_rel >= target:
-                verdict = "noise_dominant"
+                pair["verdict"] = "noise_dominant"
             elif abs(rel_diff) < 2 * sigma_rel:
-                verdict = "within_noise"
-            elif budget_max is not None and (n_paired or n_required) > budget_max:
-                verdict = "unmeasurable"
-            elif n_have < (n_paired or n_required):
-                verdict = "insufficient"
+                pair["verdict"] = "within_noise"
             else:
-                verdict = "real_gain"
-            report["pairs"].append(
-                {
-                    "left": names[i],
-                    "right": names[j],
-                    "relative_diff": round(rel_diff, 6),
-                    "relative_sigma": round(sigma_rel, 6),
-                    "n_have": n_have,
-                    "n_required": n_required,
-                    "paired_relative_sigma": round(paired, 6) if paired is not None else None,
-                    "n_required_paired": n_paired,
-                    "target_delta": target,
-                    "budget_max": budget_max,
-                    "verdict": verdict,
-                }
-            )
+                # 预算可行性要等全部 pair 的需求聚合后才能判定，先挂起。两个数必须同
+                # 单位：配对路径存「所需配对数/实际有效配对数」，未配对路径存「每组
+                # 所需/已有样本数」——n_have 是每组样本数，拿它和所需配对数直接比较
+                # 会把补测缺口算小，甚至样本足够但相邻可配对轮次不足时提前给 real_gain。
+                if n_paired is not None:
+                    pending.append((pair, n_paired, n_paired_have))
+                else:
+                    pending.append((pair, n_required, n_have))
+            report["pairs"].append(pair)
+
+    # 预算可行性按整 run 聚合：配对图补测同时抵扣普通样本缺口，并叠加 PD 部署预算；
+    # 预算耗尽时仍缺数据的 pair 判 unmeasurable，数据已足的保持 real_gain。
+    if pending:
+        constraints: List[Tuple[int, str]] = []
+        if budget_max is not None:
+            # 已消耗槽位按整 run 执行记录统计，不受 --rounds / --arm 重叠影响。
+            used_slots = count_executed_trials(run_dir)
+            constraints.append((budget_max - used_slots, budget_source))
+        pd_remaining, pd_source = _pd_remaining_slots(run_dir, context, budgets)
+        if pd_remaining is not None:
+            constraints.append((pd_remaining, pd_source))
+        if not constraints:
+            for pair, need, n_have in pending:
+                pair["verdict"] = "insufficient" if n_have < need else "real_gain"
+        else:
+            remaining, remaining_source = min(constraints, key=lambda item: item[0])
+            tail_arms: set = set()
+            if any(pair.get("n_required_paired") is not None and need > n_have for pair, need, n_have in pending):
+                tail_arms = _collect_tail_arm_names(run_dir, groups, args.arm, metric_getter)
+            missing_total = _minimal_missing_trials(pending, report, tail_arms)
+            budget_feasible = missing_total <= remaining
+            report["budget_feasibility"] = {
+                "missing_trials": missing_total,
+                "remaining_slots": remaining,
+                "remaining_source": remaining_source,
+                "feasible": budget_feasible,
+            }
+            for pair, need, n_have in pending:
+                if n_have >= need:
+                    pair["verdict"] = "real_gain"
+                elif not budget_feasible:
+                    pair["verdict"] = "unmeasurable"
+                else:
+                    pair["verdict"] = "insufficient"
 
     if not report["pairs"]:
         # 全部配对被跳过（配置组中位数为 0）或配置组不足 2 时，静默 exit 0 会让调用方把
@@ -849,9 +895,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
             else:
                 print(
                     f"VERDICT: {pair['left']} vs {pair['right']} —— unmeasurable：需要 "
-                    f"每种配置需 {pair['n_required']} 次，超过 run 预算 max_trials={pair['budget_max']}，不可判定"
+                    f"每种配置 {pair['n_required']} 次，待补缺口合计 "
+                    f"{report.get('budget_feasibility', {}).get('missing_trials', '?')} 次，"
+                    f"run 级预算仅剩 {report.get('budget_feasibility', {}).get('remaining_slots', '?')} 槽"
+                    f"（{report.get('budget_feasibility', {}).get('remaining_source', pair['budget_source'])}，"
+                    f"budget_max={pair['budget_max']}），补测也无法凑齐，不可判定"
                 )
-        print("本轮噪声过大、不可判定 —— 建议终止 run 并在 final_report 记录，不要再按 n_required 补测。")
+        print("补测成本超出 run 级预算 —— 这是成本提示，是否终止 run 由操作者决策（write final_report 记录）。")
         return 4
     if any(p["verdict"] == "within_noise" for p in report["pairs"]):
         print()
@@ -860,20 +910,133 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def _paired_sigma(left: Sequence[Dict[str, Any]], right: Sequence[Dict[str, Any]], getter) -> Optional[float]:
-    """Relative sigma of paired differences when the two arms interleave."""
+def _paired_stats(
+    left: Sequence[Dict[str, Any]], right: Sequence[Dict[str, Any]], getter
+) -> Optional[Tuple[float, int]]:
+    """Relative sigma of paired differences, plus the actual valid pair count.
+
+    配对只用前后相邻且两侧指标都可用的轮次——两组样本数多不代表有效配对多
+    （某侧指标缺失或轮次不相邻都会凑不成对）。调用方判定样本是否充足时必须用
+    返回的配对数，不能用每组样本数代替。
+    """
     by_round = {t["round"]: getter(t) for t in left}
     diffs: List[float] = []
     for trial in right:
         previous = by_round.get(trial["round"] - 1)
-        if previous is None:
-            continue
-        if not previous:
+        if previous is None or not previous:
             continue
         diffs.append((getter(trial) - previous) / previous)
     if len(diffs) < 2:
         return None
-    return statistics.stdev(diffs)
+    return statistics.stdev(diffs), len(diffs)
+
+
+def _pd_remaining_slots(run_dir: Path, context: Dict[str, Any], budgets: Dict[str, Any]) -> Tuple[Optional[int], str]:
+    deployment = context.get("deployment") or {}
+    if not isinstance(deployment, dict) or deployment.get("type") != "pd":
+        return None, ""
+    max_rounds = budgets.get("max_rounds")
+    if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds <= 0:
+        max_rounds = None
+    root = Path(__file__).resolve().parents[4]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from optix.optimizer.agentic.pd_state import pd_remaining_slots
+
+    purpose = (deployment.get("round_manifest") or {}).get("purpose") or "search"
+    return pd_remaining_slots(run_dir, max_rounds=max_rounds, purpose=purpose)
+
+
+def _collect_tail_arm_names(
+    run_dir: Path,
+    groups: Dict[str, List[Dict[str, Any]]],
+    arm_specs: Optional[List[str]],
+    metric_getter,
+) -> set:
+    """Arm groups whose last executed sample can precede the next trial."""
+    raw: Dict[int, List[Any]] = {}
+    for path in run_dir.glob("results.round-*.json"):
+        try:
+            payload = read_json(path)
+        except (OSError, ValueError):
+            continue
+        raw[int(payload.get("round") or path.stem.split("-")[-1])] = payload.get("trials") or []
+    if not raw:
+        return set()
+    latest = max(raw)
+    completed = any(
+        isinstance(t, dict)
+        and t.get("error") is None
+        and isinstance(t.get("fitness"), (int, float))
+        and not isinstance(t.get("fitness"), bool)
+        and math.isfinite(float(t.get("fitness")))
+        for t in raw[latest]
+    )
+    source = latest if completed else latest - 1
+    if source < 0:
+        return set()
+    records = []
+    for trial in raw.get(source) or []:
+        record = _trial_record(trial, source) if isinstance(trial, dict) else None
+        if record and metric_getter(record):
+            records.append(record)
+    if not records:
+        return set()
+    if arm_specs:
+        specs = []
+        for spec in arm_specs:
+            name, _, pattern = spec.partition("=")
+            if pattern:
+                members = groups.get(name) or []
+                specs.append((name, pattern, any(m["candidate_id"] == pattern for m in members)))
+        return {
+            name
+            for record in records
+            for name, pattern, exact in specs
+            if (record["candidate_id"] == pattern if exact else pattern in record["candidate_id"])
+        }
+    key_to_name = {arm_key(members[0]["params"]): name for name, members in groups.items() if members}
+    return {key_to_name[arm_key(record["params"])] for record in records if arm_key(record["params"]) in key_to_name}
+
+
+def _minimal_missing_trials(
+    pending: Sequence[Tuple[Dict[str, Any], int, int]],
+    report: Dict[str, Any],
+    tail_arms: Iterable[str],
+) -> int:
+    """Minimum future trials for missing pair edges plus arm sample deficits.
+
+    Edges always point from an earlier arm to a later arm (DAG), so edge cover
+    needs max(in, out) visits per node; visits also satisfy unpaired deficits.
+    """
+    edges: Dict[Tuple[str, str], int] = {}
+    required: Dict[str, int] = {}
+    for pair, need, n_have in pending:
+        if pair["n_required_paired"] is not None:
+            missing = max(0, need - n_have)
+            if missing:
+                key = (pair["left"], pair["right"])
+                edges[key] = edges.get(key, 0) + missing
+        else:
+            for arm in (pair["left"], pair["right"]):
+                required[arm] = max(required.get(arm, 0), need)
+    deficits = {arm: max(0, required.get(arm, 0) - arm_info["n"]) for arm, arm_info in report["arms"].items()}
+    if not edges:
+        return sum(deficits.values())
+    indeg: Dict[str, int] = {}
+    outdeg: Dict[str, int] = {}
+    for (left, right), count in edges.items():
+        outdeg[left] = outdeg.get(left, 0) + count
+        indeg[right] = indeg.get(right, 0) + count
+    visits = {arm: max(indeg.get(arm, 0), outdeg.get(arm, 0)) for arm in set(indeg) | set(outdeg)}
+
+    def total(saved_arm: Optional[str] = None) -> int:
+        current = dict(visits)
+        if saved_arm in current and outdeg.get(saved_arm, 0) > indeg.get(saved_arm, 0):
+            current[saved_arm] -= 1
+        return sum(current.values()) + sum(max(0, d - current.get(arm, 0)) for arm, d in deficits.items())
+
+    return min([total()] + [total(arm) for arm in tail_arms if arm in visits])
 
 
 def build_parser() -> argparse.ArgumentParser:

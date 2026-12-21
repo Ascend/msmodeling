@@ -47,6 +47,7 @@ def load_script(name):
 gate = load_script("metrics_gate")
 dimensions = load_script("check_dimensions")
 exporter = load_script("export_negative_knowledge")
+common = load_script("optix_assistant_common")
 
 
 def write_json(path, payload):
@@ -214,7 +215,27 @@ def test_check_dimensions_derives_cap_from_budget(tmp_path, capsys):
     assert dimensions.main(["--run-dir", str(run_dir)]) == 1
     out = capsys.readouterr().out
     assert "单维度上限   : 3" in out
-    assert "max_trials=6 / 2 个可动维度均分" in out
+    # 单轮回退的 source 统一由 resolve_run_budget 提供（带口径标注）。
+    assert "budgets.max_trials（无 max_rounds，退回单轮口径）=6 / 2 个可动维度均分" in out
+
+
+def test_run_budget_resolution_cases():
+    assert common.resolve_run_budget({"total_trials": True}) == (None, "未配置 trial 预算")
+    assert common.resolve_run_budget({"total_trials": 1.9}) == (None, "未配置 trial 预算")
+    assert common.resolve_run_budget({"total_trials": 22.0}) == (22, "budgets.total_trials")
+    assert common.resolve_run_budget({"max_trials": 12, "max_rounds": 32})[0] == 384
+    assert common.resolve_run_budget({"max_trials": 12})[0] == 12
+    agent = {"budgets": {"max_rounds": 32, "max_trials": 12}, "source": {"optimizer_strategy": "agent"}}
+    assert common.resolve_workflow_budget(agent) == (32, "agent: one candidate per round")
+    assert (
+        common.resolve_workflow_budget({**agent, "budgets": {"total_trials": 10, "max_rounds": 32, "max_trials": 12}})[
+            0
+        ]
+        == 10
+    )
+    assert common.resolve_workflow_budget({**agent, "source": {"optimizer_strategy": "pso"}})[0] == 384
+    cap, source = dimensions.resolve_budget_cap(agent, dimensions=4, explicit=None)
+    assert cap == 8 and "agent" in source
 
 
 def run_preflight(config_path, *args):
@@ -872,6 +893,191 @@ def test_compare_unmeasurable_when_n_required_exceeds_budget(tmp_path, capsys):
     assert rc == 0, out
     payload = json.loads(out)
     assert payload["pairs"][0]["verdict"] == "insufficient"
+
+
+def _rounds(*specs):
+    return [[trial(f"{arm}{i}", speed, params={"TUNED": arm})] for i, (arm, speed) in enumerate(specs, start=1)]
+
+
+def _budget_run(tmp_path, name, groups, budgets, sigma=0.0079, context=None):
+    run_dir = tmp_path / name
+    run_dir.mkdir(parents=True)
+    for index, trials in enumerate(groups, start=1):
+        write_json(run_dir / f"results.round-{index}.json", {"round": index, "trials": trials})
+    write_json(run_dir / "noise_band.json", {"generate_speed_sigma": sigma})
+    write_json(run_dir / "context.json", context or {"budgets": budgets})
+    return run_dir
+
+
+def _run_compare(run_dir, capsys, *extra):
+    rc = gate.main(["compare", "--run-dir", str(run_dir), "--json", *extra])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def _assert_budget(payload, missing, remaining, feasible):
+    b = payload["budget_feasibility"]
+    assert (b["missing_trials"], b["remaining_slots"], b["feasible"]) == (missing, remaining, feasible)
+
+
+def _pd_deployment(run_dir, name, *, purpose="search", outcome="measured"):
+    write_json(
+        run_dir / "pd_deployments" / name / "deployment.json",
+        {
+            "purpose": purpose,
+            "started_at": 1.0,
+            "finished_at": 2.0,
+            "outcome": outcome,
+            "layout": {"roles": {"prefill": {"devices": 2}, "decode": {"devices": 2}}},
+        },
+    )
+
+
+def test_compare_budget_and_pd_constraints(tmp_path, capsys):
+    rounds = [[trial("r1-a", 200.0, params={"TUNED": "off"})], [trial("r2-b", 250.0, params={"TUNED": "on"})]]
+    agent = {"budgets": {"max_rounds": 2, "max_trials": 12}, "source": {"optimizer_strategy": "agent"}}
+    run_dir = _budget_run(tmp_path, "agent-cap", rounds, {}, context=agent)
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 4 and payload["pairs"][0]["budget_max"] == 2
+    assert "agent" in payload["pairs"][0]["budget_source"]
+    _assert_budget(payload, 18, 0, False)
+
+    context = {
+        "budgets": {"max_rounds": 32, "max_trials": 2},
+        "source": {"optimizer_strategy": "agent"},
+        "deployment": {"type": "pd", "round_manifest": {"purpose": "search"}},
+    }
+    run_dir = _budget_run(tmp_path, "pd-budget", rounds, {}, context=context)
+    write_json(run_dir / "pd_budget.json", {"max_trials": 2, "time_limit_seconds": 600})
+    _pd_deployment(run_dir, "r1", outcome="failed")
+    _pd_deployment(run_dir, "r2")
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 4 and payload["budget_feasibility"]["remaining_source"] == "PD pd_budget.json"
+    _assert_budget(payload, 18, 0, False)
+
+    scopes = ("bootstrap", "baseline", "prefill_probe", "decode_probe", "search", "verification")
+    budgets = {s: {"max_trials": 4, "time_limit_seconds": 600} for s in scopes}
+    budgets["total"] = {"max_trials": 8, "time_limit_seconds": 3600}
+    write_json(run_dir / "pd_workflow.json", {"version": 1, "budgets": budgets})
+    (run_dir / "pd_budget.json").unlink()
+    for name in ("r1", "r2"):
+        (run_dir / "pd_deployments" / name / "deployment.json").unlink()
+    for name in ("bootstrap", "baseline"):
+        _pd_deployment(run_dir, name, purpose=name)
+    _pd_deployment(run_dir, "search-1")
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 4 and payload["budget_feasibility"]["remaining_source"] == "PD pd_workflow.json"
+    assert payload["budget_feasibility"]["remaining_slots"] == 1
+
+    (run_dir / "pd_workflow.json").unlink()
+    write_json(
+        run_dir / "pd_verification_budget.json",
+        {
+            "required_repetitions": 2,
+            "aggregation": "median_fitness",
+            "max_trials": 4,
+            "time_limit_seconds": 3600,
+        },
+    )
+    write_json(
+        run_dir / "context.json",
+        {
+            **context,
+            "deployment": {"type": "pd", "round_manifest": {"purpose": "verification_winner"}},
+        },
+    )
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 4 and payload["budget_feasibility"]["remaining_source"] == "PD pd_verification_budget.json"
+    assert payload["budget_feasibility"]["remaining_slots"] == 4
+
+
+def test_compare_ignores_baseline_and_reuses_tail(tmp_path, capsys):
+    rounds = [[trial("r1-a", 200.0, params={"TUNED": "off"})], [trial("r2-b", 250.0, params={"TUNED": "on"})]]
+    context = {"budgets": {"max_rounds": 20, "max_trials": 1}, "source": {"optimizer_strategy": "agent"}}
+    run_dir = _budget_run(tmp_path, "baseline", rounds, {}, context=context)
+    baseline = {**trial("baseline", 300.0, params={"TUNED": "base"}), "metadata": {"source": "engine-baseline"}}
+    write_json(run_dir / "results.round-0.json", {"round": 0, "trials": [baseline]})
+    assert common.count_executed_trials(run_dir) == 2
+    rc, payload = _run_compare(run_dir, capsys, "--arm", "a=r1", "--arm", "b=r2")
+    assert rc == 0 and payload["pairs"][0]["verdict"] == "insufficient"
+    _assert_budget(payload, 18, 18, True)
+    write_json(run_dir / "results.round-3.json", {"round": 3, "trials": [baseline]})
+    assert common.count_executed_trials(run_dir) == 2
+
+    rounds = _rounds(("A", 200.0), ("B", 201.0), ("A", 200.0), ("B", 201.4), ("A", 200.0))
+    context = {"budgets": {"max_rounds": 6, "max_trials": 1}, "source": {"optimizer_strategy": "agent"}}
+    run_dir = _budget_run(tmp_path, "tail", rounds, {}, sigma=0.0005, context=context)
+    rc, payload = _run_compare(run_dir, capsys, "--delta", "0.0025")
+    assert rc == 0 and payload["pairs"][0]["n_required_paired"] == 3
+    _assert_budget(payload, 1, 1, True)
+    write_json(run_dir / "results.round-6.json", {"round": 6, "trials": [{"candidate_id": "fail", "error": "boom"}]})
+    rc, payload = _run_compare(run_dir, capsys, "--delta", "0.0025")
+    assert rc == 4
+    _assert_budget(payload, 1, 0, False)
+
+    rounds = _rounds(("A", 200.0), ("B", 201.0), ("A", 200.0), ("B", 201.4), ("C", 250.0))
+    context = {"budgets": {"max_rounds": 20, "max_trials": 1}, "source": {"optimizer_strategy": "agent"}}
+    run_dir = _budget_run(tmp_path, "shared", rounds, {}, sigma=0.0015, context=context)
+    rc, payload = _run_compare(run_dir, capsys, "--delta", "0.0025")
+    assert rc == 0
+    _assert_budget(payload, 15, 15, True)
+
+
+def test_compare_budget_feasibility_cases(tmp_path, capsys):
+    short = [[trial("r1-a", 200.0, params={"TUNED": "off"})], [trial("r2-b", 250.0, params={"TUNED": "on"})]]
+    run_dir = _budget_run(tmp_path, "short", short, {"max_trials": 14, "max_rounds": 1})
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 4 and payload["pairs"][0]["verdict"] == "unmeasurable"
+    _assert_budget(payload, 18, 12, False)
+
+    run_dir = _budget_run(tmp_path, "enough", short, {"total_trials": 25})
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 0 and payload["pairs"][0]["verdict"] == "insufficient"
+
+    three = short + [[trial("r3-c", 230.0, params={"TUNED": "mid"})]]
+    run_dir = _budget_run(tmp_path, "three", three, {"total_trials": 22})
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 4 and all(p["verdict"] == "unmeasurable" for p in payload["pairs"])
+    _assert_budget(payload, 27, 19, False)
+
+    full = [
+        [trial(f"{a}{i}", sp, params={"TUNED": a})]
+        for a, sp in (("a", 200.0), ("b", 250.0), ("c", 230.0))
+        for i in range(10)
+    ]
+    run_dir = _budget_run(tmp_path, "full", full, {"total_trials": 30})
+    rc, payload = _run_compare(run_dir, capsys)
+    assert rc == 0 and all(p["verdict"] == "real_gain" for p in payload["pairs"])
+
+
+def test_compare_whole_run_slots_and_valid_pairs(tmp_path, capsys):
+    rounds = _rounds(("a", 200.0), ("b", 201.0), ("a", 200.0), ("b", 201.4))
+    run_dir = _budget_run(tmp_path, "rounds", rounds, {"total_trials": 8}, sigma=0.0005)
+    write_json(run_dir / "results.round-5.json", {"round": 5, "trials": [{"candidate_id": "r5-x", "error": "boom"}]})
+    rc, payload = _run_compare(run_dir, capsys, "--rounds", "1-4", "--delta", "0.002")
+    assert rc == 4 and payload["pairs"][0]["n_paired_have"] == 2
+    _assert_budget(payload, 4, 3, False)
+
+    pairs = [
+        [trial("o1", 200.0, params={"TUNED": "off"})],
+        [trial("o2", 200.0, params={"TUNED": "off"}), trial("p2", 201.0, params={"TUNED": "on"})],
+        [trial("o3", 200.0, params={"TUNED": "off"})],
+        [trial("o4", 200.0, params={"TUNED": "off"}), trial("p4", 201.4, params={"TUNED": "on"})],
+        [],
+        [trial("p6", 201.0, params={"TUNED": "on"})],
+        [],
+        [trial("p8", 201.0, params={"TUNED": "on"})],
+    ]
+    run_dir = _budget_run(tmp_path, "pairs", pairs, {"total_trials": 8}, sigma=0.0005)
+    rc, payload = _run_compare(run_dir, capsys, "--delta", "0.0025")
+    assert rc == 4 and payload["pairs"][0]["n_paired_have"] == 2 and payload["pairs"][0]["n_required_paired"] == 3
+    _assert_budget(payload, 2, 0, False)
+
+
+def test_minimal_missing_trials_chain_and_tail():
+    report = {"arms": {"A": {"n": 0}, "B": {"n": 0}, "C": {"n": 0}}}
+    chain = [({"left": u, "right": v, "n_required_paired": 1}, 1, 0) for u, v in (("A", "B"), ("B", "C"))]
+    assert gate._minimal_missing_trials(chain, report, set()) == 3
+    assert gate._minimal_missing_trials(chain, report, {"A"}) == 2
 
 
 def test_export_threshold_is_max_of_2sigma_and_min_ratio(tmp_path):

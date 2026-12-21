@@ -162,6 +162,75 @@ def check_verification_budget(run_dir):
     return limits
 
 
+def pd_remaining_slots(run_dir, max_rounds=None, purpose="search"):
+    """Read-only remaining PD trial slots and the binding budget source."""
+    root = Path(run_dir)
+    candidates = []
+    if purpose == "search":
+        path = root / "pd_budget.json"
+        try:
+            if path.exists():
+                limits = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                limits = {}
+                if isinstance(max_rounds, int) and not isinstance(max_rounds, bool) and max_rounds > 0:
+                    limits["max_trials"] = max_rounds
+                value = os.getenv("OPTIX_PD_TOTAL_MAX_TRIALS")
+                if value is not None:
+                    limits["max_trials"] = positive_integer(value, "OPTIX_PD_TOTAL_MAX_TRIALS")
+            maximum = limits.get("max_trials")
+            if isinstance(maximum, int) and not isinstance(maximum, bool) and maximum > 0:
+                candidates.append(("pd_budget.json", max(0, maximum - search_summary(root)["attempts"])))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    elif purpose.startswith("verification_"):
+        path = root / "pd_verification_budget.json"
+        if path.exists():
+            try:
+                limits = json.loads(path.read_text(encoding="utf-8"))
+                maximum = positive_integer(limits["max_trials"], "verification max_trials")
+                records = [
+                    record
+                    for record in read_attempts(root)
+                    if record.get("purpose") in {"verification_baseline", "verification_winner"}
+                ]
+                candidates.append(("pd_verification_budget.json", max(0, maximum - len(records))))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+    policy_path = root / "pd_workflow.json"
+    if policy_path.exists():
+        try:
+            budgets = json.loads(policy_path.read_text(encoding="utf-8"))["budgets"]
+            total = budgets["total"]["max_trials"]
+            verification = budgets["verification"]["max_trials"]
+            verifying = purpose.startswith("verification_")
+            scope = "verification" if verifying else purpose
+            records = read_attempts(root) + [
+                json.loads(path.read_text(encoding="utf-8"))
+                for path in sorted((root / "pd_tasks").glob("*/attempt.json"))
+            ]
+            scoped = [
+                record
+                for record in records
+                if (
+                    str(record.get("purpose", "")).startswith("verification_")
+                    if verifying
+                    else record.get("purpose") == purpose
+                )
+            ]
+            limits = [total - len(records), budgets[scope]["max_trials"] - len(scoped)]
+            if not verifying:
+                exploratory = sum(not str(record.get("purpose", "")).startswith("verification_") for record in records)
+                limits.append(total - verification - exploratory)
+            candidates.append(("pd_workflow.json", max(0, min(limits))))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    if not candidates:
+        return None, ""
+    source, value = min(candidates, key=lambda item: item[1])
+    return value, f"PD {source}"
+
+
 WORKFLOW_PURPOSES = {
     "bootstrap",
     "baseline",

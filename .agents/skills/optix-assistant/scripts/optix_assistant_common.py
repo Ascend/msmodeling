@@ -25,10 +25,13 @@ import shlex
 import tomlkit
 from pathlib import Path
 from math import isclose
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 __all__ = [
     "read_json",
+    "resolve_run_budget",
+    "resolve_workflow_budget",
+    "count_executed_trials",
     "write_json",
     "load_context",
     "convert_numeric",
@@ -518,3 +521,66 @@ def validate_noise_sigma(value: Any, max_sigma: float = MAX_PLAUSIBLE_SIGMA) -> 
             "ackable": True,
         }
     return {"status": "ok", "sigma": sigma, "error": "", "warning": "", "ackable": False}
+
+
+def _as_positive_int(value) -> Optional[int]:
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def resolve_run_budget(budgets: Dict[str, Any]) -> "tuple[Optional[int], str]":
+    """Run-level trial budget: explicit total_trials, else max_rounds × max_trials."""
+    total = _as_positive_int(budgets.get("total_trials"))
+    if total is not None:
+        return total, "budgets.total_trials"
+    per_round = _as_positive_int(budgets.get("max_trials"))
+    rounds = _as_positive_int(budgets.get("max_rounds"))
+    if per_round is not None and rounds is not None:
+        return per_round * rounds, f"max_rounds × max_trials={rounds}×{per_round}"
+    if per_round is not None:
+        return per_round, "budgets.max_trials（无 max_rounds，退回单轮口径）"
+    return None, "未配置 trial 预算"
+
+
+def resolve_workflow_budget(context: Dict[str, Any]) -> "tuple[Optional[int], str]":
+    """Agent runs cap at one candidate per round (max_rounds); other strategies keep budgets."""
+    budgets = context.get("budgets") or {}
+    limit, source = resolve_run_budget(budgets)
+    if (context.get("source") or {}).get("optimizer_strategy") != "agent":
+        return limit, source
+    rounds = _as_positive_int(budgets.get("max_rounds"))
+    if rounds is not None and (limit is None or rounds < limit):
+        return rounds, "agent: one candidate per round"
+    return limit, source
+
+
+def count_executed_trials(run_dir: Path) -> int:
+    """Executed search trials across the whole run, deduped by (round, candidate_id).
+
+    ``load_trials`` 只返回能用于统计的成功 trial；而预算按「实际执行的 trial」扣减，
+    失败、early-exit 的 trial 同样占用名额。这里不做 --rounds 过滤（已执行的范围外
+    trial 也要计入），按 (round, candidate_id) 去重（--arm 重叠 pattern 会把同一
+    trial 分进多个配置组，直接按组求和会重复计数）。Round 0 的 engine-baseline
+    镜像只供统计/覆盖率使用，搜索轮次从 Round 1 开始，不占搜索预算。
+    """
+    seen: set = set()
+    for path in run_dir.glob("results.round-*.json"):
+        try:
+            payload = read_json(path)
+        except (OSError, ValueError):
+            continue
+        rnd = int(payload.get("round") or path.stem.split("-")[-1])
+        if rnd < 1:
+            continue
+        for trial in payload.get("trials") or []:
+            metadata = trial.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("source") == "engine-baseline":
+                continue
+            cid = trial.get("candidate_id") or f"round-{rnd}"
+            seen.add((rnd, cid))
+    return len(seen)
