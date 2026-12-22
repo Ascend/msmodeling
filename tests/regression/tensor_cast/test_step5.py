@@ -24,12 +24,14 @@ import pytest
 import torch
 
 from tensor_cast.adapter.doctor import run_simulation_verification
+from tensor_cast.core.input_generator import generate_inputs
+from tensor_cast.core.model_runner import ModelRunner
 from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
 from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo
 from tensor_cast.performance_model.builtin_model.step5 import capped_causal_pairs
 from tensor_cast.performance_model.builtin_model.step5 import visible_region_sum
-from tensor_cast.transformers.builtin_model.step5 import Step5Config, Step5VLConfig, Step5ExpertMLP
+from tensor_cast.transformers.builtin_model.step5 import Step5Config, Step5VLConfig, Step5ExpertMLP, Step5TextModel
 from tensor_cast.transformers.custom_model_registry import get_model_profile
 from tests.helpers.model_assets import vendored_model_config_path
 
@@ -202,3 +204,145 @@ def test_image_prefill_and_compiled_text(tmp_path, compiled):
     )
     report = run_simulation_verification(user)
     assert report.passed, report.simulation.get("traceback", report.to_dict())
+
+
+def test_text_pipeline_parallel_two_stages(tmp_path):
+    """Splitting the text model across pipeline stages must not touch absent embeddings."""
+    (tmp_path / "config.json").write_text(json.dumps(tiny_config()), encoding="utf-8")
+    user = UserInputConfig(
+        model_id=str(tmp_path),
+        num_queries=1,
+        query_len=8,
+        world_size=2,
+        tp_size=1,
+        pp_size=2,
+        quantize_linear_action=QuantizeLinearAction.DISABLED,
+        disable_repetition=True,
+    )
+    report = run_simulation_verification(user)
+    assert report.passed, report.simulation.get("traceback", report.to_dict())
+
+
+@pytest.mark.parametrize("as_tuple", [False, True])
+def test_text_model_forward_restores_embedding_dtype(monkeypatch, as_tuple):
+    """A stage owning embed_tokens restores the embedding dtype before lm_head."""
+    from transformers.modeling_outputs import BaseModelOutput
+    from transformers.models.step3p7.modeling_step3p7 import Step3p7TextModel
+
+    text_config = Step5VLConfig(**tiny_config()).text_config
+    model = Step5TextModel(text_config).eval()
+    model.embed_tokens.weight = torch.nn.Parameter(torch.empty_like(model.embed_tokens.weight, dtype=torch.bfloat16))
+    model.layers[0].activation_dtype = torch.float16
+    stage_output = torch.zeros(1, 4, text_config.hidden_size, dtype=torch.float32)
+
+    expected = (stage_output, "aux") if as_tuple else BaseModelOutput(last_hidden_state=stage_output)
+    monkeypatch.setattr(Step3p7TextModel, "forward", lambda self, *args, **kwargs: expected)
+    result = model(input_ids=torch.zeros(1, 4, dtype=torch.long))
+    if as_tuple:
+        assert result[0].dtype == torch.bfloat16
+        assert result[1] == "aux"
+    else:
+        assert result.last_hidden_state.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("as_tuple", [False, True])
+def test_text_model_forward_uses_layer_activation_dtype_without_embedding_weight(monkeypatch, as_tuple):
+    """A non-first pipeline stage without embed_tokens weight restores the decoder activation dtype."""
+    from transformers.modeling_outputs import BaseModelOutput
+    from transformers.models.step3p7.modeling_step3p7 import Step3p7TextModel
+
+    text_config = Step5VLConfig(**tiny_config()).text_config
+    model = Step5TextModel(text_config).eval()
+    model.embed_tokens = torch.nn.Identity()
+    model.layers[0].activation_dtype = torch.bfloat16
+    stage_output = torch.zeros(1, 4, text_config.hidden_size, dtype=torch.float32)
+
+    expected = (stage_output, "aux") if as_tuple else BaseModelOutput(last_hidden_state=stage_output)
+    monkeypatch.setattr(Step3p7TextModel, "forward", lambda self, *args, **kwargs: expected)
+    result = model(input_ids=torch.zeros(1, 4, dtype=torch.long))
+    if as_tuple:
+        assert result[0].dtype == torch.bfloat16
+        assert result[1] == "aux"
+    else:
+        assert result.last_hidden_state.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("mode", ["missing_attribute", "empty_layers"])
+def test_text_model_forward_skips_dtype_restore_when_unavailable(monkeypatch, mode):
+    """Without embedding weight or layer activation dtype the stage output is returned unchanged."""
+    from transformers.modeling_outputs import BaseModelOutput
+    from transformers.models.step3p7.modeling_step3p7 import Step3p7TextModel
+
+    text_config = Step5VLConfig(**tiny_config()).text_config
+    model = Step5TextModel(text_config).eval()
+    model.embed_tokens = torch.nn.Identity()
+    if mode == "missing_attribute":
+        delattr(model.layers[0], "activation_dtype")
+    else:
+        model.layers = torch.nn.ModuleList()
+    stage_output = torch.zeros(1, 4, text_config.hidden_size, dtype=torch.float32)
+
+    monkeypatch.setattr(
+        Step3p7TextModel,
+        "forward",
+        lambda self, *args, **kwargs: BaseModelOutput(last_hidden_state=stage_output),
+    )
+    result = model(input_ids=torch.zeros(1, 4, dtype=torch.long))
+    assert result.last_hidden_state is stage_output
+
+
+def _lm_head_input_dtype_and_stats(tmp_path, pp_size):
+    cfg = tiny_config()
+    hidden_size = cfg["text_config"]["hidden_size"]
+    vocab_size = cfg["text_config"]["vocab_size"]
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    user = UserInputConfig(
+        model_id=str(tmp_path),
+        num_queries=1,
+        query_len=8,
+        world_size=pp_size,
+        tp_size=1,
+        pp_size=pp_size,
+        quantize_linear_action=QuantizeLinearAction.DISABLED,
+        disable_repetition=True,
+    )
+    runner = ModelRunner(user)
+    lm_heads = [
+        module
+        for module in runner.model.modules()
+        if isinstance(module, torch.nn.Linear) and tuple(module.weight.shape) == (vocab_size, hidden_size)
+    ]
+    assert len(lm_heads) == 1
+    input_dtypes = []
+    lm_heads[0].register_forward_pre_hook(lambda module, args: input_dtypes.append(args[0].dtype))
+    events = []
+
+    def collect(runtime):
+        events.extend(runtime.event_list)
+
+    runner.run_inference(generate_inputs_func=generate_inputs, runtime_observer=collect)
+    lm_head_mm_events = [
+        event
+        for event in events
+        if event.op_invoke_info.func == torch.ops.aten.mm.default
+        and any(getattr(arg, "shape", None) == (hidden_size, vocab_size) for arg in event.op_invoke_info.args)
+    ]
+    assert len(lm_head_mm_events) == 1
+    stats = lm_head_mm_events[0].op_invoke_info.get_perf_properties()
+    return input_dtypes, stats
+
+
+def test_lm_head_input_dtype_and_operator_stats_match_between_pp_sizes(tmp_path):
+    """PP=2 last stage must feed lm_head the same dtype and operator stats as PP=1."""
+    pp1_dtypes, pp1_stats = _lm_head_input_dtype_and_stats(tmp_path / "pp1", 1)
+    pp2_dtypes, pp2_stats = _lm_head_input_dtype_and_stats(tmp_path / "pp2", 2)
+
+    assert pp1_dtypes == [torch.bfloat16]
+    assert pp2_dtypes == [torch.bfloat16]
+    assert pp2_stats.memory_read_bytes == pp1_stats.memory_read_bytes
+    assert pp2_stats.memory_write_bytes == pp1_stats.memory_write_bytes
+    assert pp2_stats.compute_ops == pp1_stats.compute_ops
+    assert torch.bfloat16 in pp1_stats.compute_ops
+    assert pp1_stats.memory_read_bytes == 8256
+    assert pp1_stats.memory_write_bytes == 256

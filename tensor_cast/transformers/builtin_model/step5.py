@@ -133,10 +133,19 @@ class Step5TextModel(Step3p7TextModel):
 
     def forward(self, *args, **kwargs):
         result = super().forward(*args, **kwargs)
-        # Official final norm restores the activation dtype before lm_head.
+        # Official final norm restores the activation dtype before lm_head. Under
+        # pipeline parallelism, non-first stages replace embed_tokens with
+        # PPMissingLayer; fall back to the decoder layer activation dtype so all
+        # stages emit the same dtype regardless of pp_size.
+        embed_weight = getattr(self.embed_tokens, "weight", None)
+        activation_dtype = getattr(embed_weight, "dtype", None)
+        if activation_dtype is None and len(self.layers):
+            activation_dtype = getattr(self.layers[0], "activation_dtype", None)
+        if activation_dtype is None:
+            return result
         if isinstance(result, tuple):
-            return (result[0].to(self.embed_tokens.weight.dtype), *result[1:])
-        result.last_hidden_state = result.last_hidden_state.to(self.embed_tokens.weight.dtype)
+            return (result[0].to(activation_dtype), *result[1:])
+        result.last_hidden_state = result.last_hidden_state.to(activation_dtype)
         return result
 
 
