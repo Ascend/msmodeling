@@ -64,17 +64,19 @@ from optix.optimizer.scheduler import Scheduler
 
 @pytest.fixture(autouse=True)
 def _reset_logger() -> None:
+    # Removing handlers alone leaves global extra fields behind in the worker.
     configure_logger.cache_clear()
-    logger.remove()
+    logger.configure(handlers=[], extra={})
     yield
     configure_logger.cache_clear()
-    logger.remove()
+    logger.configure(handlers=[], extra={})
 
 
 def _capture_logs(**add_kwargs) -> tuple[StringIO, int]:
     buffer = StringIO()
     capture_format = add_kwargs.pop("format", LOG_FORMAT)
     capture_level = add_kwargs.pop("level", "TRACE")
+    add_kwargs.setdefault("catch", False)
     handler_id = logger.add(buffer, format=capture_format, level=capture_level, **add_kwargs)
     return buffer, handler_id
 
@@ -102,29 +104,32 @@ def test_contextualize_child_inherits_stage_context() -> None:
     buffer, handler_id = _capture_logs()
 
     with (
-        logger.contextualize(stage="-", engine="-"),
+        logger.contextualize(**DEFAULT_LOG_EXTRA),
         logger.contextualize(stage=LogStage.SEARCH.value),
     ):
-        logger.info("search iteration")
+        logger.info("iteration started")
     logger.remove(handler_id)
 
     output = buffer.getvalue()
     assert LogStage.SEARCH.value in output
+    assert "i=- p=-" in output
 
 
 def test_run_context_propagates_through_global_logger() -> None:
     from tests.regression.optix.test_optimizer.test_pso_optimizer import _make_pso_optimizer
 
     optimizer = _make_pso_optimizer(n_particles=1, iters=1)
-    optimizer.scheduler.run_with_request_rate.side_effect = RuntimeError("bench failed")
+    optimizer.scheduler.run.side_effect = RuntimeError("bench failed")
 
-    buffer, handler_id = _capture_logs()
+    buffer, handler_id = _capture_logs(level="WARNING")
     with logger.contextualize(engine="vllm", stage=LogStage.INIT.value):
         optimizer.op_func(np.array([[50.0, 25000.0]]))
     logger.remove(handler_id)
 
-    output = buffer.getvalue()
-    assert "Evaluation failed, fitness=inf" in output
+    assert any(
+        LogStage.SEARCH.value in line and "Evaluation failed, fitness=inf: bench failed" in line
+        for line in buffer.getvalue().splitlines()
+    )
 
 
 def test_configure_logger_preserves_custom_sink(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +185,7 @@ def test_op_func_particle_failure_emits_single_warning() -> None:
     from tests.regression.optix.test_optimizer.test_pso_optimizer import _make_pso_optimizer
 
     optimizer = _make_pso_optimizer(n_particles=1, iters=1)
-    optimizer.scheduler.run_with_request_rate.side_effect = RuntimeError("bench failed")
+    optimizer.scheduler.run.side_effect = RuntimeError("bench failed")
 
     records: list[tuple[str, str]] = []
 
@@ -196,7 +201,7 @@ def test_op_func_particle_failure_emits_single_warning() -> None:
     assert result[0] == inf
     warnings = [message for level, message in records if level == "WARNING"]
     assert len(warnings) == 1
-    assert "Evaluation failed, fitness=inf" in warnings[0]
+    assert "Evaluation failed, fitness=inf: bench failed" in warnings[0]
     assert all(level != "ERROR" for level, _ in records)
 
 
