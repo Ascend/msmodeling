@@ -14,6 +14,8 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
+import inspect
+
 import torch
 
 from ..custom_model_registry import (
@@ -118,6 +120,110 @@ def _patch_hf_config_for_kimi_k25(config):
             patched = True
 
     return patched
+
+
+def _split_text_forward_kwargs(kwargs):
+    """Split TensorCast extras from the remaining kwargs of the remote CausalLM forward."""
+    from tensor_cast.transformers.model import _EXTRA_TC_KWARGS_KEYS
+
+    tc_extra = {k: kwargs[k] for k in _EXTRA_TC_KWARGS_KEYS if k in kwargs and kwargs[k] is not None}
+    hf_kwargs = {k: v for k, v in kwargs.items() if k not in _EXTRA_TC_KWARGS_KEYS}
+    return tc_extra, hf_kwargs
+
+
+def _accepted_forward_kwargs(func, kwargs):
+    """Keep kwargs accepted by ``func`` rather than relying on a fixed whitelist."""
+    try:
+        parameters = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters):
+        return dict(kwargs)
+    accepted = {
+        param.name
+        for param in parameters
+        if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {k: v for k, v in kwargs.items() if k in accepted}
+
+
+def _call_text_body(self, original_forward, args, kwargs):
+    """Call the transformer body with the original CausalLM forward semantics.
+
+    Positional and keyword arguments are bound against the remote forward
+    signature so positional calls, parameter defaults (notably
+    ``use_cache=None`` letting the body fall back to ``config.use_cache``),
+    and extra parameters accepted by a newer remote signature are preserved,
+    while parameters handled only by the CausalLM wrapper (such as
+    ``labels``) are dropped before reaching the body.
+    """
+    try:
+        signature = inspect.signature(original_forward)
+    except (TypeError, ValueError):
+        body = getattr(self.model, "forward", self.model)
+        return self.model(*args, **_accepted_forward_kwargs(body, kwargs))
+
+    bound = signature.bind_partial(self, *args, **kwargs)
+    bound.apply_defaults()
+    arguments = dict(bound.arguments)
+    arguments.pop("self", None)
+    # ``labels`` is consumed by the CausalLM wrapper to build the loss and is
+    # never forwarded to the transformer body by the original forward.
+    arguments.pop("labels", None)
+
+    var_positional = ()
+    for name, param in signature.parameters.items():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            var_positional = tuple(arguments.pop(name, ()))
+        elif param.kind is inspect.Parameter.VAR_KEYWORD:
+            arguments.update(arguments.pop(name, {}))
+
+    body = getattr(self.model, "forward", self.model)
+    body_kwargs = _accepted_forward_kwargs(body, arguments)
+    return self.model(*var_positional, **body_kwargs)
+
+
+def _inject_tc_kwargs_into_text_layers(model, tc_extra, logger=None):
+    """Store the TensorCast extras on every decoder attention so Patch 10 picks them up."""
+    try:
+        for layer in model.layers:
+            self_attn = getattr(layer, "self_attn", None)
+            if self_attn is not None:
+                self_attn._extra_forward_kwargs = tc_extra
+    except AttributeError as e:
+        if logger is not None:
+            logger.warning(
+                "Failed to inject TC kwargs into text decoder layers: %s. "
+                "This may affect tensor casting for Kimi K2.5 pipeline-parallel text stages.",
+                e,
+            )
+
+
+def _install_text_forward_kwargs_patch(text_cls, logger):
+    """Patch the remote CausalLM forward for the pipeline-parallel text stage.
+
+    Under PP, the VL wrapper is narrowed to ``CausalLmWrapper(language_model)``
+    and the CausalLM is called directly, so Patch 4's VL kwargs filter never
+    runs.  When TensorCast extras are present: inject them into the decoder
+    attention side-channel, then call the transformer body instead of the
+    original forward so the inner lm_head is bypassed (CausalLmWrapper owns
+    the single lm_head).  Without extras, only TensorCast-only keys are
+    stripped; all other kwargs accepted by the remote forward pass through
+    unchanged on both PP and non-PP (VL) paths.
+    """
+    if not hasattr(text_cls, "_original_text_forward"):
+        text_cls._original_text_forward = text_cls.forward
+
+    def patched_text_forward(self, *args, **kwargs):
+        tc_extra, hf_kwargs = _split_text_forward_kwargs(kwargs)
+        if tc_extra:
+            _inject_tc_kwargs_into_text_layers(self.model, tc_extra, logger)
+            return _call_text_body(self, text_cls._original_text_forward, args, hf_kwargs)
+        filtered_kwargs = _accepted_forward_kwargs(text_cls._original_text_forward, hf_kwargs)
+        return text_cls._original_text_forward(self, *args, **filtered_kwargs)
+
+    text_cls.forward = patched_text_forward
+    text_cls._patched_for_kimi_k25 = True
 
 
 def _patch_model_classes_for_kimi_k25(config, model_id):
@@ -280,6 +386,24 @@ def _patch_model_classes_for_kimi_k25(config, model_id):
             return vl_cls._original_vl_forward(self, *args, **hf_kwargs)
 
         vl_cls.forward = patched_vl_forward
+
+        # ----------------------------------------------------------------
+        # Patch 4b: Filter DeepseekV3ForCausalLM.forward kwargs (PP text stage)
+        # ----------------------------------------------------------------
+        # WHY:   Under pipeline parallelism the VL wrapper is narrowed to
+        #        CausalLmWrapper(language_model), so the remote CausalLM is
+        #        called directly and Patch 4 never filters the TensorCast
+        #        extra kwargs (attention_meta, ...).  Its forward signature has
+        #        no **kwargs, so the extra keys raise TypeError.
+        # WITHOUT: TypeError: unexpected keyword argument 'attention_meta'.
+        try:
+            text_cls = _dynamic_class("modeling_deepseek", "DeepseekV3ForCausalLM")
+        except _DynamicPackageError as e:
+            logger.warning("Skipping Kimi K2.5 PP text-forward kwargs patch: %s", e)
+            text_cls = None
+        if text_cls is not None:
+            _install_text_forward_kwargs_patch(text_cls, logger)
+            patched = True
 
         # ----------------------------------------------------------------
         # Patch 5: _merge_input_ids_with_image_features (meta device)

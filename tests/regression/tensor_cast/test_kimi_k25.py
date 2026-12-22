@@ -1123,5 +1123,240 @@ class TestKimiK25Patches(unittest.TestCase):
             mock_model._replace_module.assert_called_once_with("mtp.lm_head", mock_cpl_instance)
 
 
+class _FakeTextAttention:
+    def __init__(self):
+        self._extra_forward_kwargs = None
+
+
+class _FakeTextLayer:
+    def __init__(self):
+        self.self_attn = _FakeTextAttention()
+
+
+class _FakeTextBody:
+    def __init__(self):
+        self.layers = [_FakeTextLayer()]
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return ("body-hidden",)
+
+
+class TestKimiK25PipelineTextForward(unittest.TestCase):
+    """Kimi K2.5 PP: filter TensorCast extra kwargs and bypass the inner lm_head."""
+
+    def _patched_class(self):
+        from tensor_cast.transformers.builtin_model.kimi_k25 import _install_text_forward_kwargs_patch
+
+        class FakeCausalLM:
+            def __init__(self):
+                self.model = _FakeTextBody()
+                self.original_calls = []
+
+            def forward(
+                self,
+                input_ids=None,
+                attention_mask=None,
+                position_ids=None,
+                past_key_values=None,
+                inputs_embeds=None,
+                labels=None,
+                use_cache=None,
+                output_attentions=None,
+                output_hidden_states=None,
+                return_dict=None,
+            ):
+                self.original_calls.append(
+                    (
+                        input_ids,
+                        attention_mask,
+                        position_ids,
+                        past_key_values,
+                        inputs_embeds,
+                        labels,
+                        use_cache,
+                        output_attentions,
+                        output_hidden_states,
+                        return_dict,
+                    )
+                )
+                return ("original-output",)
+
+        _install_text_forward_kwargs_patch(FakeCausalLM, logger=None)
+        return FakeCausalLM
+
+    def test_extra_kwargs_are_injected_and_body_is_called_directly(self):
+        obj = self._patched_class()()
+        result = obj.forward(input_ids="ids", position_ids="pos", attention_meta="meta", sampling_metadata=None)
+        self.assertEqual(result, ("body-hidden",))
+        self.assertEqual(obj.original_calls, [])
+        self.assertEqual(obj.model.layers[0].self_attn._extra_forward_kwargs, {"attention_meta": "meta"})
+        body_kwargs = obj.model.calls[-1]
+        self.assertEqual(body_kwargs["input_ids"], "ids")
+        self.assertEqual(body_kwargs["position_ids"], "pos")
+        self.assertNotIn("attention_meta", body_kwargs)
+        self.assertNotIn("sampling_metadata", body_kwargs)
+
+    def test_no_extra_kwargs_filters_unknown_keys_and_calls_original(self):
+        obj = self._patched_class()()
+        result = obj.forward(input_ids="ids", sampling_metadata=None)
+        self.assertEqual(result, ("original-output",))
+        self.assertEqual(obj.model.calls, [])
+        original_call = obj.original_calls[-1]
+        self.assertEqual(original_call[0], "ids")
+        self.assertEqual(original_call[1:], (None,) * 9)
+
+    def test_use_cache_default_inherits_remote_forward_semantics(self):
+        """Omitted use_cache must stay None so the body falls back to config.use_cache."""
+        obj = self._patched_class()()
+        obj.forward(input_ids="ids", attention_meta="meta")
+        self.assertIsNone(obj.model.calls[-1]["use_cache"])
+
+        obj.forward(input_ids="ids", use_cache=False, attention_meta="meta")
+        self.assertIs(obj.model.calls[-1]["use_cache"], False)
+
+        obj.forward(input_ids="ids", use_cache=True, attention_meta="meta")
+        self.assertIs(obj.model.calls[-1]["use_cache"], True)
+
+    def test_positional_args_are_forwarded_to_body(self):
+        obj = self._patched_class()()
+        result = obj.forward("ids", "mask", attention_meta="meta")
+        self.assertEqual(result, ("body-hidden",))
+        body_kwargs = obj.model.calls[-1]
+        self.assertEqual(body_kwargs["input_ids"], "ids")
+        self.assertEqual(body_kwargs["attention_mask"], "mask")
+        self.assertNotIn("attention_meta", body_kwargs)
+
+    def test_positional_labels_are_not_passed_to_body(self):
+        obj = self._patched_class()()
+        obj.forward("ids", "mask", "pos", "past", "emb", "labels", True, attention_meta="meta")
+        body_kwargs = obj.model.calls[-1]
+        self.assertEqual(body_kwargs["input_ids"], "ids")
+        self.assertEqual(body_kwargs["attention_mask"], "mask")
+        self.assertEqual(body_kwargs["position_ids"], "pos")
+        self.assertEqual(body_kwargs["past_key_values"], "past")
+        self.assertEqual(body_kwargs["inputs_embeds"], "emb")
+        self.assertIs(body_kwargs["use_cache"], True)
+        self.assertNotIn("labels", body_kwargs)
+
+    def test_non_tc_branch_preserves_accepted_non_whitelist_kwargs(self):
+        from tensor_cast.transformers.builtin_model.kimi_k25 import _install_text_forward_kwargs_patch
+
+        class FutureCausalLM:
+            def __init__(self):
+                self.model = _FakeTextBody()
+                self.calls = []
+
+            def forward(
+                self,
+                input_ids=None,
+                cache_position=None,
+                logits_to_keep=None,
+                output_router_logits=None,
+            ):
+                self.calls.append(
+                    {
+                        "input_ids": input_ids,
+                        "cache_position": cache_position,
+                        "logits_to_keep": logits_to_keep,
+                        "output_router_logits": output_router_logits,
+                    }
+                )
+                return ("original-output",)
+
+        _install_text_forward_kwargs_patch(FutureCausalLM, logger=None)
+        obj = FutureCausalLM()
+        result = obj.forward(
+            "ids",
+            cache_position="positions",
+            logits_to_keep=1,
+            output_router_logits=True,
+            sampling_metadata=None,
+        )
+        self.assertEqual(result, ("original-output",))
+        self.assertEqual(
+            obj.calls[-1],
+            {
+                "input_ids": "ids",
+                "cache_position": "positions",
+                "logits_to_keep": 1,
+                "output_router_logits": True,
+            },
+        )
+
+    def test_generic_signature_preserves_varargs_and_varkwargs(self):
+        from tensor_cast.transformers.builtin_model.kimi_k25 import _install_text_forward_kwargs_patch
+
+        class _VarArgsBody:
+            def __init__(self):
+                self.layers = [_FakeTextLayer()]
+                self.calls = []
+
+            def __call__(self, *args, **kwargs):
+                self.calls.append((args, kwargs))
+                return ("body-hidden",)
+
+        class LegacyCausalLM:
+            def __init__(self):
+                self.model = _VarArgsBody()
+                self.original_calls = []
+
+            def forward(self, *args, **kwargs):
+                self.original_calls.append((args, kwargs))
+                return ("original-output",)
+
+        _install_text_forward_kwargs_patch(LegacyCausalLM, logger=None)
+        obj = LegacyCausalLM()
+        result = obj.forward("ids", attention_meta="meta", extra_kwarg="x")
+        self.assertEqual(result, ("body-hidden",))
+        args, kwargs = obj.model.calls[-1]
+        self.assertEqual(args, ("ids",))
+        self.assertEqual(kwargs, {"extra_kwarg": "x"})
+
+    def test_uninspectable_forward_falls_back_to_passthrough(self):
+        from unittest.mock import patch
+
+        import tensor_cast.transformers.builtin_model.kimi_k25 as _km
+
+        obj = self._patched_class()()
+        with patch.object(_km.inspect, "signature", side_effect=ValueError("no signature")):
+            result = obj.forward(input_ids="ids", attention_meta="meta", extra_kwarg="x")
+        self.assertEqual(result, ("body-hidden",))
+        body_kwargs = obj.model.calls[-1]
+        self.assertEqual(body_kwargs, {"input_ids": "ids", "extra_kwarg": "x"})
+
+    def test_inject_failure_logs_warning(self):
+        from unittest.mock import MagicMock
+
+        from tensor_cast.transformers.builtin_model.kimi_k25 import _inject_tc_kwargs_into_text_layers
+
+        logger = MagicMock()
+        _inject_tc_kwargs_into_text_layers(object(), {"attention_meta": "meta"}, logger)
+        logger.warning.assert_called_once()
+
+
+@pytest.mark.nightly
+class TestKimiK25PipelineParallel(unittest.TestCase):
+    def test_pp2_text_generation_completes(self):
+        from tests.helpers.model_assets import vendored_model_config_path
+
+        model_dir = vendored_model_config_path("moonshotai/Kimi-K2.5")
+        user_input = UserInputConfig(
+            device="TEST_DEVICE",
+            model_id=str(model_dir),
+            num_queries=1,
+            query_len=16,
+            world_size=2,
+            tp_size=1,
+            pp_size=2,
+        )
+        result = ModelRunner(user_input).run_inference(generate_inputs_func=generate_inputs)
+        exec_time = result.execution_time_s
+        if isinstance(exec_time, dict):
+            exec_time = next(iter(exec_time.values()))
+        self.assertGreater(exec_time, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
