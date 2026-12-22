@@ -31,15 +31,25 @@ embedding (PLE + trigram hashing) and a 512-expert MoE. Patch surface:
 
 The official DecoderLayer/TextModel forward (hyper-connection mixing, PLE
 injection, layer_type dispatch, mask mapping) is already structure-correct
-and kwargs-transparent, so it runs unpatched. transformers 5.16.1 ships no
+and kwargs-transparent, so it runs unpatched. Under TP>1 with an EP MoE that
+consumes a DP token shard, ``Qwen4ExpTextDecoderLayer.forward`` is rerouted to
+a sequence-parallel data flow: the residual stream stays token-sharded over
+TP (matching the measured Ascend kernels) while only the attention branch
+runs at full length. ``Qwen4ExpSequenceParallelBoundary`` scatters the stream
+bundle where it enters the layer stack and gathers it where it leaves, so
+every decoder layer is local-shard-in / local-shard-out and stays compatible
+with the region-reuse wrappers. transformers 5.16.1 ships no
 MTP classes for qwen4_exp (``_keys_to_ignore_on_load_unexpected=[r"^mtp.*"]``),
 so this profile registers no ``mtp_block_module_name``.
 """
+
+import logging
 
 import torch
 import torch.nn.functional as F
 
 from ...layers.qwen4_exp_attention import Qwen4ExpQSAAttentionWrapper
+from ...layers.utils import ModelWrapperBase
 from ...model_config import MoEFieldNames
 from ...utils import exact_division
 from ..custom_model_registry import (
@@ -51,6 +61,12 @@ from ..utils import has_previous_linear_attention_state, is_recurrent_linear_att
 
 QWEN4_EXP_DECODER_LAYER_NAME = "Qwen4ExpTextDecoderLayer"
 QWEN4_EXP_VISUAL_CONFIG = resolve_visual_config({})
+
+# Stock ``Qwen4ExpTextDecoderLayer.forward``, kept once the class-level patch
+# below redirects it (layers outside the sequence-parallel setup fall back to it).
+_QWEN4_EXP_DECODER_LAYER_ORIGINAL_FORWARD = None
+
+logger = logging.getLogger(__name__)
 
 
 def _set_qwen4_exp_linear_attn_tp_size(model):
@@ -124,8 +140,24 @@ def _patched_linear_attn_forward(
     core_batch_size = batch_size
     core_seq_len = seq_len
     if flatten_decode_batch:
-        core_batch_size = batch_size * seq_len
-        core_seq_len = 1
+        # The recurrent kernel keeps one state row per request and iterates its
+        # MTP tokens in place, so state I/O must be charged on the per-request
+        # [num_requests, query_len] layout instead of one row per flattened
+        # token.  Fall back to the flat single-token batch when the metadata
+        # cannot recover the request layout (e.g. mixed query lengths or a
+        # sequence-parallel gather that re-packed the tokens).
+        decode_query_lens = getattr(cache_position, "tensor_cast_query_lens", None)
+        if (
+            decode_query_lens
+            and len(set(decode_query_lens)) == 1
+            and decode_query_lens[0] > 1
+            and batch_size * seq_len == len(decode_query_lens) * decode_query_lens[0]
+        ):
+            core_batch_size = len(decode_query_lens)
+            core_seq_len = decode_query_lens[0]
+        else:
+            core_batch_size = batch_size * seq_len
+            core_seq_len = 1
         mixed_qkv = mixed_qkv.reshape(core_batch_size, core_seq_len, -1)
         z = z.reshape(core_batch_size, core_seq_len, local_num_v_heads, self.head_v_dim)
         b = b.reshape(core_batch_size, core_seq_len, -1)
@@ -369,9 +401,241 @@ def _patch_qwen4_exp_qsa_attention(model, text_config):
     return patched_count
 
 
+def _sp_pad_tokens(tensor: torch.Tensor, padding: int) -> torch.Tensor:
+    """Zero-pad the token axis (dim=1) so it divides the sequence-parallel group size."""
+    if padding > 0:
+        tensor = torch.cat([tensor, tensor.new_zeros((*tensor.shape[:1], padding, *tensor.shape[2:]))], dim=1)
+    return tensor
+
+
+def _sp_slice_tokens(sp_group, tensor, padding: int):
+    """Slice a full-token ``[batch, tokens, ...]`` tensor down to the local sequence-parallel shard."""
+    if tensor is None:
+        return None
+    return sp_group.slice(_sp_pad_tokens(tensor, padding), dim=1)
+
+
+def _configure_qwen4_exp_sp_layer(layer, sp_group) -> bool:
+    """Switch one decoder layer to the sequence-parallel data flow (idempotent).
+
+    Returns False, leaving the layer untouched, when its sharded modules do
+    not match the expected layout.
+    """
+    from ...layers.moe_layer import ParallelMoELayer
+    from ...layers.parallel_linear import RowParallelLinear
+
+    # GDN exposes ``out_proj`` directly, QSA is wrapped and holds ``o_proj`` on its inner module.
+    if layer.layer_type == "linear_attention":
+        proj, proj_name = layer.linear_attn, "out_proj"
+    else:
+        proj, proj_name = layer.self_attn, "o_proj"
+    while hasattr(proj, "_inner"):
+        proj = proj._inner
+    out_proj = getattr(proj, proj_name)
+    if not isinstance(out_proj, RowParallelLinear) or out_proj.tp_size != sp_group.world_size:
+        logger.warning(
+            "qwen4_exp: layer %s has no TP-row-parallel attention output projection; keeping the all-reduce data flow.",
+            getattr(layer, "layer_idx", "?"),
+        )
+        return False
+    moe = layer.mlp
+    if not isinstance(moe, ParallelMoELayer) or not moe.transform_dp_group:
+        logger.warning(
+            "qwen4_exp: layer %s has no MoE DP/TP token transform; keeping the all-reduce data flow.",
+            getattr(layer, "layer_idx", "?"),
+        )
+        return False
+    # Row-parallel projection now yields partial sums; the reduce-scatter in
+    # the decoder-layer forward completes them on the local token shard.
+    out_proj.reduce_output = False
+    # The MoE already receives the local token shard, so its DP/TP
+    # token-axis transform (slice on entry, all-gather on exit) is skipped.
+    moe.sequence_parallel_input = True
+    layer.tensor_cast_sp_configured = True
+    return True
+
+
+def _sp_decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings,
+    attention_mask=None,
+    conv_mask=None,
+    past_key_values=None,
+    ple_input_ids=None,
+    **kwargs,
+):
+    """Decoder-layer forward over a sequence-parallel residual stream.
+
+    The layer receives and returns the token-sharded residual stream
+    (hyper-connection bundle, PLE and both gated residuals). Only the
+    attention input is all-gathered to full length; its row-parallel output
+    projection returns partial sums, which are reduce-scattered back to the
+    local shard instead of being all-reduced. Keyword names follow the stock
+    forward (``past_key_values`` / ``cache_params``) since the HF text model
+    passes the cache under that name.
+    """
+    sp_group = self.tensor_cast_sp_group
+    full_tokens = position_embeddings[0].shape[-2]
+    padding = (-full_tokens) % sp_group.world_size
+
+    if self.ple is not None:
+        # PLE adds onto the sharded residual stream, so its token-aligned
+        # inputs (token ids and padding mask) carry the same shard.
+        hidden_states = hidden_states + self.ple(
+            hidden_states,
+            _sp_slice_tokens(sp_group, ple_input_ids, padding),
+            past_key_values,
+            conv_mask=_sp_slice_tokens(sp_group, conv_mask, padding),
+        )
+
+    hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+    hidden_states = sp_group.all_gather(hidden_states, dim=1)[:, :full_tokens]
+    if self.layer_type == "linear_attention":
+        hidden_states = self.linear_attn(
+            hidden_states, cache_params=past_key_values, attention_mask=conv_mask, **kwargs
+        )
+    else:
+        hidden_states, _ = self.self_attn(
+            hidden_states,
+            position_embeddings,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            **kwargs,
+        )
+    hidden_states = sp_group.reduce_scatter(_sp_pad_tokens(hidden_states, padding), dim=1)
+
+    injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+    hidden_states = hyper_input + injection.flatten(-2)
+
+    hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+    hidden_states = self.mlp(hidden_states)
+
+    injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+    hidden_states = hyper_input + injection.flatten(-2)
+    return hidden_states
+
+
+def _qwen4_exp_decoder_layer_forward(self, *args, **kwargs):
+    sp_group = getattr(self, "tensor_cast_sp_group", None)
+    if sp_group is not None and not getattr(self, "tensor_cast_sp_configured", False):
+        # Sharding has run by the first forward, so the wrapped projections
+        # are known here; fall back to the stock flow if the layout differs.
+        if not _configure_qwen4_exp_sp_layer(self, sp_group):
+            self.tensor_cast_sp_group = sp_group = None
+    if sp_group is None:
+        return _QWEN4_EXP_DECODER_LAYER_ORIGINAL_FORWARD(self, *args, **kwargs)
+    return _sp_decoder_layer_forward(self, *args, **kwargs)
+
+
+def _patch_qwen4_exp_decoder_layer_forward(decoder_layer_cls):
+    """Route ``Qwen4ExpTextDecoderLayer.forward`` through the TensorCast dispatcher (idempotent)."""
+    global _QWEN4_EXP_DECODER_LAYER_ORIGINAL_FORWARD
+    if _QWEN4_EXP_DECODER_LAYER_ORIGINAL_FORWARD is not None:
+        return
+    _QWEN4_EXP_DECODER_LAYER_ORIGINAL_FORWARD = decoder_layer_cls.forward
+    decoder_layer_cls.forward = _qwen4_exp_decoder_layer_forward
+
+
+class Qwen4ExpSequenceParallelBoundary(ModelWrapperBase):
+    """Scatter/gather the stream bundle where it crosses a layer-stack boundary.
+
+    ``scatter_input`` slices the full-token ``[batch, tokens, hc_count * hidden]``
+    bundle down to the local sequence-parallel shard before the first decoder
+    layer; ``gather_output`` re-assembles the bundle after the last one. Both
+    sit outside the decoder layers, so every layer (including the layers
+    replayed by the region-reuse wrappers) is local-shard-in / local-shard-out.
+    """
+
+    def __init__(self, layer, sp_group, scatter_input: bool, gather_output: bool):
+        super().__init__(layer)
+        self.sp_group = sp_group
+        self.scatter_input = scatter_input
+        self.gather_output = gather_output
+
+    def forward(self, hidden_states, *args, **kwargs):
+        if self.scatter_input:
+            padding = (-hidden_states.shape[1]) % self.sp_group.world_size
+            hidden_states = _sp_slice_tokens(self.sp_group, hidden_states, padding)
+        output = self._inner(hidden_states, *args, **kwargs)
+        if not self.gather_output:
+            return output
+        full_tokens = kwargs.get("position_embeddings", args[0] if args else None)[0].shape[-2]
+        if isinstance(output, tuple):
+            return tuple(self._gather(tensor, full_tokens) for tensor in output)
+        return self._gather(output, full_tokens)
+
+    def _gather(self, tensor, full_tokens: int):
+        if isinstance(tensor, torch.Tensor):
+            return self.sp_group.all_gather(tensor, dim=1)[:, :full_tokens]
+        return tensor
+
+
+def _enable_qwen4_exp_sequence_parallel(model) -> int:
+    """Switch the decoder layers to the sequence-parallel residual stream.
+
+    Returns the number of switched decoder layers (0 when the parallel layout
+    keeps the stock all-reduce flow). The measured Ascend deployment token-shards the
+    residual stream over TP when the MoE consumes a DP token shard
+    (EP with DP != EP), i.e. exactly the layouts where ``ParallelMoELayer``
+    applies its DP/TP token transform.
+    """
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextModel
+
+    groups = model.parallel_group_manager
+    model_config = getattr(model, "model_config", None)
+    parallel_config = getattr(model_config, "parallel_config", None)
+    moe_config = getattr(model_config, "moe_config", None)
+
+    def world_size(name):
+        return getattr(getattr(groups, name, None), "world_size", 1)
+
+    supported = (
+        parallel_config is not None
+        and moe_config is not None
+        and world_size("tp_group") > 1
+        # The attention output projections must be row-parallel over the whole TP group.
+        and world_size("o_proj_tp_group") == world_size("tp_group")
+        # PCP, DCP and PP own their own token-axis collectives.
+        and world_size("pcp_group") <= 1
+        and world_size("dcp_group") <= 1
+        and getattr(parallel_config, "pipeline_parallel_size", 1) <= 1
+        # Same condition as ``ParallelMoELayer.transform_dp_group``.
+        and parallel_config.has_ep()
+        and world_size("dp_group") != world_size("ep_group")
+        and getattr(parallel_config, "shared_expert_tp_size", 1) <= 1
+        and not moe_config.gate_returns_raw_logits
+    )
+    if not supported:
+        return 0
+
+    from ...layers.mtp import Qwen4ExpMultiTokenPredictorLayer
+
+    text_model = next((m for m in model._inner.modules() if isinstance(m, Qwen4ExpTextModel)), None)
+    if text_model is None or len(text_model.layers) == 0:
+        return 0
+    sp_group = groups.tp_group
+
+    boundary = Qwen4ExpSequenceParallelBoundary
+    marked = 0
+    for module in model._inner.modules():
+        if type(module).__name__ == QWEN4_EXP_DECODER_LAYER_NAME:
+            module.tensor_cast_sp_group = sp_group
+            marked += 1
+        elif isinstance(module, Qwen4ExpMultiTokenPredictorLayer):
+            # An MTP block is a one-layer stack of its own: scatter before and gather after it.
+            module.mtp_block = boundary(module.mtp_block, sp_group, scatter_input=True, gather_output=True)
+    # The bundle is scattered where it enters the main layer stack and gathered
+    # where it leaves it, i.e. ahead of the final hyper-connection mixer.
+    text_model.layers[-1] = boundary(text_model.layers[-1], sp_group, scatter_input=False, gather_output=True)
+    text_model.layers[0] = boundary(text_model.layers[0], sp_group, scatter_input=True, gather_output=False)
+    return marked
+
+
 def patch_method_for_qwen4_exp(model):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import (
         Qwen4ExpModel,
+        Qwen4ExpTextDecoderLayer,
         Qwen4ExpTextGatedDeltaNet,
         Qwen4ExpTextGatedResidual,
         Qwen4ExpTextModel,
@@ -396,6 +660,7 @@ def patch_method_for_qwen4_exp(model):
     # - reverse_embedding meta-safe fallback
     # - HC mixer / N-gram hash / PLE fused kernels (qwen4_* meta ops)
     # - VL placeholder-mask relaxation for meta execution
+    # - sequence-parallel residual stream (TP>1 + EP with DP!=EP only)
     Qwen4ExpTextGatedDeltaNet.forward = _patched_linear_attn_forward
     Qwen4ExpTextModel.reverse_embedding = _patched_reverse_embedding
     Qwen4ExpModel.get_placeholder_mask = _patched_get_placeholder_mask
@@ -404,6 +669,14 @@ def patch_method_for_qwen4_exp(model):
     Qwen4ExpTextPLELayer.forward = _patched_ple_forward
     patched_count = _patch_qwen4_exp_qsa_attention(model, model.text_config)
     _set_qwen4_exp_linear_attn_tp_size(model)
+    _patch_qwen4_exp_decoder_layer_forward(Qwen4ExpTextDecoderLayer)
+    sp_layer_count = _enable_qwen4_exp_sequence_parallel(model)
+    if sp_layer_count > 0:
+        logger.info(
+            "qwen4_exp: sequence-parallel residual stream enabled on %d decoder layers (TP=%d)",
+            sp_layer_count,
+            model.parallel_group_manager.tp_group.world_size,
+        )
     return patched_count
 
 
