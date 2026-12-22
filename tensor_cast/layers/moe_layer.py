@@ -63,6 +63,15 @@ def _warn_quantized_dispatch_ignores_allgather_threshold(threshold: int, world_s
         _quantized_allgather_threshold_warned = True
 
 
+def is_3d_tensor_experts(experts: torch.nn.Module | None, expected_num_experts: int) -> bool:
+    """Whether an expert container packs the expert axis into weight tensors."""
+    return (
+        isinstance(experts, torch.nn.Module)
+        and not isinstance(experts, torch.nn.ModuleList)
+        and any(weight.ndim == 3 and weight.shape[0] == expected_num_experts for weight in experts.parameters())
+    )
+
+
 def assign_experts(num_experts, world_size, rank):
     num_experts_per_device = num_experts // world_size
     num_experts_rest = num_experts % world_size

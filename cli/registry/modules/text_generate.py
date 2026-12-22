@@ -116,6 +116,16 @@ FUSION_PLUGIN = Param(
 )
 
 # Quantization Options (shared: QUANTIZE_LINEAR_ACTION, QUANTIZE_NON_EXPERT_LINEAR_ACTION, QUANTIZE_ATTENTION_ACTION, MXFP4_GROUP_SIZE + LMHEAD)
+QUANTIZE_CONFIG = Param(
+    name="quantize-config",
+    data_type="string",
+    default=None,
+    group="Quantization Options",
+    cli_dest="quantization_config",
+    cli_metavar="PATH",
+    cli_help="JSON weight overrides or a full quantization description; overrides the CLI quantization defaults.",
+)
+
 QUANTIZE_LMHEAD = Param(
     name="quantize-lmhead",
     data_type="boolean",
@@ -484,6 +494,7 @@ SPEC = ModuleSpec(
         S.COMPILATION_CONFIG,
         FUSION_PLUGIN,
         # Quantization Options
+        QUANTIZE_CONFIG,
         S.QUANTIZE_LINEAR_ACTION,
         S.QUANTIZE_NON_EXPERT_LINEAR_ACTION,
         QUANTIZE_LMHEAD,

@@ -358,6 +358,7 @@ class ConfigResolver:
         user = self.user_input
         if (
             self.hf_config.model_type != "deepseek_v4"
+            or user.quantization_overrides
             or "profiling" not in user.performance_model
             or not user.profiling_database
             or self.model_config.dtype != torch.bfloat16

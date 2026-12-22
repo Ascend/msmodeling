@@ -54,6 +54,7 @@ _UNQUANTIZED_LINEAR_PATTERNS = (r"re:.*self_attn(?:\._inner)?\.o_proj$",)
 
 def resolve_deepseek_v4_quant_config(quant_config):
     """Keep DeepSeek-V4 ``wo_b`` aligned with the deployed BF16 module policy."""
+    quant_config.required_linear_exclusions.extend(_UNQUANTIZED_LINEAR_PATTERNS)
     excluded = quant_config.modules_to_not_convert
     for pattern in _UNQUANTIZED_LINEAR_PATTERNS:
         if pattern not in excluded:

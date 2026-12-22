@@ -43,6 +43,18 @@ _MINIMAX_M3_DECODER_LAYER_NAME = "MiniMaxM3VLDecoderLayer"
 _MINIMAX_M3_LANGUAGE_MODULE_PATH = "language_model"
 
 
+def _forward_m3_mlp(mlp, hidden_states: torch.Tensor) -> torch.Tensor:
+    gate = mlp.gate_proj(hidden_states)
+    up = mlp.up_proj(hidden_states)
+    down_proj = mlp.down_proj
+    if isinstance(down_proj, TensorCastQuantLinear) and down_proj.dynamic_quant_dtype == torch.int8:
+        hidden_states, activation_scale = torch.ops.tensor_cast.m3_swiglu_quant(
+            gate, up, mlp.swiglu_alpha, mlp.swiglu_limit, mlp.group_size
+        )
+        return down_proj(hidden_states, external_activation_scale=activation_scale)
+    return down_proj(torch.ops.tensor_cast.m3_swiglu(gate, up, mlp.swiglu_alpha, mlp.swiglu_limit))
+
+
 class MiniMaxM3MoeExpertMLP(torch.nn.Module):
     """Per-expert MLP for routed experts in MoE layers (layer 3-59).
 
@@ -55,8 +67,8 @@ class MiniMaxM3MoeExpertMLP(torch.nn.Module):
     Registered through ``ModelProfile.custom_expert_module_type`` as the
     MiniMax-M3-specific expert adapter.
 
-    When ``down_proj`` is quantized, ``m3_swiglu_quant`` produces the int8
-    activation and scale for the quantized down projection.
+    For an int8 down-projection input, ``m3_swiglu_quant`` supplies the
+    activation and scale together.
     """
 
     def __init__(
@@ -85,19 +97,7 @@ class MiniMaxM3MoeExpertMLP(torch.nn.Module):
             self.down_proj.weight.copy_(original_experts_module.down_proj.data[expert_idx])
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate = self.gate_proj(hidden_states)
-        up = self.up_proj(hidden_states)
-        if isinstance(self.down_proj, TensorCastQuantLinear):
-            hidden_states, activation_scale = torch.ops.tensor_cast.m3_swiglu_quant(
-                gate,
-                up,
-                self.swiglu_alpha,
-                self.swiglu_limit,
-                self.group_size,
-            )
-            return self.down_proj(hidden_states, external_activation_scale=activation_scale)
-        hidden_states = torch.ops.tensor_cast.m3_swiglu(gate, up, self.swiglu_alpha, self.swiglu_limit)
-        return self.down_proj(hidden_states)
+        return _forward_m3_mlp(self, hidden_states)
 
 
 class MiniMaxM3DenseMLPWrapper(torch.nn.Module):
@@ -135,19 +135,7 @@ class MiniMaxM3DenseMLPWrapper(torch.nn.Module):
             self.up_proj.weight.copy_(up_weight)
 
     def forward(self, hidden_states):
-        gate = self.gate_proj(hidden_states)
-        up = self.up_proj(hidden_states)
-        if isinstance(self.down_proj, TensorCastQuantLinear):
-            hidden_states, activation_scale = torch.ops.tensor_cast.m3_swiglu_quant(
-                gate,
-                up,
-                self.swiglu_alpha,
-                self.swiglu_limit,
-                self.group_size,
-            )
-            return self.down_proj(hidden_states, external_activation_scale=activation_scale)
-        hidden_states = torch.ops.tensor_cast.m3_swiglu(gate, up, self.swiglu_alpha, self.swiglu_limit)
-        return self.down_proj(hidden_states)
+        return _forward_m3_mlp(self, hidden_states)
 
 
 def route_minimax_m3_gate(

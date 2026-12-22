@@ -345,20 +345,18 @@ class ModelRunner:
         the replay path uses exactly the same analytic/profiling setup as
         ``ModelRunner``'s direct path.
         """
-        require_linear_quant_mma(
-            device_profile,
-            getattr(user_input, "quantize_linear_action", ""),
-            getattr(user_input, "quantize_non_expert_linear_action", ""),
-        )
         # NOTE (issue #700 review): the K3 fused-kernel mode is deliberately
         # NOT written here. The factory only builds estimators. Each runner
         # pins its own mode on the model's latent-MoE instances at build
         # time (see ``ModelRunner.__init__``), so concurrent runners cannot
         # overwrite each other's mode.
-        if any(
-            str(getattr(user_input, name, "")) == "HIF8"
-            for name in ("quantize_linear_action", "quantize_non_expert_linear_action")
-        ):
+        linear_actions = {
+            getattr(user_input, "quantize_linear_action", ""),
+            getattr(user_input, "quantize_non_expert_linear_action", ""),
+            *getattr(user_input, "quantization_overrides", {}).values(),
+        }
+        require_linear_quant_mma(device_profile, *linear_actions)
+        if "HIF8" in linear_actions:
             from ..device import require_hif8_support
 
             require_hif8_support(device_profile)

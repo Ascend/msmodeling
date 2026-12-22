@@ -109,6 +109,7 @@ def create_runner(user_input, *, enabled=True, incompatible_reason=''):
 
     if (
         enabled
+        and not getattr(user_input, 'quantization_overrides', None)
         and not incompatible_reason
         and user_input.do_compile
         and user_input.pp_size == 1
@@ -140,6 +141,9 @@ def wrap_registered_runner(runner, *, enabled=True, incompatible_reason=''):
         return runner
 
     user = runner.user_input
+    if getattr(user, 'quantization_overrides', None):
+        log_template_route(runner, None, 'FALLBACK', reason='quantization_json')
+        return runner
     defaults = {field.name: field.default for field in fields(UserInputConfig)}
     # These graph modifiers are absent from capture's template identity.
     # Compare official defaults rather than silently serving another graph.

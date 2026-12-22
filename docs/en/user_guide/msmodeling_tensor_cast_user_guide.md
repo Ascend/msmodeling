@@ -70,6 +70,26 @@ python -m cli.inference.text_generate Qwen/Qwen3-32B --num-queries 10 --query-le
 
 For MoE models, you can use `--quantize-non-expert-linear-action` to specify an independent quantization scheme for attention projections, dense MLPs, and shared experts. Routed experts still use `--quantize-linear-action`.
 
+#### Configure per-weight quantization with JSON
+
+Save the Linear weights you want to override in `quant.json`. Use exact weight names ending in `.weight` and uppercase quantization names. Use `FLOAT` to keep a weight at its floating-point precision. Unlisted weights use the CLI defaults. Here is an example for DeepSeek:
+
+```json
+{
+  "layers.10.attn.wq_a.weight": "FP8",
+  "layers.10.ffn.experts.99.w3.weight": "W4A8_DYNAMIC",
+  "layers.30.ffn.experts.99.w2.weight": "FLOAT"
+}
+```
+
+Pass the file path with `--quantize-config`:
+
+```bash
+python -m cli.inference.text_generate deepseek-ai/DeepSeek-V4.1-Flash --device TEST_DEVICE --num-queries 1 --query-length 128 --quantize-linear-action W8A8_DYNAMIC --quantize-config quant.json --compile
+```
+
+You can also pass a full quantization description file containing `model_quant_type`. Text weight names can include `model` or `language_model` prefixes. The description values `W4A4_MXFP4` and `W8A8_MXFP8` map to `W4A4_MXFP` and `W8A8_MXFP`, respectively. Use `--pp-size 1` (the default) with JSON overrides. To apply MTP weights for a model that supports MTP, add `--speculative-method mtp --num-speculative-tokens 1`.
+
 **Output:** A performance summary table. If `--chrome-trace-file` is set, a Chrome trace file is optionally generated.
 
 #### Speculative Decoding (Dflash/DSpark)
@@ -310,6 +330,7 @@ usage: text_generate.py [-h]
                         [--quantize-linear-action {DISABLED,W8A16_STATIC,W8A8_STATIC,W4A8_STATIC,W8A16_DYNAMIC,W8A8_DYNAMIC,W4A8_DYNAMIC,FP8,W4A4_MXFP,W4A8_MXFP,W8A8_MXFP,HIF8}]
                         [--quantize-non-expert-linear-action {DISABLED,W8A16_STATIC,W8A8_STATIC,W4A8_STATIC,W8A16_DYNAMIC,W8A8_DYNAMIC,W4A8_DYNAMIC,FP8,W4A4_MXFP,W4A8_MXFP,W8A8_MXFP,HIF8}]
                         [--quantize-lmhead] [--mxfp4-group-size mxfp4_GROUP_SIZE]
+                        [--quantize-config PATH]
                         [--quantize-attention-action {DISABLED,INT8,FP8,HIF8,MXFP8,MXFP4}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
                         [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
@@ -363,6 +384,7 @@ The main parameters are as follows:
 | --quantize-linear-action             | Quantization Options | Optional | Specifies the quantization scheme for linear layers.<br>1. Type: Str.<br>2. Reference values: `DISABLED`, `W8A16_STATIC`, `W8A8_STATIC`, `W4A8_STATIC`, `W8A16_DYNAMIC`, `W8A8_DYNAMIC`, `W4A8_DYNAMIC`, `FP8`, `W4A4_MXFP`, `W4A8_MXFP`, `W8A8_MXFP`, `HIF8`.<br>3. Default: `W8A8_DYNAMIC`.<br>4. Both uppercase and lowercase values and underscore or hyphen spellings are accepted, for example `W8A8_DYNAMIC` and `w8a8-dynamic`, or `DISABLED` and `disabled`.|
 | --quantize-non-expert-linear-action  | Quantization Options | Optional | Specifies an independent quantization scheme for non-expert linear layers, such as attention projections, dense MLPs, and shared experts.<br>1. Type: Str.<br>2. Reference values: `DISABLED`, `W8A16_STATIC`, `W8A8_STATIC`, `W4A8_STATIC`, `W8A16_DYNAMIC`, `W8A8_DYNAMIC`, `W4A8_DYNAMIC`, `FP8`, `W4A4_MXFP`, `W4A8_MXFP`, `W8A8_MXFP`, `HIF8`.<br>3. Default: `DISABLED`.<br>4. Both uppercase and lowercase values and underscore or hyphen spellings are accepted, for example `DISABLED` and `disabled`. |
 | --quantize-lmhead                    | Quantization Options | Optional | Enables quantization with the same scheme for the lm head only when `--quantize-linear-action` is not `DISABLED`, and removes the default output head exclusion. It does not affect other model exclusion rules.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`. |
+| --quantize-config | Quantization Options | Optional | Per-operator quantization JSON path overriding CLI defaults. Requires PP=1 and supports MTP for speculative decoding. |
 | --mxfp4-group-size                   | Quantization Options | Optional | Specifies the group size for `mxfp4` quantization.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 32. |
 | --quantize-attention-action          | Quantization Options | Optional | Specifies the quantization scheme for the KV cache.<br>1. Type: Str.<br>2. Reference values: `DISABLED`, `INT8`, `FP8`, `HIF8`, `MXFP8`, `MXFP4`.<br>3. Default: `DISABLED`.<br>4. Both uppercase and lowercase values and underscore or hyphen spellings are accepted, for example `DISABLED` and `disabled`, or `INT8` and `int8`.<br>5. MiMo V2 Flash does not support `HIF8` KV cache, and the configuration parser reports an explicit error. This does not restrict its independent Linear HIF8 quantization. |
 | --graph-log-path                     | Debugging Options | Optional | Specifies the output **directory** for the compilation graph log. Use it only when debugging the compile path. Each pass writes multiple dump files to this directory.<br>1. Type: Str.<br>2. Value range: directory path.<br>3. Default: `None`. |

@@ -389,6 +389,7 @@ UI: dict[str, UIFieldProps] = {
         group={"zh": "优化", "en": "Optimization"},
         control="multi-select",
     ),
+    "quantize-config": UIFieldProps(hidden=True),
     "quantize-linear-action": UIFieldProps(
         label=I18nText("线性层量化", "Linear-Layer Quantization"),
         tooltip=I18nText(

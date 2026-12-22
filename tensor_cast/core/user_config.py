@@ -28,7 +28,7 @@ from typing import List, Optional, Union
 from ..core.input_generator import RequestInfo
 from ..core.speculative_verification import AcceptanceProfile
 from ..core.model_source_security import normalize_model_source
-from ..core.quantization.config import create_quant_config
+from ..core.quantization.config import create_quant_config, load_quantization_json
 from ..core.quantization.datatypes import QuantizeAttentionAction, QuantizeLinearAction
 from ..device import DeviceProfile
 from ..model_config import (
@@ -111,6 +111,9 @@ class UserInputConfig:
     quantize_lmhead: bool = False
     mxfp4_group_size: int = 32
     quantize_attention_action: QuantizeAttentionAction = QuantizeAttentionAction.DISABLED
+    quantization_config: Optional[str] = None
+    quantization_overrides: dict[str, str] = field(default_factory=dict, repr=False)
+    quantization_is_description: bool = field(default=False, repr=False)
     enable_multistream: bool = False
     enable_sequence_parallel: bool = False
     enable_matmul_allreduce: bool = False
@@ -253,6 +256,12 @@ class UserInputConfig:
                 raise ValueError("Adaptive verification requires PP=1 without KV offload")
             if self.dspark_adaptive_max_evaluations < 4:
                 raise ValueError("Adaptive verification needs at least four candidate evaluations")
+        if self.quantization_config and not self.quantization_overrides:
+            self.quantization_overrides, self.quantization_is_description = load_quantization_json(
+                self.quantization_config, enable_mtp=self.num_mtp_tokens > 0
+            )
+        if self.quantization_overrides and (self.pp_size > 1 or self.speculative_method in ("dflash", "dspark")):
+            raise ValueError("Quantization JSON currently requires PP=1 and supports only MTP for speculative decoding")
 
         self._validate_pcp()
 
@@ -517,12 +526,14 @@ class UserInputConfig:
             self.quantize_linear_action == QuantizeLinearAction.DISABLED
             and self.quantize_non_expert_linear_action == QuantizeLinearAction.DISABLED
             and self.quantize_attention_action == QuantizeAttentionAction.DISABLED
+            and not self.quantization_overrides
         ):
             return QuantConfig()
         extra_kwargs = {}
         linear_actions = [
             self.quantize_linear_action,
             self.quantize_non_expert_linear_action,
+            *self.quantization_overrides.values(),
         ]
         # Forward the group size for every MX action so an illegal value
         # fails validation in create_linear_quant_config instead of being
@@ -544,6 +555,9 @@ class UserInputConfig:
             quantize_lmhead=self.quantize_lmhead,
             quantize_attention_action=self.quantize_attention_action,
             model_type=model_type,
+            linear_overrides=self.quantization_overrides,
+            from_description=self.quantization_is_description,
+            num_mtp_layers=self.num_mtp_tokens,
             **extra_kwargs,
         )
 

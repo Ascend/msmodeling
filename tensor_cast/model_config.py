@@ -94,6 +94,18 @@ class LinearQuantConfig:
     high-precision dtype (fp16, bf16, fp32) for simplicity. Use-case for quantized
     output is not common."""
 
+    dynamic_quant_out_dtype: torch.dtype = torch.int8
+    """Payload dtype emitted by simulated symmetric activation quantization."""
+
+    def clone_qparams(self):
+        """Make the scale and offset buffers private to a materialized Linear."""
+        qparams = {
+            name: tensor.clone()
+            for name in ("weight_scale", "weight_offset", "activation_scale", "activation_offset")
+            if (tensor := getattr(self, name)) is not None
+        }
+        return dataclasses.replace(self, **qparams) if qparams else self
+
     def __post_init__(self):
         if self.quant_type == LinearQuantType.HIF8:
             self._validate_hif8()
@@ -264,6 +276,14 @@ class QuantConfig:
     # TODO: our quant config should be compatible with multiple scenarios.
     #  Get some attr from the quant config instance from config.json
     ori_quant_config: QuantizationConfigMixin = None
+
+    linear_overrides: Dict[str, Optional[LinearQuantConfig]] = dataclasses.field(default_factory=dict)
+    """Exact normalized Linear names imported from JSON; None explicitly disables quantization."""
+    linear_overrides_from_description: bool = False
+    required_linear_exclusions: List[str] = dataclasses.field(default_factory=list)
+
+    linear_override_representatives: Dict[str, str] = dataclasses.field(default_factory=dict, repr=False, compare=False)
+    """Logical JSON target -> original path of its representative."""
 
     def __post_init__(self):
         if self.modules_to_not_convert is None:

@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from .core.quantization.datatypes import (
+    linear_name,
     QuantizeAttentionAction,
     LinearQuantType as LinearQuantType,
     MX_QUANT_TYPES as MX_QUANT_TYPES,
@@ -161,7 +162,20 @@ def validate_hif8_kv_payload(payload, scale):
     validate_hif8_kv_scale(scale)
 
 
-def get_quant_config(name, quant_config, default_config_name):
+def get_quant_config(name, quant_config, default_config_name, *, module_name=None):
+    if quant_config.linear_overrides:
+        normalized = linear_name(name)
+        if normalized in quant_config.linear_overrides:
+            recipe = quant_config.linear_overrides[normalized]
+            if (
+                module_name
+                and recipe is not None
+                and pattern_match(module_name, quant_config.required_linear_exclusions)
+            ):
+                raise ValueError(f"Quantization JSON target {normalized}.weight must remain floating point")
+            return recipe
+    if module_name is not None and pattern_match(module_name, quant_config.modules_to_not_convert):
+        return None
     if not hasattr(quant_config, "_cached_wildcard_configs"):
         quant_config._cached_wildcard_configs = {
             n: quant_config.linear_configs[n] for n in quant_config.linear_configs if "*" in n or "?" in n
@@ -173,6 +187,11 @@ def get_quant_config(name, quant_config, default_config_name):
         if fnmatch.fnmatch(name, pattern):
             return config
     return quant_config.linear_configs.get(default_config_name)
+
+
+def get_linear_module_config(name, quant_config, default_config_name=None, strip_module_fn=None):
+    lookup = strip_module_fn(name) if strip_module_fn else name
+    return get_quant_config(lookup, quant_config, default_config_name, module_name=name)
 
 
 def replace_module(name, new_module, root_module):
@@ -208,11 +227,12 @@ def quantize_linear_modules(
     if not quant_linear_cls or not root_module:
         return
     for name, module in root_module.named_modules():
-        if pattern_match(name, quant_config.modules_to_not_convert):
-            continue
         if isinstance(module, torch.nn.Linear):
-            module_name = strip_module_fn(name) if strip_module_fn else name
-            cfg = get_quant_config(module_name, quant_config, default_config_name)
+            cfg = get_linear_module_config(name, quant_config, default_config_name, strip_module_fn)
             if cfg:
+                if quant_config.linear_overrides and callable(clone_qparams := getattr(cfg, "clone_qparams", None)):
+                    # A mixed-quantization representative accounts for scale and offset
+                    # storage per logical Linear. Give materialized Linears that same storage.
+                    cfg = clone_qparams()
                 new_module = quant_linear_cls(module, cfg)
                 replace_module(name, new_module, root_module)

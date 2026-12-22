@@ -21,6 +21,7 @@ import logging
 import math
 import operator
 import typing
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
 
 from .. import config
 from ..core.quantization.config import create_linear_quant_config
-from ..core.quantization.datatypes import MX_QUANT_TYPES, QuantizeLinearAction
+from ..core.quantization.datatypes import linear_name, MX_QUANT_TYPES, QuantizeLinearAction
 from ..layers import (
     COLWISE_LINEAR,
     PARALLEL_EMBEDDING,
@@ -49,11 +50,11 @@ from ..layers.glm5 import (
 from ..layers.internal import CopyLayerWrapper, RegionMarkerWrapper
 from ..layers.kda_projection_tp import FusedKimiQKVProjection
 from ..layers.mla import MultiheadLatentAttentionBase, tp_plan_module_path, tp_plan_nested_module_path
-from ..layers.moe_layer import MoELayer, ParallelMoELayer
+from ..layers.moe_layer import is_3d_tensor_experts, MoELayer, ParallelMoELayer
 from ..layers.quant_linear import QuantLinearBase
 from ..layers.rotary_embedding import CachingRotaryEmb
-from ..model_config import QuantConfig, config_has_draft_spec
-from ..quantize_utils import QuantGranularity, quantize_linear_modules
+from ..model_config import LinearQuantConfig, QuantConfig, config_has_draft_spec
+from ..quantize_utils import get_linear_module_config, QuantGranularity, quantize_linear_modules
 from .custom_model_registry import (
     get_language_layers,
     get_model_family,
@@ -65,7 +66,7 @@ from .custom_model_registry import (
     get_visual_mlp_linear,
     get_vl_language_model,
 )
-from .utils import strip_module_name
+from .utils import init_on_device_without_buffers, strip_module_name
 from ..adapter.patch_report import PatchReport, attach_patch_report
 
 logger = logging.getLogger(__name__)
@@ -310,35 +311,168 @@ def maybe_enable_dspark(model: "ModelWrapperBase") -> "ModelWrapperBase":
     return model
 
 
+def quantization_signature(config: LinearQuantConfig | None) -> tuple:
+    """Compare performance metadata, never tensor values or per-layer weight values."""
+    if config is None:
+        return ()
+    if not isinstance(config, LinearQuantConfig):
+        return type(config), id(config)
+    result = [type(config)]
+    for field in dataclasses.fields(config):
+        value = getattr(config, field.name)
+        if isinstance(value, torch.Tensor):
+            value = (tuple(value.shape), value.dtype)
+        result.append(value)
+    return tuple(result)
+
+
+def iter_logical_linears(root: torch.nn.Module, model_type: str | None):
+    """Inspect packed expert names using one meta adapter per expert container.
+
+    patch_moe expands the surviving representatives later. Creating only a
+    schema probe here avoids expanding every expert in every original layer.
+    """
+    profile = get_model_profile(model_type)
+    adapter = profile.custom_expert_module_type if profile else None
+    for name, module in root.named_modules(remove_duplicate=False):
+        if isinstance(module, torch.nn.Linear):
+            yield name, module
+        elif model_type == "minimax_m3_vl" and type(module).__name__ == "MiniMaxM3VLDenseMLP":
+            # The MiniMax patch splits the fused projection after repetition.
+            weight = module.gate_up_proj.weight
+            with init_on_device_without_buffers("meta"):
+                projection = torch.nn.Linear(weight.shape[1], weight.shape[0] // 2, bias=False, dtype=weight.dtype)
+            yield f"{name}.gate_proj", projection
+            yield f"{name}.up_proj", projection
+        elif adapter is not None:
+            count = getattr(module, "num_experts", 0)
+            if isinstance(count, int) and count > 0 and is_3d_tensor_experts(module, count):
+                # Reuse the model builder's factory context. torch.device()
+                # caches factory identities and is unsafe while they are patched.
+                with init_on_device_without_buffers("meta"):
+                    probe = adapter(module, 0)
+                projections = [(n, m) for n, m in probe.named_modules() if isinstance(m, torch.nn.Linear)]
+                for index in range(count):
+                    for projection_name, projection in projections:
+                        yield f"{name}.{index}.{projection_name}", projection
+
+
+def validate_linear_overrides(root: torch.nn.Module, quant_config: QuantConfig, model_type: str | None) -> None:
+    """Validate every logical target before repetition hides copied submodules."""
+    overrides = quant_config.linear_overrides
+    candidates = defaultdict(list)
+    for name, module in iter_logical_linears(root, model_type):
+        name = linear_name(name)
+        if name in overrides:
+            candidates[name].append(module)
+    from_description = quant_config.linear_overrides_from_description
+    if from_description:
+        for path, module in root.named_modules():
+            name = linear_name(path)
+            if model_type == "deepseek_v4" and name.endswith((".self_attn.compressor", ".self_attn.indexer")):
+                # The fused compressor has checkpoint weights but no standalone Linear.
+                parent = f"{name}.compressor" if name.endswith(".indexer") else name
+                for projection in ("wkv", "wgate"):
+                    key = f"{parent}.{projection}"
+                    if key not in candidates and overrides.get(key) is None:
+                        overrides.pop(key, None)
+            if (
+                name in overrides
+                and name not in candidates
+                and overrides[name] is None
+                and isinstance(getattr(module, "weight", None), torch.Tensor)
+            ):
+                # A full description also lists floating-point norms and routers.
+                del overrides[name]
+        if not overrides:
+            raise ValueError("Quantization description contains no matching Linear weights")
+    unresolved = [name for name in overrides if len(candidates.get(name, ())) != 1]
+    if unresolved:
+        name = next((name for name in unresolved if overrides[name] is not None), unresolved[0])
+        raise ValueError(
+            f"Quantization JSON target {name}.weight must resolve to one Linear, found {len(candidates.get(name, ()))}"
+            f" ({len(unresolved)} unresolved targets)"
+        )
+    references = Counter(id(parameter) for _, parameter in root.named_parameters(remove_duplicate=False))
+    for name, matches in candidates.items():
+        if references[id(matches[0].weight)] > 1 and not (from_description and overrides[name] is None):
+            raise ValueError(
+                f"Quantization JSON target {name}.weight shares a parameter; per-alias overrides are unsupported"
+            )
+    quant_config.linear_override_representatives.clear()
+
+
+def validate_applied_overrides(root: torch.nn.Module, quant_config: QuantConfig) -> None:
+    """Check representative modules while accounting for all logical copy members."""
+    paths = quant_config.linear_override_representatives
+    representatives = {name: linear_name(paths.get(name, name)) for name in quant_config.linear_overrides}
+    targets = set(representatives.values())
+    modules = {}
+    for path, module in root.named_modules():
+        if isinstance(module, (torch.nn.Linear, QuantLinearBase)) and (key := linear_name(path)) in targets:
+            if key in modules:
+                raise ValueError(f"Quantization JSON target {key}.weight matches both {modules[key][0]} and {path}")
+            modules[key] = (path, module)
+    for name, requested in quant_config.linear_overrides.items():
+        representative = representatives[name]
+        _, module = modules.get(representative, (None, None))
+        actual = module.quant_config if isinstance(module, QuantLinearBase) else None
+        if module is None or (
+            actual is not requested and quantization_signature(actual) != quantization_signature(requested)
+        ):
+            raise ValueError(
+                f"Quantization JSON target {name}.weight was not applied (representative: {representative})"
+            )
+
+
+def _strip_linear_wrappers(name: str) -> str:
+    return name.replace("_inner.", "")
+
+
 def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
+    quant_config = getattr(model.model_config, "quant_config", None)
+    root = getattr(model, "_inner", None)
+    hf_config = getattr(model, "hf_config", None)
+    outer_model_type = getattr(hf_config, "model_type", None)
+    effective_hf_config = getattr(root, "hf_config", None) or hf_config or getattr(root, "config", None)
+    model_type = getattr(effective_hf_config, "model_type", None)
+    has_overrides = bool(quant_config is not None and quant_config.linear_overrides)
+    if has_overrides:
+        # MTP blocks have been attached by now, and the logical layers are still present.
+        validate_linear_overrides(model._inner, quant_config, model_type)
     if not model.model_config.enable_repetition:
         return model
 
-    effective_hf_config = getattr(getattr(model, "_inner", None), "hf_config", getattr(model, "hf_config", None))
-    is_deepseek_v41 = getattr(effective_hf_config, "model_type", None) in (
-        "deepseek_v41",
-        "deepseek_v41_text",
-    )
+    is_deepseek_v41 = model_type in ("deepseek_v41", "deepseek_v41_text")
 
     glm5_indexer_types = (
         get_glm5_indexer_types(effective_hf_config)
         if effective_hf_config is not None and glm5_uses_indexshare(effective_hf_config)
         else None
     )
-    is_glm5_dsa = getattr(effective_hf_config, "model_type", None) == "glm_moe_dsa"
-    profile = get_model_profile(getattr(getattr(model, "hf_config", None), "model_type", None))
+    is_glm5_dsa = model_type == "glm_moe_dsa"
+    profile = get_model_profile(outer_model_type)
     profile_mlp_only = profile.reuse_mlp_only(model) if profile and profile.reuse_mlp_only else False
 
     reuse_stateful_mlp_only = (
         is_deepseek_v41
-        or getattr(effective_hf_config, "model_type", None) in ("glm5_next", "glm5_next_text")
+        or model_type in ("glm5_next", "glm5_next_text")
         or glm5_indexer_types is not None
         or (is_glm5_dsa and config.compilation.passes.enable_sequence_parallel)
         or profile_mlp_only
     )
     processed_module_lists: set[int] = set()
+    original_names = {id(module): name for name, module in model._inner.named_modules()} if has_overrides else {}
+    quant_signatures = {}
+    logical_linears = {}
+    late_exclusions = outer_model_type == "kimi_k3"
 
-    def get_submodule_structure_key(module: torch.nn.Module) -> str:
+    def get_logical_linears(module):
+        if id(module) not in logical_linears:
+            logical_linears[id(module)] = tuple(iter_logical_linears(module, model_type))
+        return logical_linears[id(module)]
+
+    def get_submodule_structure_key(module: torch.nn.Module) -> str | tuple:
         submodule_types = []
         self_attn = getattr(module, "self_attn", None)
         if self_attn is not None:
@@ -358,11 +492,25 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
             submodule_types.extend(
                 f"buffer:{buffer_name}" for buffer_name, _ in sub_module.named_buffers(recurse=False)
             )
+        if has_overrides:
+            prefix = original_names[id(module)]
+            for name, sub_module in get_logical_linears(module):
+                full_name = f"{prefix}.{name}" if prefix else name
+                cfg = get_linear_module_config(full_name, quant_config, strip_module_fn=_strip_linear_wrappers)
+                # Kimi adds its default exclusions after repetition.
+                if late_exclusions and quant_config.linear_overrides.get(linear_name(full_name)) is not None:
+                    submodule_types.append(("explicit_quantization", name))
+                if id(cfg) not in quant_signatures:
+                    quant_signatures[id(cfg)] = quantization_signature(cfg)
+                submodule_types.append(
+                    (name, tuple(sub_module.weight.shape), sub_module.weight.dtype, quant_signatures[id(cfg)])
+                )
+            return tuple(submodule_types)
         return ",".join(submodule_types)
 
     def reuse_modules(modules):
         """Wrap structurally repeated modules with region replay wrappers."""
-        seen_keys: dict[str, RegionMarkerWrapper] = {}
+        seen_keys: dict[str | tuple, RegionMarkerWrapper] = {}
         for i, module in enumerate(modules):
             if isinstance(module, (RegionMarkerWrapper, CopyLayerWrapper)):
                 continue
@@ -372,6 +520,14 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
                 seen_keys[key] = modules[i]
             else:
                 region_wrapper = seen_keys[key]
+                if has_overrides:
+                    paths = quant_config.linear_override_representatives
+                    source_prefix = original_names[id(module)]
+                    representative_prefix = original_names[id(region_wrapper._inner)]
+                    for relative_name, _ in get_logical_linears(module):
+                        source_name = linear_name(f"{source_prefix}.{relative_name}")
+                        if source_name in quant_config.linear_overrides:
+                            paths[source_name] = f"{representative_prefix}.{relative_name}"
                 region_wrapper.repeat_count += 1
                 modules[i] = CopyLayerWrapper(
                     region_id=region_wrapper.region_id,
@@ -426,7 +582,7 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         else:
             reuse_layers(unwrapped.layers)
 
-    visual_layers = get_visual_layers(model)
+    visual_layers = get_visual_layers(model) if outer_model_type else None
     if visual_layers is not None:
         reuse_layers(visual_layers)
 
@@ -434,9 +590,7 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         # Some VL models run text-only simulations where the visual module is
         # absent or disabled, but their reusable decoder layers still live
         # under a language path such as language_model.layers.
-        import operator
-
-        language_layers_path = get_language_layers(model.hf_config.model_type)
+        language_layers_path = get_language_layers(outer_model_type)
         try:
             language_layers = operator.attrgetter(language_layers_path)(model.unwrap())
             if reuse_stateful_mlp_only:
@@ -446,7 +600,7 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         except AttributeError:
             logger.debug(
                 f"Could not access language layers via path '{language_layers_path}' "
-                f"for model type '{model.hf_config.model_type}'. Skipping layer reuse."
+                f"for model type '{outer_model_type}'. Skipping layer reuse."
             )
     from tensor_cast.layers.mtp import MtpWrapper
 
@@ -719,20 +873,6 @@ def patch_mla(
     return model
 
 
-def _is_3d_tensor_experts(experts_module, expected_num_experts):
-    if experts_module is None:
-        return False
-
-    if isinstance(experts_module, torch.nn.ModuleList):
-        return False
-
-    if isinstance(experts_module, torch.nn.Module):
-        for _, param in experts_module.named_parameters():
-            if param.ndim == 3 and param.shape[0] == expected_num_experts:
-                return True
-    return False
-
-
 def _patch_moe_expert_helper(model: "ModelWrapperBase", module):
     """Helper for MoE patching."""
     profile = get_model_profile(model.hf_config.model_type)
@@ -744,11 +884,9 @@ def _patch_moe_expert_helper(model: "ModelWrapperBase", module):
     assert isinstance(expert_num, int) and expert_num > 0
 
     adapter = profile.custom_expert_module_type
+    packed = is_3d_tensor_experts(experts, expert_num)
     module.experts = torch.nn.ModuleList(
-        [
-            adapter(experts, i) if _is_3d_tensor_experts(experts, expert_num) else adapter(experts)
-            for i in range(expert_num)
-        ]
+        [adapter(experts, i) if packed else adapter(experts) for i in range(expert_num)]
     )
 
 
@@ -1777,6 +1915,7 @@ def _exclude_unquantized_dsa_linears(model_config) -> None:
     patterns = ["*indexer*.wk", "*indexer*.weights_proj"]
     if not attention_quantized:
         patterns.append("*.kv_b_proj")
+    getattr(model_config.quant_config, "required_linear_exclusions", []).extend(patterns)
     for pattern in patterns:
         if pattern not in modules_to_not_convert:
             modules_to_not_convert.append(pattern)
@@ -1872,11 +2011,10 @@ def _exclude_hif8_kv_projection_linears(model):
         kv_b_name = module.mla_config.field_names.kv_b_proj
         if qc is not None and qc.is_hif8_kv and kv_b_name is not None and hasattr(module, "kv_b_proj"):
             projection_ids.add(id(module.kv_b_proj))
+    projections = [name for name, module in model._inner.named_modules() if id(module) in projection_ids]
+    quant_config.required_linear_exclusions.extend(projections)
     excluded = list(quant_config.modules_to_not_convert or [])
-    for name, module in model._inner.named_modules():
-        if id(module) in projection_ids and name not in excluded:
-            excluded.append(name)
-    quant_config.modules_to_not_convert = excluded
+    quant_config.modules_to_not_convert = excluded + [name for name in projections if name not in excluded]
 
 
 def quantize_linear(
@@ -1934,7 +2072,7 @@ def quantize_linear(
             model.model_config.quant_linear_cls,
             model.model_config.quant_config,
             default_config_name=None,
-            strip_module_fn=lambda n: n.replace("_inner.", "") if "_inner." in n else n,
+            strip_module_fn=_strip_linear_wrappers,
         )
         after_root = model._inner
 
@@ -2055,13 +2193,35 @@ def quantize_model(
     from ..diffusers.diffusers_model import DiffusersTransformerModel
 
     report = report or PatchReport(pass_name="Quant", target_module_name="quantizable modules")  # nosec B106
-    if isinstance(model, DiffusersTransformerModel):
-        # TODO quantization on cuda: github NVIDIA/Model-Optimizer/tree/main/examples/diffusers
-        # TODO whether linears outside blocks should be quant?
-        quantize_linear(model, report=report)
-    else:
-        quantize_linear(model, report=report)
+    quantize_linear(model, report=report)
+    if not isinstance(model, DiffusersTransformerModel):
         quantize_attention(model, report=report)
         _quantize_deepseek_v41_native_dspark(model)
+    quant_config = model.model_config.quant_config
+    if quant_config is not None and quant_config.linear_overrides:
+        validate_applied_overrides(model._inner, quant_config)
+        _guard_json_moe_fusion(model)
     attach_patch_report(model, report)
     return model
+
+
+def _guard_json_moe_fusion(model):
+    """Keep unsupported mixed/static expert recipes out of the monolithic DFC op."""
+    from ..quantize_utils import LinearQuantType
+
+    allowed_types = {LinearQuantType.W8A8, LinearQuantType.W4A8, LinearQuantType.FP8, LinearQuantType.MXFP4}
+    for module in model._inner.modules():
+        if not isinstance(module, MoELayer) or module.fused_moe.experts is None:
+            continue
+        experts = module.fused_moe.experts
+        configs = [
+            getattr(child, "quant_config", None)
+            for child in experts.modules()
+            if isinstance(child, (torch.nn.Linear, QuantLinearBase))
+        ]
+        first = configs[0] if configs else None
+        compatible = len({quantization_signature(c) for c in configs}) == 1 and (
+            first is None or (first.quant_type in allowed_types and first.activation_scale is None)
+        )
+        if not compatible:
+            module.fused_moe.allow_dispatch_ffn_combine = False

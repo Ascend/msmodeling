@@ -19,6 +19,7 @@
 datatypes of quantization
 """
 
+import re
 from enum import auto, Enum
 
 
@@ -79,3 +80,54 @@ class QuantizeAttentionAction(StrEnum):
     HIF8 = "HIF8"
     MXFP8 = "MXFP8"
     MXFP4 = "MXFP4"
+
+
+_MTP_BLOCK = re.compile(r"^mtp\.layers\.(\d+)\.(?:mtp_block\.)?")
+_DEEPSEEK_TYPES = {"deepseek_v2", "deepseek_v3", "deepseek_v32", "deepseek_v4", "deepseek_v41", "deepseek_v41_text"}
+_FFN_NAMES = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
+_ATTENTION_NAMES = {
+    "wq": "q_proj",
+    "wq_a": "q_a_proj",
+    "wq_b": "q_b_proj",
+    "wkv": "kv_a_proj_with_mqa",
+    "wo": "o_proj",
+    "wo_b": "o_proj",
+}
+_MINIMAX_INDEXER_NAMES = {
+    "index_q_proj": "indexer.q_proj",
+    "index_k_proj": "indexer.k_proj",
+    "index_q_norm": "indexer.q_norm",
+    "index_k_norm": "indexer.k_norm",
+}
+
+
+def linear_name(name: str, model_type: str | None = None) -> str:
+    """Use the same Linear name for checkpoint keys and wrapped model paths."""
+    parts = [part for part in name.removesuffix(".weight").split(".") if part not in {"_inner", "fused_moe"}]
+    first = next((index for index, part in enumerate(parts) if part not in {"model", "language_model"}), len(parts))
+    name = ".".join(parts[first:]).replace(".experts.experts.", ".experts.")
+    name = _MTP_BLOCK.sub(r"mtp.\1.", name)
+    prefix, _, leaf = name.rpartition(".")
+    # MiniMax's attention wrapper moves these projections out of the upstream indexer.
+    if prefix.endswith(".self_attn") and leaf == "index_query_linear":
+        return f"{prefix}.indexer.q_proj"
+    if prefix.endswith(".self_attn") and leaf == "index_key_linear":
+        return f"{prefix}.indexer.k_proj"
+    if model_type in _DEEPSEEK_TYPES:
+        if name == "head":
+            return "lm_head"
+        name = name.replace(".ffn.", ".mlp.").replace(".attn.", ".self_attn.")
+        prefix, _, leaf = name.rpartition(".")
+        if ".mlp" in prefix:
+            leaf = _FFN_NAMES.get(leaf, leaf)
+        elif prefix.endswith(".self_attn"):
+            leaf = _ATTENTION_NAMES.get(leaf, leaf)
+        name = f"{prefix}.{leaf}" if prefix else leaf
+    if model_type in {"minimax_m3_vl", "minimax_m3_vl_text"}:
+        name = name.replace(".block_sparse_moe.", ".mlp.")
+        prefix, _, leaf = name.rpartition(".")
+        if ".mlp.experts." in name:
+            name = f"{prefix}.{_FFN_NAMES.get(leaf, leaf)}"
+        elif prefix.endswith(".self_attn") and leaf in _MINIMAX_INDEXER_NAMES:
+            name = f"{prefix}.{_MINIMAX_INDEXER_NAMES[leaf]}"
+    return re.sub(r"(?<=\.mlp\.)shared_expert(?=\.|_gate$)", "shared_experts", name)

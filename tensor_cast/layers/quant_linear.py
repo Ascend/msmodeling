@@ -503,7 +503,7 @@ class TensorCastQuantLinear(QuantLinearBase):
                     x,
                     dims=dims,
                     scale_dtype=weight_scale.dtype,
-                    out_dtype=torch.int8,
+                    out_dtype=self.quant_config.dynamic_quant_out_dtype,
                 )
                 activation_offset = None
             else:
