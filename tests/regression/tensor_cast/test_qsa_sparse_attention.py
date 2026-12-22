@@ -85,7 +85,7 @@ def test_qsa_is_prefill_request():
     assert _qsa_is_prefill_request(1, 0, None) is False
 
 
-def test_qsa_indexer_decode_reads_raw_keys_and_compresses_in_kernel():
+def test_qsa_indexer_decode_reads_pooled_block_cache():
     batch_size = 8
     seq_len = 4336  # context 4335 + 1 decode token
     num_index_heads = 4
@@ -111,27 +111,19 @@ def test_qsa_indexer_decode_reads_raw_keys_and_compresses_in_kernel():
     s = idx_q.element_size()
     expected_mma = 2 * batch_size * 1 * num_index_heads * num_blocks * head_dim
     expected_head_reduce = batch_size * 1 * num_index_heads * num_blocks
-    # FP32 mean-pool of compress_ratio raw key vectors per micro-block.
-    expected_compress_gp = batch_size * num_blocks * compress_ratio * head_dim
     expected_topk_gp = 9 * batch_size * num_blocks  # c_topk = ceil(log2(512)) = 9
-    # The cache stores per-token raw keys (official update_indexer
-    # semantics): the kernel reads all B_n * c raw vectors and mean-pools.
-    expected_k_read_bytes = batch_size * num_blocks * compress_ratio * head_dim * s
-    expected_bytes = (
-        idx_q.numel() * s
-        + expected_k_read_bytes
-        + 4 * batch_size * 1 * num_index_heads * num_blocks
-        + 4 * batch_size * num_blocks
-        + 4 * batch_size * topk_blocks
-    )
+    # The kernel reads the pre-pooled cache (one vector per micro-block); the
+    # head scores stay on-chip and only the selected int32 indices are written.
+    expected_k_read_bytes = batch_size * num_blocks * head_dim * s
+    expected_bytes = idx_q.numel() * s + expected_k_read_bytes + 4 * batch_size * topk_blocks
     assert breakdown == {
         "mma_total": expected_mma,
-        "gp_total": expected_head_reduce + expected_compress_gp + expected_topk_gp,
+        "gp_total": expected_head_reduce + expected_topk_gp,
         "bytes_total": expected_bytes,
     }
-    # QSA saving vs a token-granularity indexer: the raw K *read* covers every
-    # token once, but scoring MMA scales with the compressed block count.
-    assert expected_k_read_bytes == batch_size * seq_len * head_dim * s
+    # QSA saving vs a token-granularity indexer: the pooled K read and the
+    # scoring MMA both scale with the compressed block count.
+    assert expected_k_read_bytes == batch_size * num_blocks * head_dim * s
     assert expected_mma < 2 * batch_size * 1 * num_index_heads * seq_len * head_dim
 
 
@@ -161,15 +153,12 @@ def test_qsa_indexer_prefill_scores_compressed_blocks():
     expected_mma = 2 * query_length * num_index_heads * num_blocks * head_dim
     expected_gp = (
         query_length * num_index_heads * num_blocks  # head-mean reduce
-        + num_blocks * compress_ratio * head_dim  # FP32 mean-pool compression
         + 3 * query_length * num_blocks  # c_topk = ceil(log2(8)) = 3
     )
     s = idx_q.element_size()
     expected_bytes = (
         idx_q.numel() * s
-        + num_blocks * compress_ratio * head_dim * s  # raw per-token key read
-        + 4 * query_length * num_index_heads * num_blocks
-        + 4 * query_length * num_blocks
+        + num_blocks * head_dim * s  # pooled per-block key read
         + 4 * query_length * topk_blocks
     )
     assert breakdown == {
@@ -177,6 +166,38 @@ def test_qsa_indexer_prefill_scores_compressed_blocks():
         "gp_total": expected_gp,
         "bytes_total": expected_bytes,
     }
+
+
+def test_qsa_indexer_int8_cache_bills_block_scale_bytes():
+    batch_size = 2
+    seq_len = 1024
+    num_index_heads = 4
+    head_dim = 128
+    topk_blocks = 64
+    compress_ratio = 4
+    idx_q = torch.empty(batch_size, num_index_heads, head_dim, dtype=torch.bfloat16, device="meta")
+    idx_k_cache = torch.empty(256, 1, head_dim, dtype=torch.int8, device="meta")
+    seq_lens = torch.empty(batch_size, dtype=torch.long, device="meta")
+    query_lens = torch.empty(batch_size, dtype=torch.long, device="meta")
+
+    breakdown = _estimate_qsa_indexer_breakdown(
+        idx_q,
+        seq_lens,
+        query_lens,
+        topk_blocks=topk_blocks,
+        compress_ratio=compress_ratio,
+        seq_lens_values=[seq_len] * batch_size,
+        query_lens_values=[1] * batch_size,
+        is_decode_values=[True] * batch_size,
+        k_cache=idx_k_cache,
+    )
+
+    num_blocks = seq_len // compress_ratio  # 256
+    # 1-byte cache: one 1-byte key plus one FP32 scale per micro-block.
+    expected_k_read_bytes = batch_size * num_blocks * (head_dim + 4)
+    assert breakdown["bytes_total"] == (
+        idx_q.numel() * idx_q.element_size() + expected_k_read_bytes + 4 * batch_size * topk_blocks
+    )
 
 
 def test_qsa_sparse_attention_decode_caps_kv_at_budget():

@@ -4655,14 +4655,18 @@ def _estimate_qsa_indexer_breakdown(
     seq_lens_values: list[int] | None = None,
     query_lens_values: list[int] | None = None,
     is_decode_values: list[bool] | None = None,
+    k_cache: torch.Tensor | None = None,
 ):
     """Estimate FLOPs and memory bytes for qsa_indexer (Qwen Sparse Attention).
 
     QSA scores each query token against *compressed* micro-blocks of
     ``compress_ratio`` tokens, then reduces scores over the indexer heads
-    (MQA) before a head-shared top-k. The cache stores per-token raw keys
-    (official ``update_indexer`` semantics), so the kernel reads all
-    ``B_n * compress_ratio`` raw key vectors and mean-pools them.
+    (MQA) before a head-shared top-k. Billing assumption: the measured
+    aclnnQuantLightningIndexerV2 kernel consumes a pre-pooled micro-block
+    cache (one D-dim entry per ``compress_ratio`` tokens plus one FP32
+    scale per block for a 1-byte cache) and keeps the head scores on-chip,
+    so the formula bills that read; the simulated graph itself still keeps
+    the per-token cache write (see the qsa_indexer op docstring).
     Variable naming: N = num_indexer_heads, D = indexer_head_dim,
     c = compress_ratio, B_n = visible compressed blocks.
     """
@@ -4673,6 +4677,9 @@ def _estimate_qsa_indexer_breakdown(
     c = compress_ratio
 
     s = idx_q.element_size()
+    s_k = k_cache.element_size() if k_cache is not None else s
+    # One FP32 scale per micro-block when the cache holds 1-byte keys.
+    scale_bytes = 4 if s_k == 1 else 0
 
     Q_b_list = _resolve_attention_lengths(query_lens, query_lens_values, fallback_total=T)
     L_b_list = _resolve_attention_lengths(seq_lens, seq_lens_values, fallback_total=T)
@@ -4686,7 +4693,6 @@ def _estimate_qsa_indexer_breakdown(
     # indexer).
     score_mma = 0
     head_reduce_gp = 0
-    compress_gp = 0
     sum_qb_bn = 0
     bytes_score = bytes_of_tensor(idx_q)
     for Q_b, L_b in zip(Q_b_list, L_b_list):
@@ -4695,13 +4701,12 @@ def _estimate_qsa_indexer_breakdown(
         # Head-mean reduction over N indexer heads, 1 op per score element
         # (same reduce convention as the MiniMax-M3 block reduce).
         head_reduce_gp += Q_b * N * B_n
-        # FP32 mean-pool of c raw key vectors into one block vector.
-        compress_gp += B_n * c * D
         sum_qb_bn += Q_b * B_n
-        # One logical read of the visible raw K per request (kv_heads=1);
-        # B_n micro-blocks of c tokens each.
-        bytes_score += B_n * c * D * s
-        bytes_score += 4 * Q_b * N * B_n
+        # One logical read of the visible pooled K cache per request
+        # (kv_heads=1): B_n block vectors of D elements each, plus one FP32
+        # scale per block for a 1-byte cache (see docstring). Head scores
+        # stay on-chip, so no HBM score round-trip is billed.
+        bytes_score += B_n * (D * s_k + scale_bytes)
 
     # --- GP ---
     # Head-shared top-k over B_n reduced candidates per query.
@@ -4709,10 +4714,12 @@ def _estimate_qsa_indexer_breakdown(
     topk_gp = c_topk * sum_qb_bn
 
     # --- bytes ---
-    bytes_topk = 4 * sum_qb_bn + 4 * T * K
+    # Only the int32 selected indices reach HBM; candidate scores stay
+    # on-chip for the fused top-k.
+    bytes_topk = 4 * T * K
 
     mma_total = score_mma
-    gp_total = head_reduce_gp + compress_gp + topk_gp
+    gp_total = head_reduce_gp + topk_gp
     bytes_total = bytes_score + bytes_topk
 
     return {
@@ -4839,12 +4846,12 @@ def _(
         op_invoke_info.kwargs.get("seq_lens_values"),
         op_invoke_info.kwargs.get("query_lens_values"),
         op_invoke_info.kwargs.get("is_decode_values"),
+        k_cache=op_invoke_info.args[1],
     )
 
-    # Exclude idx_q (args[0]) and idx_k_cache (args[1]): idx_q read and the raw
-    # idx_k_cache reads are counted inside breakdown["bytes_total"] (block
-    # score formula, including the mean-pool compression). The per-token cache
-    # write belongs to the surrounding siso_reshape_and_cache op, not here.
+    # Exclude idx_q (args[0]) and idx_k_cache (args[1]): both reads are
+    # counted inside breakdown["bytes_total"] (pooled block score formula).
+    # The cache write belongs to the surrounding siso_reshape_and_cache op.
     properties = op_invoke_info.get_memory_access_properties(
         exclude_input_ids={0, 1},
         exclude_output_ids={0},

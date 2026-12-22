@@ -40,16 +40,18 @@ def _(
     QSA (Qwen Sparse Attention) micro-block indexer fused op.
 
     Boundary:
-      compressed-block score (FP32 mean-pool of ``compress_ratio`` tokens,
-      indexer k-norm, block-start RoPE) -> head-shared top-k block indices.
+      compressed-block score over pre-pooled micro-block keys (indexer
+      k-norm, block-start RoPE) -> head-shared top-k block indices.
 
     Indexer Q/K projections, indexer q RMSNorm and the per-query partial RoPE
-    are explicit ops in the model wrapper. ``idx_k_cache`` follows the official
-    ``past_key_values.update_indexer`` semantics: it stores *per-token raw*
-    keys of the shared KV head (one vector per token, written via
-    ``siso_reshape_and_cache``), and this op compresses visible tokens into
-    micro-blocks of ``compress_ratio`` before scoring. ``block_size`` is the
-    paged KV block size used to traverse the cache via ``block_table``.
+    are explicit ops in the model wrapper. ``idx_k_cache`` is the indexer K
+    cache of the shared KV head. The measured NPU kernel
+    (aclnnQuantLightningIndexerV2) consumes a pre-pooled layout with one
+    ``head_dim`` entry per ``compress_ratio`` tokens plus one FP32 scale per
+    block for a 1-byte cache; the performance formula bills that read, while
+    the simulated graph keeps the per-token ``siso_reshape_and_cache`` write.
+    ``block_size`` is the paged KV block size used to traverse the cache via
+    ``block_table``.
 
     Unlike the MiniMax-M3 indexer, QSA reduces scores over the indexer heads
     before top-k, so the selected block indices are shared across heads and
