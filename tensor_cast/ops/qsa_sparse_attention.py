@@ -87,6 +87,7 @@ def _(
     seq_lens_values: Optional[list[int]] = None,
     query_lens_values: Optional[list[int]] = None,
     is_decode_values: Optional[list[bool]] = None,
+    kv_quant_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """
     QSA sparse attention fused op (Qwen3.8-Flash-Next QSA layers).
@@ -99,6 +100,9 @@ def _(
     o_proj are explicit ops in the model wrapper. ``block_size`` is the paged
     KV block size used to traverse ``key_cache``/``value_cache`` via
     ``block_table``; each selected micro-block gathers ``compress_ratio``
-    consecutive tokens (the indexer compress ratio).
+    consecutive tokens (the indexer compress ratio). ``kv_quant_dtype`` is
+    the KV cache storage dtype when it is narrower than the query dtype
+    (e.g. INT8/FP8 cache); the kernel reads K/V at that precision and
+    dequantizes before the BF16 MMA.
     """
     return torch.empty_like(query).contiguous()

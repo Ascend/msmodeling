@@ -275,6 +275,9 @@ class Qwen4ExpQSAAttentionWrapper(torch.nn.Module):
             seq_lens_values=seq_lens_values,
             query_lens_values=query_lens_values,
             is_decode_values=is_decode_values,
+            kv_quant_dtype=key_cache_tensor.dtype
+            if key_cache_tensor.element_size() < query_flat.element_size()
+            else None,
         )
 
         out = out.reshape(*input_shape, -1).contiguous()

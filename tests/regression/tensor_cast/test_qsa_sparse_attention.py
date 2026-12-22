@@ -223,6 +223,38 @@ def test_qsa_sparse_attention_decode_caps_kv_at_budget():
     }
 
 
+def test_qsa_sparse_attention_int8_kv_cache_bills_cache_bytes_and_dequant_gp():
+    batch_size = 2
+    seq_len = 4336
+    num_q_heads = 8
+    num_kv_heads = 2
+    head_dim = 128
+    topk_blocks = 512
+    compress_ratio = 4
+    query = torch.empty(batch_size, num_q_heads * head_dim, dtype=torch.bfloat16, device="meta")
+    seq_lens = torch.empty(batch_size, dtype=torch.long, device="meta")
+    query_lens = torch.empty(batch_size, dtype=torch.long, device="meta")
+    common = {
+        "num_q_heads": num_q_heads,
+        "num_kv_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "topk_blocks": topk_blocks,
+        "compress_ratio": compress_ratio,
+        "seq_lens_values": [seq_len] * batch_size,
+        "query_lens_values": [1] * batch_size,
+        "is_decode_values": [True] * batch_size,
+    }
+
+    bf16 = _estimate_qsa_sparse_attention_breakdown(query, seq_lens, query_lens, **common)
+    int8 = _estimate_qsa_sparse_attention_breakdown(query, seq_lens, query_lens, kv_quant_dtype=torch.int8, **common)
+
+    attended_tokens = min(seq_len, topk_blocks * compress_ratio)
+    kv_read_bf16 = 2 * query.element_size() * batch_size * attended_tokens * num_kv_heads * head_dim
+    # 1-byte cache halves the K/V read; dequant adds vector work.
+    assert bf16["bytes_total"] - int8["bytes_total"] == kv_read_bf16 // 2
+    assert int8["gp_total"] - bf16["gp_total"] > 0
+
+
 def test_qsa_sparse_attention_prefill_kv_pairs_use_selected_capacity_geometric_mean():
     query_length = 16
     context_length = 0

@@ -4734,6 +4734,7 @@ def _estimate_qsa_sparse_attention_breakdown(
     seq_lens_values: list[int] | None = None,
     query_lens_values: list[int] | None = None,
     is_decode_values: list[bool] | None = None,
+    kv_quant_dtype: torch.dtype | None = None,
 ):
     """Estimate FLOPs and memory bytes for qsa_sparse_attention.
 
@@ -4750,6 +4751,9 @@ def _estimate_qsa_sparse_attention_breakdown(
     K = topk_blocks
     B_s = compress_ratio
     s = query.element_size()
+    # KV cache storage precision (defaults to the query precision): the kernel
+    # reads K/V at cache precision and dequantizes before the BF16 MMA.
+    s_kv = kv_quant_dtype.itemsize if kv_quant_dtype is not None else s
 
     Q_b_list = _resolve_attention_lengths(query_lens, query_lens_values, fallback_total=T)
     L_b_list = _resolve_attention_lengths(seq_lens, seq_lens_values, fallback_total=T)
@@ -4798,8 +4802,12 @@ def _estimate_qsa_sparse_attention_breakdown(
             # Decode: selected complete-block capacity plus the always-visible
             # frontier tokens.
             effective_attended_pairs = min(K, L_b // B_s if B_s > 0 else 0) * B_s + L_b % B_s
-        kv_read_bytes = 2 * s * effective_attended_pairs * N_kv * D
+        kv_read_bytes = 2 * s_kv * effective_attended_pairs * N_kv * D
         kv_bytes += kv_read_bytes
+        if kv_quant_dtype is not None and s_kv < s:
+            # In-kernel dequant of K and V: one mul + one add per cached
+            # element for every attended pair (2 tensors, N_kv heads).
+            attn_gp += 2 * effective_attended_pairs * N_kv * D
 
     mma_total = attn_mma
     gp_total = attn_gp
@@ -4876,6 +4884,7 @@ def _(
         op_invoke_info.kwargs.get("seq_lens_values"),
         op_invoke_info.kwargs.get("query_lens_values"),
         op_invoke_info.kwargs.get("is_decode_values"),
+        kv_quant_dtype=op_invoke_info.kwargs.get("kv_quant_dtype"),
     )
 
     properties = op_invoke_info.get_memory_access_properties(
