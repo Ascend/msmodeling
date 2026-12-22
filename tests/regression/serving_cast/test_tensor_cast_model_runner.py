@@ -1414,23 +1414,30 @@ class RelaxDynamoRecompileLimitsTestCase(unittest.TestCase):
     def _common_config(self, do_compile):
         return SimpleNamespace(model_config=SimpleNamespace(do_compile=do_compile))
 
+    def _assert_limits_restored(self, before):
+        cfg = torch._dynamo.config
+        self.assertEqual((cfg.recompile_limit, cfg.accumulated_recompile_limit), before)
+
     def test_lifts_limits_when_compile_enabled(self):
-        with (
-            patch.object(torch._dynamo.config, "recompile_limit", 8, create=True),
-            patch.object(torch._dynamo.config, "accumulated_recompile_limit", 8, create=True),
-        ):
+        cfg = torch._dynamo.config
+        before = (cfg.recompile_limit, cfg.accumulated_recompile_limit)
+        # Use ConfigModule.patch, not mock.patch: unittest.mock restores a
+        # dynamo config attribute by deleting it, which marks the config hidden
+        # and breaks every later test in the same pytest worker that reads it.
+        with cfg.patch(recompile_limit=8, accumulated_recompile_limit=8):
             _relax_dynamo_recompile_limits(self._common_config(True))
-            self.assertEqual(torch._dynamo.config.recompile_limit, _DYNAMO_RECOMPILE_LIMIT)
-            self.assertEqual(torch._dynamo.config.accumulated_recompile_limit, _DYNAMO_RECOMPILE_LIMIT)
+            self.assertEqual(cfg.recompile_limit, _DYNAMO_RECOMPILE_LIMIT)
+            self.assertEqual(cfg.accumulated_recompile_limit, _DYNAMO_RECOMPILE_LIMIT)
+        self._assert_limits_restored(before)
 
     def test_keeps_torch_default_when_compile_disabled(self):
-        with (
-            patch.object(torch._dynamo.config, "recompile_limit", 8, create=True),
-            patch.object(torch._dynamo.config, "accumulated_recompile_limit", 8, create=True),
-        ):
+        cfg = torch._dynamo.config
+        before = (cfg.recompile_limit, cfg.accumulated_recompile_limit)
+        with cfg.patch(recompile_limit=8, accumulated_recompile_limit=8):
             _relax_dynamo_recompile_limits(self._common_config(False))
-            self.assertEqual(torch._dynamo.config.recompile_limit, 8)
-            self.assertEqual(torch._dynamo.config.accumulated_recompile_limit, 8)
+            self.assertEqual(cfg.recompile_limit, 8)
+            self.assertEqual(cfg.accumulated_recompile_limit, 8)
+        self._assert_limits_restored(before)
 
 
 if __name__ == "__main__":
