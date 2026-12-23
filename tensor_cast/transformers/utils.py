@@ -277,6 +277,25 @@ def patch_find_packed_sequence_indices_for_meta():
         masking_utils.find_packed_sequence_indices = original_func
 
 
+def validate_num_hidden_layers_override(hf_config: PretrainedConfig, override: int) -> None:
+    """Reject a layer-count override larger than the model checkpoint's layer count.
+
+    The override exists to shorten very large models for quick sanity runs; it
+    replaces ``num_hidden_layers`` on the config while per-layer metadata (for
+    example Qwen3's ``layer_types``) keeps the checkpoint length. Growing the
+    model past the checkpoint therefore fails later inside transformers with an
+    ``IndexError`` that does not mention the option.
+    """
+    if not override:
+        return
+    text_config = hf_config.get_text_config() if hasattr(hf_config, "get_text_config") else hf_config
+    original = getattr(text_config, "num_hidden_layers", None)
+    if isinstance(original, int) and override > original:
+        raise ValueError(
+            f"num_hidden_layers_override ({override}) must not exceed the model's num_hidden_layers ({original})"
+        )
+
+
 class AutoModelConfigLoader:
     modules_to_not_convert_map = {
         # The list of modules to not quantize, useful for quantizing models that explicitly require to have
@@ -568,6 +587,7 @@ class AutoModelConfigLoader:
         hf_config = self.load_config(model_id, remote_source=model_config.remote_source)
         model_id = self.resolved_model_id or model_id
         if model_config.num_hidden_layers_override:
+            validate_num_hidden_layers_override(hf_config, model_config.num_hidden_layers_override)
             hf_config.num_hidden_layers = model_config.num_hidden_layers_override
 
         # Apply patches for specific models before loading them

@@ -50,6 +50,7 @@ from .utils import (
     AutoModelConfigLoader,
     init_on_device_without_buffers,
     patch_find_packed_sequence_indices_for_meta,
+    validate_num_hidden_layers_override,
 )
 
 if typing.TYPE_CHECKING:
@@ -366,6 +367,7 @@ class TransformerModel(ModelWrapperBase):
                 auto_loader._apply_hf_config_patches(self.hf_config, model_id)
 
                 if self.model_config.num_hidden_layers_override:
+                    validate_num_hidden_layers_override(self.hf_config, model_config.num_hidden_layers_override)
                     logger.info(
                         "Overriding num_hidden_layers to %s",
                         model_config.num_hidden_layers_override,
