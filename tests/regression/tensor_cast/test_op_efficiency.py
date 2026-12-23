@@ -255,7 +255,14 @@ def test_optimizer_workbook_replay(baseline, tmp_path, replay_batch, early_stop,
     ("options", "error"),
     [
         (
-            ("--performance-model", "profiling", "--export-op-efficiency", "report.xlsx"),
+            (
+                "--performance-model",
+                "profiling",
+                "--profiling-database-path",
+                "profiling-db",
+                "--export-op-efficiency",
+                "report.xlsx",
+            ),
             "require --performance-model analytic",
         ),
         (("--op-efficiency-profile", "same.xlsx", "--export-op-efficiency", "./same.xlsx"), "must be different files"),

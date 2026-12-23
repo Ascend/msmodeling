@@ -202,6 +202,13 @@ VALIDATOR_UI = {
             "--num-speculative-tokens must be > 0 when --speculative-method is set",
         ),
     },
+    "profilingDatabaseRequired": {
+        "fields": ["performance-model", "profiling-database-path"],
+        "message": I18nText(
+            "使用 performance-model=profiling 时必须提供 --profiling-database-path",
+            "--profiling-database-path is required when using --performance-model profiling",
+        ),
+    },
 }
 
 

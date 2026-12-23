@@ -573,5 +573,6 @@ SPEC = ModuleSpec(
             fn=V.speculative_tokens_positive,
             wants_provided=True,
         ),
+        ValidatorRef(name="profilingDatabaseRequired", fn=V.validate_profiling_database),
     ],
 )

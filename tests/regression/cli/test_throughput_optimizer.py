@@ -583,6 +583,33 @@ class TestThroughputOptimizer(TestCase):
             with self.assertRaises(SystemExit):
                 throughput_optimizer_module.arg_parse()
 
+    def test_arg_parse_rejects_pp_layer_partition_sum_mismatch(self):
+        from types import SimpleNamespace
+
+        from cli.inference import throughput_optimizer as throughput_optimizer_module
+
+        argv = [
+            "throughput_optimizer",
+            "--input-length=1",
+            "--output-length=1",
+            "test-model",
+            "--num-devices=2",
+            "--pp-sizes=2",
+            "--pp-layer-partitions=[[5,6]]",
+        ]
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch(
+                "tensor_cast.transformers.utils.AutoModelConfigLoader.load_config",
+                return_value=SimpleNamespace(num_hidden_layers=28),
+            ),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            throughput_optimizer_module.arg_parse()
+
+        self.assertEqual(raised.exception.code, 2)
+
     def test_arg_parse_rejects_missing_input_length(self):
         from cli.inference import throughput_optimizer as throughput_optimizer_module
 

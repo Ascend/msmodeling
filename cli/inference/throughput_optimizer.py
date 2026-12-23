@@ -76,8 +76,6 @@ def arg_parse():
 
     performance_models = args.performance_model or ["analytic"]
     args.performance_model = performance_models
-    if "profiling" in performance_models and not args.profiling_database_path:
-        parser.error("--profiling-database-path is required when using --performance-model profiling")
     if "calibrated" in performance_models and not args.analytic_calibration_profile:
         parser.error("--analytic-calibration-profile is required when using --performance-model calibrated")
 

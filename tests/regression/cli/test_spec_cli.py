@@ -165,6 +165,28 @@ def test_text_generate_requires_profile_for_calibrated_model() -> None:
             text_generate.arg_parse()
 
 
+def test_text_generate_requires_profile_for_profiling_model(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "text_generate",
+                "Qwen/Qwen3-32B",
+                "--num-queries",
+                "1",
+                "--query-length",
+                "8",
+                "--performance-model",
+                "profiling",
+            ],
+        ):
+            text_generate.arg_parse()
+
+    assert exc_info.value.code == 2
+    assert "--profiling-database-path" in capsys.readouterr().err
+
+
 def test_text_generate_tp_size_parses_without_deprecation(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

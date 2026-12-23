@@ -201,6 +201,20 @@ VALIDATOR_UI = {
             "Legacy --num-mtp-tokens cannot be used together with --acceptance-length",
         ),
     },
+    "profilingDatabaseRequired": {
+        "fields": ["performance-model", "profiling-database-path"],
+        "message": I18nText(
+            "使用 performance-model=profiling 时必须提供 --profiling-database-path",
+            "--profiling-database-path is required when using --performance-model profiling",
+        ),
+    },
+    "ppLayerPartitions": {
+        "fields": ["pp-layer-partitions", "pp-sizes"],
+        "message": I18nText(
+            "--pp-layer-partitions 需要提供 --pp-sizes，且每个分区长度与层数须与模型匹配",
+            "--pp-layer-partitions requires --pp-sizes and partitions must match the requested PP sizes and model layers",
+        ),
+    },
 }
 
 

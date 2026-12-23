@@ -884,3 +884,117 @@ def test_retired_mx_action_spellings_accept_arbitrary_case():
     assert parse_fn("w4a4-mxfp") is QuantizeLinearAction.W4A4_MXFP
     with pytest.raises(Exception, match="invalid choice 'MXFP16'"):
         parse_fn("MXFP16")
+
+
+class TestProfilingDatabaseValidator:
+    """--performance-model profiling requires --profiling-database-path."""
+
+    def test_profiling_without_database_path_rejected(self):
+        msg = V.validate_profiling_database({"performance-model": ["profiling"], "profiling-database-path": None})
+        assert msg == "--profiling-database-path is required when using --performance-model profiling"
+
+    def test_profiling_with_database_path_passes(self):
+        params = {"performance-model": ["analytic", "profiling"], "profiling-database-path": "/tmp/db"}
+        assert V.validate_profiling_database(params) is None
+
+    def test_non_profiling_and_string_form(self):
+        assert V.validate_profiling_database({}) is None
+        assert V.validate_profiling_database({"performance-model": None}) is None
+        assert V.validate_profiling_database({"performance-model": ["analytic"]}) is None
+        assert V.validate_profiling_database({"performance-model": "profiling"}) == (
+            "--profiling-database-path is required when using --performance-model profiling"
+        )
+
+
+class TestPpLayerPartitionsValidator:
+    """--pp-layer-partitions cross-field validation."""
+
+    @staticmethod
+    def _patch_layers(return_value=None, side_effect=None):
+        return patch(
+            "tensor_cast.transformers.utils.AutoModelConfigLoader.load_config",
+            return_value=return_value,
+            side_effect=side_effect,
+        )
+
+    def test_absent_partitions_passes(self):
+        assert V.validate_pp_layer_partitions({}) is None
+
+    def test_structural_json_errors_defer_to_arg_parse(self):
+        assert V.validate_pp_layer_partitions({"pp-layer-partitions": "{bad"}) is None
+        assert V.validate_pp_layer_partitions({"pp-layer-partitions": "[1, 2]"}) is None
+        assert V.validate_pp_layer_partitions({"pp-layer-partitions": 123}) is None
+
+    def test_missing_pp_sizes_rejected(self):
+        msg = V.validate_pp_layer_partitions({"pp-layer-partitions": "[[5, 6]]", "pp-sizes": None})
+        assert msg == "--pp-layer-partitions requires --pp-sizes to be provided"
+
+    def test_invalid_pp_sizes_returns_error(self):
+        params = {
+            "pp-layer-partitions": "[[5, 6]]",
+            "pp-sizes": [4],
+            "num-devices": 2,
+            "model-id": "test-model",
+        }
+        msg = V.validate_pp_layer_partitions(params)
+        assert msg is not None and msg.startswith("--pp-sizes:")
+
+    def test_auto_mode_without_explicit_pp_sizes_skipped(self):
+        params = {"pp-layer-partitions": "[[5, 6]]", "pp-sizes": [], "num-devices": None}
+        assert V.validate_pp_layer_partitions(params) is None
+
+    def test_sum_mismatch_rejected(self):
+        params = {
+            "pp-layer-partitions": "[[5, 6]]",
+            "pp-sizes": [2],
+            "num-devices": 2,
+            "model-id": "test-model",
+        }
+        with self._patch_layers(types.SimpleNamespace(num_hidden_layers=28)):
+            msg = V.validate_pp_layer_partitions(params)
+        assert msg is not None and msg.startswith("--pp-layer-partitions:")
+
+    def test_valid_partitions_pass_with_get_text_config(self):
+        text_config = types.SimpleNamespace(num_hidden_layers=11)
+        config = types.SimpleNamespace(get_text_config=lambda: text_config)
+
+        def params():
+            return {
+                "pp-layer-partitions": "[[5, 6]]",
+                "pp-sizes": [2],
+                "num-devices": None,
+                "model-id": "test-model",
+            }
+
+        with self._patch_layers(config):
+            assert V.validate_pp_layer_partitions(params()) is None
+
+    def test_unavailable_layer_count_skips_semantic_check(self):
+        params = {
+            "pp-layer-partitions": "[[5, 6]]",
+            "pp-sizes": [2],
+            "num-devices": 2,
+            "model-id": "test-model",
+        }
+        with self._patch_layers(types.SimpleNamespace()):
+            assert V.validate_pp_layer_partitions(params) is None
+        with self._patch_layers(side_effect=OSError("no model")):
+            assert V.validate_pp_layer_partitions(params) is None
+
+    def test_plain_list_input_and_uncovered_partition_errors(self):
+        params = {
+            "pp-layer-partitions": [[5, 6]],
+            "pp-sizes": [2, 4],
+            "num-devices": 4,
+            "model-id": "test-model",
+        }
+        with self._patch_layers(types.SimpleNamespace(num_hidden_layers=11)):
+            msg = V.validate_pp_layer_partitions(params)
+        assert msg is not None and msg.startswith("--pp-layer-partitions:")
+
+    def test_validator_is_registered_in_specs(self):
+        for module_id in ("text_generate", "throughput_optimizer"):
+            names = [v.name for v in get_spec(module_id).validators]
+            assert "profilingDatabaseRequired" in names
+        names = [v.name for v in get_spec("throughput_optimizer").validators]
+        assert "ppLayerPartitions" in names

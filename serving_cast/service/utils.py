@@ -691,11 +691,11 @@ def check_positive_float(value):
 class BatchRangeAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         if len(values) not in (1, 2):
-            raise argparse.ArgumentTypeError(f"{option_string} expects [min max] or [max], got {values}")
+            raise argparse.ArgumentError(self, f"expects [min max] or [max], got {values}")
         if len(values) == 2 and values[0] > values[1]:
-            raise argparse.ArgumentTypeError(f"{option_string} min must be <= max, got {values}")
+            raise argparse.ArgumentError(self, f"min must be <= max, got {values}")
         if any(v <= 0 for v in values):
-            raise argparse.ArgumentTypeError(f"{option_string} values must be > 0, got {values}")
+            raise argparse.ArgumentError(self, f"values must be > 0, got {values}")
         setattr(namespace, self.dest, values)
 
 

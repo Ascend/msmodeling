@@ -20,6 +20,7 @@ Validators check relationships between multiple parameters.
 Return None on success, str (error message) on failure.
 """
 
+import json
 import logging
 import math
 from typing import Any
@@ -999,4 +1000,89 @@ def validate_op_efficiency_options(params: dict[str, Any], provided: set[str] | 
         return "Operator efficiency workbooks with --disagg require one phase: --ttft-limit or --tpot-limit."
     if isinstance(params.get("device"), list) and len(params["device"]) != 1:
         return "Operator efficiency workbooks require a single --device."
+    return None
+
+
+def validate_profiling_database(params: dict[str, Any], provided: set[str] | None = None) -> str | None:
+    """--performance-model profiling requires --profiling-database-path.
+
+    Args:
+        params: Dict keyed by kebab-case param names.
+        provided: Unused; accepted for signature compatibility with other validators.
+
+    Returns:
+        None if valid (or profiling is not selected), error message string if invalid.
+    """
+    performance_models = params.get("performance-model") or []
+    if isinstance(performance_models, str):
+        performance_models = [performance_models]
+    if "profiling" in performance_models and not params.get("profiling-database-path"):
+        return "--profiling-database-path is required when using --performance-model profiling"
+    return None
+
+
+def validate_pp_layer_partitions(params: dict[str, Any], provided: set[str] | None = None) -> str | None:
+    """Validate --pp-layer-partitions against --pp-sizes and the model layer count.
+
+    Structural JSON errors stay in the CLI arg_parse so they keep their usage
+    message; this validator checks the cross-field semantics: --pp-sizes must be
+    provided, the resolved PP sizes must be valid, and every partition must be
+    feasible for the model's num_hidden_layers (via resolve_pp_layer_partitions).
+
+    Args:
+        params: Dict keyed by kebab-case param names.
+        provided: Unused; accepted for signature compatibility with other validators.
+
+    Returns:
+        None if valid (or not enough information to validate), error message string if invalid.
+    """
+    raw_partitions = params.get("pp-layer-partitions")
+    if raw_partitions is None:
+        return None
+    if isinstance(raw_partitions, str):
+        try:
+            parsed = json.loads(raw_partitions)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, list) or not all(isinstance(p, list) for p in parsed):
+            return None
+        pp_layer_partitions = [list(p) for p in parsed]
+    elif isinstance(raw_partitions, list):
+        pp_layer_partitions = [list(p) for p in raw_partitions]
+    else:
+        return None
+
+    pp_sizes = params.get("pp-sizes")
+    if pp_sizes is None:
+        return "--pp-layer-partitions requires --pp-sizes to be provided"
+
+    from serving_cast.service.utils import resolve_pp_layer_partitions, resolve_pp_sizes
+
+    num_devices = params.get("num-devices")
+    if num_devices is not None:
+        try:
+            resolved_pp_sizes = resolve_pp_sizes(pp_sizes, num_devices)
+        except ValueError as exc:
+            return f"--pp-sizes: {exc}"
+    elif pp_sizes:
+        resolved_pp_sizes = pp_sizes
+    else:
+        # Capacity-planning auto mode derives num_devices (and default PP sizes)
+        # later, so there is no concrete device count to resolve against here.
+        return None
+
+    try:
+        from tensor_cast.transformers.utils import AutoModelConfigLoader
+
+        loaded_config = AutoModelConfigLoader().load_config(params.get("model-id"))
+        text_config = loaded_config.get_text_config() if hasattr(loaded_config, "get_text_config") else loaded_config
+        num_hidden_layers = getattr(text_config, "num_hidden_layers", None)
+    except (OSError, ValueError, AttributeError):
+        num_hidden_layers = None
+    if not isinstance(num_hidden_layers, int):
+        return None
+    try:
+        resolve_pp_layer_partitions(pp_layer_partitions, resolved_pp_sizes, num_hidden_layers)
+    except ValueError as exc:
+        return f"--pp-layer-partitions: {exc}"
     return None

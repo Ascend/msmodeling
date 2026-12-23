@@ -519,9 +519,16 @@ class TestBatchRangeAction(unittest.TestCase):
         parser = argparse.ArgumentParser()
         namespace = argparse.Namespace()
 
-        # Test with min > max (should raise ArgumentTypeError)
-        with self.assertRaises(argparse.ArgumentTypeError):
+        # Test with min > max (argparse formats ArgumentError as a usage error)
+        with self.assertRaises(argparse.ArgumentError):
             self.action(parser, namespace, [100, 10])
+
+    def test_non_positive_value_raises_argument_error(self):
+        parser = argparse.ArgumentParser()
+        namespace = argparse.Namespace()
+
+        with self.assertRaisesRegex(argparse.ArgumentError, r"values must be > 0"):
+            self.action(parser, namespace, [0])
 
 
 class TestFormatParallelLabel(unittest.TestCase):

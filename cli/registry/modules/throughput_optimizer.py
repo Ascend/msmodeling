@@ -607,6 +607,8 @@ SPEC = ModuleSpec(
             fn=V.target_qps_num_devices_semantics,
             wants_provided=True,
         ),
+        ValidatorRef(name="ppLayerPartitions", fn=V.validate_pp_layer_partitions),
+        ValidatorRef(name="profilingDatabaseRequired", fn=V.validate_profiling_database),
         ValidatorRef(name="validParallelCombo", fn=V.valid_parallel_combo),
         ValidatorRef(name="linearQuantMma", fn=V.linear_quant_mma),
         ValidatorRef(name="effectiveLenGe1", fn=V.effective_len_ge1_to),
