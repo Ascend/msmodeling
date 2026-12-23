@@ -658,9 +658,18 @@ class TestBenchmarkResult(unittest.TestCase):
 class TestParseArgs(unittest.TestCase):
     def test_input_csv(self):
         # --input-csv flag is parsed and returned as the first tuple element
-        with patch.object(sys, "argv", ["prog", "--input-csv", "cases.csv"]):
-            input_csv, _, _, _, _ = _parse_args()
-        self.assertEqual(input_csv, "cases.csv")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "cases.csv")
+            open(path, "w", encoding="utf-8").close()
+            with patch.object(sys, "argv", ["prog", "--input-csv", path]):
+                input_csv, _, _, _, _ = _parse_args()
+        self.assertEqual(input_csv, path)
+
+    def test_missing_input_csv_is_argparse_error(self):
+        with patch.object(sys, "argv", ["prog", "--input-csv", "no_such_cases.csv"]):
+            with self.assertRaises(SystemExit) as ctx:
+                _parse_args()
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_write_template(self):
         # --write-template flag is parsed and returned as the second tuple element
@@ -836,9 +845,18 @@ class TestRequiredColumns(unittest.TestCase):
 class TestValidateCsvArg(unittest.TestCase):
     def test_validate_csv_flag(self):
         # --validate-csv flag is parsed and returned as the fifth tuple element
-        with patch.object(sys, "argv", ["prog", "--validate-csv", "cases.csv"]):
-            _, _, _, _, validate_csv = _parse_args()
-        self.assertEqual(validate_csv, "cases.csv")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "cases.csv")
+            open(path, "w", encoding="utf-8").close()
+            with patch.object(sys, "argv", ["prog", "--validate-csv", path]):
+                _, _, _, _, validate_csv = _parse_args()
+        self.assertEqual(validate_csv, path)
+
+    def test_missing_validate_csv_is_argparse_error(self):
+        with patch.object(sys, "argv", ["prog", "--validate-csv", "no_such_cases.csv"]):
+            with self.assertRaises(SystemExit) as ctx:
+                _parse_args()
+        self.assertEqual(ctx.exception.code, 2)
 
 
 class TestFilterBestRow(unittest.TestCase):

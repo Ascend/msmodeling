@@ -1091,6 +1091,12 @@ def _test_result_conversion() -> bool:
     return True
 
 
+def _existing_csv_path(value: str) -> str:
+    if not Path(value).is_file():
+        raise argparse.ArgumentTypeError(f"CSV file does not exist: {value}")
+    return value
+
+
 def _parse_args():
     """Parse CLI arguments for run_throughput_optimizer_cases."""
     parser = argparse.ArgumentParser(
@@ -1101,7 +1107,7 @@ def _parse_args():
     )
     parser.add_argument(
         "--input-csv",
-        type=str,
+        type=_existing_csv_path,
         default=None,
         help="Path to input CSV file with benchmark cases (one case per row).",
     )
@@ -1126,7 +1132,7 @@ def _parse_args():
     )
     parser.add_argument(
         "--validate-csv",
-        type=str,
+        type=_existing_csv_path,
         default=None,
         metavar="PATH",
         help="Validate the input CSV file at PATH and print a summary without executing.",
