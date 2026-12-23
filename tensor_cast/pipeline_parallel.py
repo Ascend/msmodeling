@@ -32,7 +32,7 @@ from .core.input_generator import collect_cache_inventory, collect_cache_memory
 from .core.user_config import UserInputConfig
 from .device import DeviceProfile
 from .model_config import ModelConfig, ParallelConfig
-from .memory_accounting import CacheMemoryInventory
+from .memory_accounting import CacheMemoryInventory, ple_ngram_bytes_for_root
 from .performance_model.memory_tracker import MemoryTracker
 from .performance_model.utils import bytes_of_tensor
 from .runtime import Runtime
@@ -980,6 +980,21 @@ class _PipelineTransferRunResult:
     peak_memory_usage_bytes: float
 
 
+def _stage_device_weight_bytes(stage: "PipelineStageModel") -> int:
+    """Device-resident weight bytes for one pipeline stage.
+
+    PLE (per-layer embedding) n-gram tables are host-resident at deployment, so
+    their bytes must not count against the stage's device weight budget — the
+    same exclusion ``ModelRunner._apply_ple_ngram_budget_exclusion`` applies to
+    the per-rank budget. Excluding them here keeps every downstream consumer
+    consistent: stage memory breakdown, peak memory and the
+    ``PipelineStageProfile`` consumed by the ServingCast PP wave scheduler.
+    """
+    raw_weight_bytes = int(getattr(stage, "weight_size", 0))
+    model = getattr(stage, "model", stage)
+    return max(raw_weight_bytes - ple_ngram_bytes_for_root(model), 0)
+
+
 class StageRunner:
     """Run one PipelineStageModel under Runtime and MemoryTracker."""
 
@@ -1037,7 +1052,7 @@ class StageRunner:
             runtime_observer(runtime)
 
         memory = memory_tracker.get_forward_memory_summary()
-        stage_weight_bytes = int(self.stage.weight_size)
+        stage_weight_bytes = _stage_device_weight_bytes(self.stage)
         return _PipelineStageRunResult(
             stage_spec=self.stage_spec,
             output=output,

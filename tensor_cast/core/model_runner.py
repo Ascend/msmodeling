@@ -31,6 +31,7 @@ import torch
 
 from ..device import DeviceProfile, require_linear_quant_mma
 from ..layers.sampler import Sampler
+from ..memory_accounting import ple_ngram_bytes_for_root
 from ..performance_model.analytic import AnalyticPerformanceModel
 from ..performance_model.calibrated_analytic import CalibratedAnalyticPerformanceModel
 from ..performance_model.calibration import ProfileCalibrationDataSource
@@ -263,33 +264,7 @@ class ModelRunner:
         exclusion must multiply by the enclosing wrapper's ``repeat_count``
         instead of counting only the single physical table.
         """
-        parents: dict[int, torch.nn.Module] = {}
-        for module in root.modules():
-            for child in module.children():
-                parents.setdefault(id(child), module)
-        total_bytes = 0
-        seen: set[int] = set()
-        for name, module in root.named_modules():
-            if "ple_embedding" not in name or type(module).__name__ != "Embedding":
-                continue
-            if id(module) in seen:
-                # RegionMarkerWrapper re-presents representative layers; the
-                # physical table is registered once, its represented copies are
-                # covered by the repeat_count multiplier below.
-                continue
-            seen.add(id(module))
-            weight = getattr(module, "weight", None)
-            if weight is None:
-                continue
-            repeat = 1
-            node = parents.get(id(module))
-            while node is not None:
-                ancestor_repeat = getattr(node, "repeat_count", None)
-                if isinstance(ancestor_repeat, int) and ancestor_repeat > repeat:
-                    repeat = ancestor_repeat
-                node = parents.get(id(node))
-            total_bytes += weight.numel() * weight.element_size() * repeat
-        return total_bytes
+        return ple_ngram_bytes_for_root(root)
 
     def enable_static_meta_capture(self) -> bool:
         """Enable the validated static V4 serving path without changing model config.
@@ -1056,19 +1031,12 @@ class ModelRunner:
             if exec_time and exec_time > 0
         }
 
-        # PLE n-gram tables are host-resident. The pipeline summary is the
-        # heaviest stage, which need not be the stage holding the PLE bytes,
-        # so the exclusion is applied per stage first: each breakdown entry
-        # drops only the PLE bytes its own stage hosts, and the summary
-        # peak/weight are then re-derived from the adjusted entries instead
-        # of mixing one stage's peak with another stage's PLE.
-        stage_ple_bytes = getattr(self, "_ple_ngram_stage_bytes", {})
+        # PLE n-gram tables are host-resident and are already excluded from each
+        # stage's weight/peak when the stage runs (see
+        # ``pipeline_parallel._stage_device_weight_bytes``), so the breakdown
+        # entries are consumed as-is: the summary is simply the heaviest stage
+        # after that per-stage exclusion.
         stage_memory_breakdown = [dict(entry) for entry in pipeline_result.stage_memory_breakdown]
-        for entry in stage_memory_breakdown:
-            ple = stage_ple_bytes.get(entry.get("stage_id"), 0)
-            if ple:
-                entry["weight_bytes"] = max(int(entry.get("weight_bytes", 0)) - ple, 0)
-                entry["peak_bytes"] = max(int(entry.get("peak_bytes", 0)) - ple, 0)
         if stage_memory_breakdown:
             summary_entry = max(stage_memory_breakdown, key=lambda entry: entry.get("peak_bytes", 0))
             peak_memory_usage_gb = summary_entry.get("peak_bytes", 0) / 1024**3

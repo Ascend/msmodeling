@@ -24,7 +24,18 @@ import pytest
 import torch
 
 from tensor_cast.core.model_runner import ModelRunner
-from tensor_cast.pipeline_parallel import PipelineRunResult
+from tensor_cast.device import DeviceProfile
+from tensor_cast.performance_model.base import PerformanceModel
+from tensor_cast.pipeline_parallel import (
+    PipelineRunResult,
+    PipelineStageCacheStats,
+    PipelineStageModel,
+    PipelineStageSpec,
+    StageRunner,
+    _build_pipeline_profile,
+    _stage_device_weight_bytes,
+    _stage_memory_breakdown_entry,
+)
 
 MIB = 1024**2
 
@@ -210,10 +221,9 @@ def _pipeline_result(entries, peak_bytes, weight_bytes):
     )
 
 
-def _metrics_runner(ple_stage_bytes):
+def _metrics_runner():
     runner = ModelRunner.__new__(ModelRunner)
-    runner._ple_ngram_stage_bytes = ple_stage_bytes
-    runner.ple_ngram_host_resident_size_gb = (max(ple_stage_bytes.values(), default=0)) / 1024**3
+    runner.ple_ngram_host_resident_size_gb = 0.0
     runner.model_weight_size_gb = 0.25
     runner.total_device_memory_gb = 128.0
     runner.user_input = SimpleNamespace(reserved_memory_gb=0.0, num_queries=8, query_len=16, world_size=4)
@@ -223,14 +233,141 @@ def _metrics_runner(ple_stage_bytes):
     return runner
 
 
+class TestStageDeviceWeightBytes:
+    """Stage-level weight derivation drops host-resident PLE tables (issue #845)."""
+
+    def test_stage_weight_drops_its_own_ple_table(self):
+        stage = _StageModel(0, _SingleCardModel(0), 90 * MIB)
+        stage.model.ple_embedding = _ple_table(20 * MIB)
+
+        assert _stage_device_weight_bytes(stage) == 70 * MIB
+
+    def test_stage_without_ple_keeps_weight_identical(self):
+        stage = _StageModel(1, _SingleCardModel(0), 100 * MIB)
+
+        assert _stage_device_weight_bytes(stage) == 100 * MIB
+
+    def test_stage_weight_clamps_oversized_table(self):
+        stage = _StageModel(0, _SingleCardModel(0), 10 * MIB)
+        stage.model.ple_embedding = _ple_table(12 * MIB)
+
+        assert _stage_device_weight_bytes(stage) == 0
+
+    def test_stage_weight_counts_merged_layer_repeats(self):
+        stage = _StageModel(0, _SingleCardModel(0), 30 * MIB)
+        stage.model.ple_embedding_shared = _RepeatRegion(_ple_table(5 * MIB), repeat_count=2)
+
+        assert _stage_device_weight_bytes(stage) == 20 * MIB
+
+
+class _ConstantPerformanceModel(PerformanceModel):
+    """Perf model with a fixed per-op latency, enough to run a stage under Runtime."""
+
+    def __init__(self, execution_time_s: float = 1e-4):
+        super().__init__("constant", DeviceProfile.all_device_profiles["TEST_DEVICE"])
+        self.execution_time_s = execution_time_s
+
+    def process_op(self, op_invoke_info):
+        del op_invoke_info
+        return PerformanceModel.Result(execution_time_s=self.execution_time_s)
+
+
+class _StageBody(torch.nn.Module):
+    """Minimal stage-local model carrying the bookkeeping StageRunner reads."""
+
+    def __init__(self, weight_size):
+        super().__init__()
+        self.weight_size = weight_size
+
+    def iter_weight_tensor_registrations(self):
+        for tensor in self.parameters():
+            yield tensor, False
+
+    def forward(
+        self,
+        input_ids=None,
+        position_ids=None,
+        inputs_embeds=None,
+        output_intermediate_hidden_states: bool = False,
+        **kwargs,
+    ):
+        del input_ids, position_ids, inputs_embeds, kwargs
+        logits = torch.empty(1, 2, 8, device="meta")
+        hidden_states = torch.empty(1, 2, 4, device="meta")
+        if output_intermediate_hidden_states:
+            return logits, hidden_states
+        return logits
+
+
+def _run_first_stage(weight_size, *, ple_bytes=0):
+    """Run one PP first stage through StageRunner.run; optionally host a PLE table."""
+    stage_spec = PipelineStageSpec(0, 2, 0, 4, True, False)
+    body = _StageBody(weight_size)
+    if ple_bytes:
+        body.ple_embedding = _ple_table(ple_bytes)
+    stage = PipelineStageModel(stage_spec=stage_spec, model=body)
+    runner = StageRunner(
+        stage,
+        perf_models=[_ConstantPerformanceModel()],
+        device_profile=DeviceProfile.all_device_profiles["TEST_DEVICE"],
+    )
+    stage_kwargs = {
+        "input_ids": torch.empty(1, 2, dtype=torch.long, device="meta"),
+        "position_ids": torch.empty(1, 2, dtype=torch.long, device="meta"),
+    }
+    return runner.run(stage_kwargs, cache_stats=PipelineStageCacheStats())
+
+
+class TestStageRunPleExclusion:
+    """``StageRunner.run`` must report PLE-excluded stage weight and peak.
+
+    The stage result feeds the pipeline memory breakdown and the
+    ``PipelineStageProfile`` that the ServingCast PP wave memory gate reads, so
+    the host-resident PLE table must be gone from all four downstream views,
+    not just from the per-rank budget in ``ModelRunner``.
+    """
+
+    def test_stage_run_excludes_ple_from_weight_peak_breakdown_and_profile(self):
+        baseline = _run_first_stage(90 * MIB)
+        with_ple = _run_first_stage(90 * MIB, ple_bytes=20 * MIB)
+
+        # StageRunner.run result: weight and peak both drop by the PLE table.
+        assert baseline.weight_size_bytes == 90 * MIB
+        assert with_ple.weight_size_bytes == 70 * MIB
+        assert with_ple.peak_memory_usage_bytes == baseline.peak_memory_usage_bytes - 20 * MIB
+
+        # Pipeline memory breakdown entry carries the deducted bytes.
+        entry = _stage_memory_breakdown_entry(with_ple)
+        assert entry["weight_bytes"] == 70 * MIB
+        assert entry["peak_bytes"] == with_ple.peak_memory_usage_bytes
+
+        # PipelineStageProfile (ServingCast PP wave memory gate) matches.
+        profile = _build_pipeline_profile([with_ple], [])
+        assert profile is not None
+        stage_profile = profile.stages[0]
+        assert stage_profile.weight_bytes == 70 * MIB
+        assert stage_profile.runtime_peak_bytes == with_ple.peak_memory_usage_bytes
+
+    def test_stage_run_without_ple_keeps_weight_identical(self):
+        result = _run_first_stage(90 * MIB)
+
+        assert result.weight_size_bytes == 90 * MIB
+
+
 class TestPipelineMetrics:
+    """``_build_pipeline_metrics`` consumes stage entries that already exclude PLE.
+
+    The exclusion moved to stage weight derivation (``StageRunner`` /
+    ``_stage_device_weight_bytes``), so the summary stage is simply the heaviest
+    post-exclusion stage and the entries must not be deducted a second time.
+    """
+
     def test_summary_never_mixes_stages(self):
-        # Stage 0 peak 90 MiB with a 20 MiB host-resident PLE table, stage 1
-        # peak 100 MiB without PLE. The summary must stay 100 MiB — mixing
-        # stage 0's PLE into stage 1's peak would report 80 MiB.
-        runner = _metrics_runner({0: 20 * MIB, 1: 0})
+        # Stage 0 (70 MiB after its 20 MiB PLE table was excluded) vs stage 1
+        # (100 MiB, no PLE): the summary must stay 100 MiB.
+        runner = _metrics_runner()
         entries = [
-            _stage_entry(0, 90 * MIB, 90 * MIB),
+            _stage_entry(0, 70 * MIB, 70 * MIB),
             _stage_entry(1, 100 * MIB, 100 * MIB),
         ]
         result = _pipeline_result(entries, peak_bytes=100 * MIB, weight_bytes=100 * MIB)
@@ -240,10 +377,10 @@ class TestPipelineMetrics:
         assert metrics.peak_memory_usage_gb == pytest.approx(100 * MIB / 1024**3)
         assert metrics.model_weight_size_gb == pytest.approx(100 * MIB / 1024**3)
 
-    def test_breakdown_entries_carry_per_stage_exclusion(self):
-        runner = _metrics_runner({0: 20 * MIB, 1: 0})
+    def test_breakdown_entries_are_not_deducted_twice(self):
+        runner = _metrics_runner()
         entries = [
-            _stage_entry(0, 90 * MIB, 90 * MIB),
+            _stage_entry(0, 70 * MIB, 70 * MIB),
             _stage_entry(1, 100 * MIB, 100 * MIB),
         ]
         result = _pipeline_result(entries, peak_bytes=100 * MIB, weight_bytes=100 * MIB)
@@ -259,13 +396,12 @@ class TestPipelineMetrics:
         assert metrics.stage_memory_breakdown[0]["activation_bytes"] == MIB
 
     def test_summary_follows_new_heaviest_stage_after_exclusion(self):
-        # Stage 0 peak 100 MiB (30 MiB PLE) drops to 70 MiB; stage 1 peak
-        # 90 MiB then carries the per-rank summary with its own weight. The
-        # pipeline aggregates still describe stage 0 (the pre-deduction
-        # summary), so KV/activation must come from stage 1's entry instead.
-        runner = _metrics_runner({0: 30 * MIB, 1: 0})
+        # Stage 0 was the pre-exclusion summary (100 MiB incl. 30 MiB PLE);
+        # after the per-stage exclusion it is 70 MiB, so stage 1 (90 MiB peak)
+        # carries the per-rank summary with its own weight/kv/activation.
+        runner = _metrics_runner()
         entries = [
-            _stage_entry(0, 100 * MIB, 100 * MIB, kv_cache_bytes=4 * MIB, activation_bytes=MIB),
+            _stage_entry(0, 70 * MIB, 70 * MIB, kv_cache_bytes=4 * MIB, activation_bytes=MIB),
             _stage_entry(1, 85 * MIB, 90 * MIB, kv_cache_bytes=6 * MIB, activation_bytes=2 * MIB),
         ]
         result = _pipeline_result(entries, peak_bytes=100 * MIB, weight_bytes=100 * MIB)
@@ -278,12 +414,12 @@ class TestPipelineMetrics:
         assert metrics.model_activation_size_gb == pytest.approx(2 * MIB / 1024**3)
 
     def test_summary_kv_activation_follow_summary_entry(self):
-        # Same-stage consistency: after the exclusion the summary switches to
-        # stage 1, so KV and activation can no longer quote stage 0's
-        # pipeline aggregates (8 MiB / 4 MiB) next to stage 1's peak.
-        runner = _metrics_runner({0: 20 * MIB, 1: 0})
+        # Same-stage consistency: the summary is stage 1, so KV and activation
+        # can no longer quote stage 0's pipeline aggregates next to stage 1's
+        # peak.
+        runner = _metrics_runner()
         entries = [
-            _stage_entry(0, 90 * MIB, 90 * MIB, kv_cache_bytes=8 * MIB, activation_bytes=4 * MIB),
+            _stage_entry(0, 70 * MIB, 70 * MIB, kv_cache_bytes=8 * MIB, activation_bytes=4 * MIB),
             _stage_entry(1, 100 * MIB, 100 * MIB, kv_cache_bytes=5 * MIB, activation_bytes=2 * MIB),
         ]
         result = _pipeline_result(entries, peak_bytes=100 * MIB, weight_bytes=100 * MIB)
@@ -295,14 +431,14 @@ class TestPipelineMetrics:
 
     def test_summary_per_token_and_fixed_cache_follow_summary_entry(self):
         # Token-capacity estimates divide available memory by per-token bytes,
-        # so per-token KV and fixed cache must come from the same post-deduction
-        # summary stage as the total KV bytes (stage 1 here), not from stage 0.
-        runner = _metrics_runner({0: 20 * MIB, 1: 0})
+        # so per-token KV and fixed cache must come from the same summary stage
+        # as the total KV bytes (stage 1 here), not from stage 0.
+        runner = _metrics_runner()
         entries = [
             _stage_entry(
                 0,
-                90 * MIB,
-                90 * MIB,
+                70 * MIB,
+                70 * MIB,
                 kv_cache_bytes=8 * MIB,
                 kv_cache_per_token_bytes=16.0,
                 indexer_cache_per_token_bytes=2.0,
@@ -327,7 +463,7 @@ class TestPipelineMetrics:
         assert metrics.kv_cache_size_gb == pytest.approx(5 * MIB / 1024**3)
 
     def test_without_ple_metrics_match_pipeline_summary(self):
-        runner = _metrics_runner({})
+        runner = _metrics_runner()
         entries = [
             _stage_entry(0, 90 * MIB, 90 * MIB, kv_cache_bytes=4 * MIB, activation_bytes=MIB),
             _stage_entry(1, 100 * MIB, 100 * MIB, kv_cache_bytes=8 * MIB, activation_bytes=2 * MIB),
