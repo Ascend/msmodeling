@@ -15,6 +15,7 @@
 # -------------------------------------------------------------------------
 
 import unittest
+from dataclasses import replace
 
 import torch
 from tensor_cast.device import TEST_DEVICE
@@ -42,3 +43,28 @@ class CommAnalyticTestCase(unittest.TestCase):
         self.assertEqual(stats["total_bytes_sent"], 192)
         self.assertEqual(stats["total_bytes_received"], 192)
         self.assertEqual(stats["message_size_bytes"], 192)
+
+    def test_all_reduce_uses_configured_latency_floor(self):
+        """comm_fixed_latency_s floors a collective below the bandwidth model."""
+        x = torch.randn([2, 8], device="meta", dtype=torch.float16)
+        floor_s = 500e-6
+        floored_device = replace(
+            TEST_DEVICE,
+            name="TEST_DEVICE_COMM_FLOOR",
+            static_cost=replace(TEST_DEVICE.static_cost, comm_fixed_latency_s=floor_s),
+        )
+
+        def _all_reduce_time(device_profile):
+            perf_model = AnalyticPerformanceModel(device_profile)
+            with (
+                Runtime(perf_model, device_profile) as runtime,
+                torch.no_grad(),
+            ):
+                torch.ops.tensor_cast.all_reduce(x, 0, [0, 1])
+            return runtime.event_list[0].perf_results["analytic"].execution_time_s
+
+        baseline_s = _all_reduce_time(TEST_DEVICE)
+        floored_s = _all_reduce_time(floored_device)
+
+        self.assertLess(baseline_s, floor_s)
+        self.assertAlmostEqual(floored_s, floor_s, places=9)

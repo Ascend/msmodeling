@@ -13,6 +13,9 @@ runtime_options:
       - sigmoid
   dense_ffn:
     boundary_operators:
+    - add_rms_norm2
+    - add_rms_norm_dynamic_quant2_symmetric
+    - add_rms_norm_quant2
     - rms_norm
     - rms_norm_dynamic_quant_symmetric
     - rms_norm_quant

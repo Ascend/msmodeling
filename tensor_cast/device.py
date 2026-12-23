@@ -81,6 +81,15 @@ class StaticCost:
     mma_op_cost_s: float = 0
     gp_op_cost_s: float = 0
     comm_op_cost_s: float = 0
+    # Measured per-collective latency floor (seconds). The analytic collective
+    # model is bandwidth/latency driven and predicts sub-100us cost for small
+    # payloads, but an eager (non-graph) HCCL dispatch on A3 measures ~350us per
+    # all_reduce regardless of payload size. This field raises the modeled cost
+    # of a collective to at least that floor. Keep 0 by default: it is a
+    # calibration knob for profiles whose captures show the eager dispatch cost,
+    # and it must not be enabled for decode/graph-mode calibration where the
+    # same collectives are an order of magnitude cheaper.
+    comm_fixed_latency_s: float = 0
 
 
 def _normalize_perf_ops(perf_ops: Dict[PerfDType, float], perf_name: str) -> Dict[PerfDType, float]:

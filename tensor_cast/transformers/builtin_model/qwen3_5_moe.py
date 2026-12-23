@@ -17,7 +17,7 @@
 import torch
 
 from ...model_config import MoEFieldNames
-
+from ...layers.minimax_m3_attention import GemmaRMSNormFusedWrapper
 from ...utils import exact_division
 from ..custom_model_registry import (
     ModelProfile,
@@ -55,6 +55,27 @@ def _set_qwen3_5_linear_attn_tp_size(model):
                     f"head_v_dim={module.head_v_dim}."
                 )
             module.tensor_cast_tp_size = tp_size
+
+
+def _fuse_qwen3_5_rmsnorm_modules(model) -> int:
+    """Swap Qwen3.5 RMSNorm modules for the fused ``rms_norm`` wrapper.
+
+    Qwen3.5 uses the Gemma-style ``(1 + weight)`` RMSNorm. Left as-is, eager
+    simulation traces the decomposed graph (to_copy/pow/mean/rsqrt/mul) and
+    charges every elementwise step, which inflated prefill elementwise time by
+    ~2x versus the fused AddRmsNormBias / GemmaRmsNorm kernels in production.
+    """
+    replaced = 0
+    for module in model._inner.modules():
+        # Never descend into an already-wrapped norm: its `_inner` child is the
+        # original Qwen3_5RMSNorm and would be wrapped again in an endless nest.
+        if isinstance(module, GemmaRMSNormFusedWrapper):
+            continue
+        for child_name, child in list(module.named_children()):
+            if type(child).__name__ == "Qwen3_5RMSNorm":
+                setattr(module, child_name, GemmaRMSNormFusedWrapper(child))
+                replaced += 1
+    return replaced
 
 
 def _get_qwen3_5_layer_type(layer) -> str:
@@ -256,9 +277,16 @@ def patch_method_for_qwen3_5(model):
         else:
             raise ValueError(f"Unknown layer_type: {layer_type}")
 
-        hidden_states = residual + hidden_states
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        post_attention_norm = self.post_attention_layernorm
+        if isinstance(post_attention_norm, GemmaRMSNormFusedWrapper):
+            # vLLM fuses the residual add with the following RMSNorm into
+            # AddRmsNormBias; model that as one add_rms_norm2 op instead of a
+            # standalone add followed by a decomposed normalization.
+            hidden_states, residual = post_attention_norm(hidden_states, residual)
+        else:
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = post_attention_norm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         if isinstance(hidden_states, tuple):
             hidden_states, _ = hidden_states
@@ -273,9 +301,21 @@ def patch_method_for_qwen3_5(model):
         kwargs["image_features"] = None
         return original_methods[type(self)](self, *args, **kwargs)
 
+    def _patched_mlp_forward(self, x):
+        # vLLM computes SiLU(gate) * up inside a single SwiGlu kernel; without
+        # the fusion the graph charges a separate silu plus a full-tensor mul.
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if getattr(getattr(self, "config", None), "hidden_act", "silu") in ("silu", "swish"):
+            hidden_states = torch.ops.tensor_cast.swiglu(gate, up)
+        else:
+            hidden_states = self.act_fn(gate) * up
+        return self.down_proj(hidden_states)
+
     # Model-specific monkey patches required for TensorCast simulation:
     # - linear attention op routing and mask behavior for compile stability
     # - VL placeholder-mask relaxation for meta execution
+    # - fused SwiGLU activation for the dense MLP
     Qwen3_5TextModel._update_linear_attn_mask = _patched_update_linear_attn_mask
     Qwen3_5MoeTextModel._update_linear_attn_mask = _patched_update_linear_attn_mask
     Qwen3_5GatedDeltaNet.forward = _patched_linear_attn_forward
@@ -285,7 +325,12 @@ def patch_method_for_qwen3_5(model):
     for cls in target_classes:
         cls.get_placeholder_mask = _patched_get_placeholder_mask
 
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5MLP
+
+    Qwen3_5MLP.forward = _patched_mlp_forward
+
     _set_qwen3_5_linear_attn_tp_size(model)
+    _fuse_qwen3_5_rmsnorm_modules(model)
 
 
 register_model_profile(

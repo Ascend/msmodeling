@@ -830,6 +830,39 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     return properties
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.add_rms_norm.default)
+def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    # Fused residual add + RMSNorm: one residual add on top of the norm core.
+    x = op_invoke_info.args[0]
+    assert isinstance(x, torch.Tensor)
+    num_rows, row_width = _norm_rows_and_width(x)
+    properties = op_invoke_info.get_memory_access_properties()
+    _accumulate_compute_ops(properties, torch.float32, gp_ops=_rmsnorm_ops(num_rows, row_width) + x.numel())
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.add_rms_norm2.default)
+def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    # Same kernel as add_rms_norm; the second output only returns the summed
+    # residual, which the fused kernel already has in registers.
+    x = op_invoke_info.args[0]
+    assert isinstance(x, torch.Tensor)
+    num_rows, row_width = _norm_rows_and_width(x)
+    properties = op_invoke_info.get_memory_access_properties()
+    _accumulate_compute_ops(properties, torch.float32, gp_ops=_rmsnorm_ops(num_rows, row_width) + x.numel())
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.swiglu.default)
+def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    # SiLU(gate) * up in one pass: sigmoid + mul for the gate, then the product.
+    gate = op_invoke_info.args[0]
+    assert isinstance(gate, torch.Tensor)
+    properties = op_invoke_info.get_memory_access_properties()
+    _accumulate_compute_ops(properties, gate.dtype, gp_ops=gate.numel() * 7)
+    return properties
+
+
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.rms_norm_dynamic_quant_mxfp8.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.add_rms_norm_dynamic_quant_mxfp8.default)
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.add_rms_norm_dynamic_quant2_mxfp8.default)
@@ -3144,6 +3177,13 @@ def _estimate_collective_comm(
         and context.communication_override is not None
         and comm_result.statistics.get("message_size_bytes", 0) > 0
     ):
+        latency_floor_s = getattr(device_profile.static_cost, "comm_fixed_latency_s", 0.0)
+        if latency_floor_s > 0.0:
+            # Measured eager-dispatch floor: a collective cannot finish faster
+            # than the calibrated per-collective latency, whatever the payload
+            # size. Skipped alongside the static cost when a measured
+            # communication override already bills the real collective cost.
+            result.execution_time_s = max(result.execution_time_s, latency_floor_s)
         result.execution_time_s += device_profile.static_cost.comm_op_cost_s
     return result
 

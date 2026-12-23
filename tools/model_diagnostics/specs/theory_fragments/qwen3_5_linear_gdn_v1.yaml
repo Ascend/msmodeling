@@ -23,7 +23,7 @@ stages:
           OUTPUT[1]: {shape: "[T, Lk_lin, Klin]", dtype: ACT}
     runtime:
       boundary_operators: [rms_norm, rms_norm_dynamic_quant_symmetric, rms_norm_quant]
-      ignored_operator_groups: [norm_math_with_add, sigmoid_scaffold, quantization, dtype_cast, slice_select, cat_split, layout_permute, shape_views, tensor_storage, broadcast_shapes]
+      ignored_operator_groups: [norm_math_with_add, sigmoid_scaffold, quantization, dtype_cast, slice_select, cat_split, rms_norm_kernels, layout_permute, shape_views, tensor_storage, broadcast_shapes]
       ignored_operators:
         - linear_attn_causal_conv
         - linear_attn_causal_conv_update
