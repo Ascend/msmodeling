@@ -74,12 +74,26 @@ class LoadGenConfig:
     # before the simulation starts).
     images: list | None = None
 
+    def __post_init__(self):
+        if (
+            not isinstance(self.num_input_tokens, int)
+            or isinstance(self.num_input_tokens, bool)
+            or self.num_input_tokens < 1
+        ):
+            raise ValueError("num_input_tokens must be a positive integer")
+
 
 @dataclass
 class ServingConfig:
     max_concurrency: int = 100
     block_size: int = 128
     max_tokens_budget: int = 8192
+
+    def __post_init__(self):
+        for field_name in ("max_concurrency", "block_size", "max_tokens_budget"):
+            value = getattr(self, field_name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{field_name} must be a positive integer")
 
 
 @dataclass

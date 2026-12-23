@@ -136,6 +136,38 @@ class TestServingConfig(unittest.TestCase):
         self.assertEqual(config.max_tokens_budget, 16384)
 
 
+class TestConfigValueValidation(unittest.TestCase):
+    def test_load_gen_config_rejects_non_positive_num_input_tokens(self):
+        for value in (0, -1, True, 1.5):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "num_input_tokens must be a positive integer"),
+            ):
+                LoadGenConfig(
+                    load_gen_type="fixed_length",
+                    num_requests=1,
+                    num_input_tokens=value,
+                    num_output_tokens=8,
+                    request_rate=1.0,
+                )
+
+    def test_serving_config_rejects_non_positive_values(self):
+        cases = [
+            ("max_concurrency", 0),
+            ("max_concurrency", -1),
+            ("block_size", 0),
+            ("block_size", True),
+            ("max_tokens_budget", 0),
+            ("max_tokens_budget", -8),
+        ]
+        for field_name, value in cases:
+            with (
+                self.subTest(field=field_name, value=value),
+                self.assertRaisesRegex(ValueError, f"{field_name} must be a positive integer"),
+            ):
+                ServingConfig(**{field_name: value})
+
+
 class TestModelConfig(unittest.TestCase):
     def test_model_config_accepts_non_mtp_and_mtp_values(self):
         non_mtp = ModelConfig(name="non-mtp", num_mtp_tokens=0, mtp_acceptance_rate=[])
