@@ -216,6 +216,8 @@ class UserInputConfig:
     op_efficiency_profile: Optional[str] = None
     export_op_efficiency: Optional[str] = None
     op_efficiency_match: str = "invocation"
+    decode_only: bool | None = None
+    """Phase of requests supplied by a disaggregated runner. `decode` describes the default request."""
 
     @property
     def capture_op_efficiency_invocations(self) -> bool:

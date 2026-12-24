@@ -16,7 +16,7 @@
 
 import logging
 import unittest
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from unittest.mock import MagicMock, Mock, patch
 
@@ -790,6 +790,19 @@ class TestTaskRunner(unittest.TestCase):
         row = decode_df.iloc[0]
         self.assertEqual(row["concurrency"], 2)
         self.assertIsNone(row["ttft"])
+
+    def test_run_disagg_passes_each_phase_to_model_construction(self):
+        self.args.disagg = True
+        self.args.ttft_limits = 1000
+        self.args.tpot_limits = 50
+        task_runner = ParallelRunner(self.args, executor_class=ThreadPoolExecutor)
+
+        with patch.object(task_runner, "_build_model_runner", return_value=None) as build:
+            task_runner.run_disagg()
+
+        configs = [call.args[0] for call in build.call_args_list]
+        self.assertEqual([getattr(config, "decode_only", None) for config in configs], [False, True])
+        self.assertEqual([config.decode for config in configs], [False, False])
 
     def test_run_disagg_disables_mtp_for_prefill_only(self):
         """Standalone disaggregated Prefill must not model speculative decoding."""

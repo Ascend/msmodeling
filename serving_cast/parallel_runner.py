@@ -37,6 +37,7 @@ from tensor_cast.device import DeviceProfile
 from serving_cast.service.multimodal import UndeployableCandidateError
 from tensor_cast.layers.parallel_linear import InvalidHeadParallelismError
 from tensor_cast.model_config import InvalidLocalTPError
+from .service.disagg_throughput_optimizer import DisaggThroughputOptimizer
 from .service.optimizer_factory import OptimizerFactory
 from .service.optimizer_summary import OptimizerSummary
 from .service.pd_ratio_throughput_optimizer import PDRatioThroughputOptimizer
@@ -1215,18 +1216,15 @@ class ParallelRunner:
                 task_optimizer_data.acceptance_length = None
 
             resolved_disagg_mode = self.args.disagg if disagg_mode is None else disagg_mode
-            if (
-                resolved_disagg_mode
-                and task_optimizer_data.ttft_limits is None
-                and user_input.speculative_method == "dspark"
-            ):
-                # The target RequestInfo adds the verification query separately.
-                # Draft attention owns its query window too, but needs the same
-                # representative history (including the generated-output midpoint).
+            if resolved_disagg_mode:
                 user_input = copy.copy(user_input)
-                user_input.context_length = (
-                    task_optimizer_data.get_decode_context_length() + task_optimizer_data.output_length // 2
-                )
+                user_input.decode_only = DisaggThroughputOptimizer.is_decode_phase(task_optimizer_data)
+                if user_input.decode_only and user_input.speculative_method == "dspark":
+                    # The target RequestInfo and draft attention add their own query windows.
+                    # Both use the same history, including the generated-output midpoint.
+                    user_input.context_length = (
+                        task_optimizer_data.get_decode_context_length() + task_optimizer_data.output_length // 2
+                    )
             # 2. Build one static-shape runner. Each shape is evaluated once and
             # then served from the latency table, so dynamic calibration only adds
             # expensive forwards for current large-model searches.

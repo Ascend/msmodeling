@@ -97,6 +97,10 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
     name = "disaggregation"
 
     @staticmethod
+    def is_decode_phase(optimizer_data: OptimizerData) -> bool:
+        return optimizer_data.ttft_limits is None
+
+    @staticmethod
     def _is_unbounded_prefill(optimizer_data: OptimizerData) -> bool:
         """Whether Prefill should model one full-concurrency forward."""
         return (
@@ -127,8 +131,7 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
         return super().run(optimizer_data, batch_range)
 
     def get_inference_info(self, optimizer_data: OptimizerData) -> OptimizerSummary:
-        # check prefill or decode
-        decode_flag = optimizer_data.ttft_limits is None
+        decode_flag = self.is_decode_phase(optimizer_data)
         adaptive = self._uses_adaptive_verification(optimizer_data)
         variable_input_mode = optimizer_data.length_distribution is not None
         composition_rows = []
@@ -563,7 +566,7 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
         return summary
 
     def _uses_adaptive_verification(self, optimizer_data: OptimizerData) -> bool:
-        return super()._uses_adaptive_verification(optimizer_data) and optimizer_data.ttft_limits is None
+        return super()._uses_adaptive_verification(optimizer_data) and self.is_decode_phase(optimizer_data)
 
     def _get_pp_inference_info(
         self,
