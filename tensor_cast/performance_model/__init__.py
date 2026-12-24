@@ -3286,7 +3286,9 @@ def _estimate_pipeline_send_recv(
     efficiency = topology.comm_efficiency
     if op_efficiency is not None:
         efficiency = op_efficiency.communication_efficiency(efficiency, payload_bytes)
-    bandwidth_bytes_ps = topology.bandwidth_bytes_ps * efficiency
+    # PP models one transfer against the tier budget, not a two-rank collective.
+    # This is a modeling assumption, not a measured point-to-point link rate.
+    bandwidth_bytes_ps = topology.transfer_bandwidth_bytes_ps * efficiency
     if bandwidth_bytes_ps <= 0:
         raise ValueError(f"Invalid pipeline transfer bandwidth for topology {topology_idx}: {bandwidth_bytes_ps}.")
 

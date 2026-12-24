@@ -38,7 +38,7 @@ from tensor_cast.core.input_generator import (
 )
 from tensor_cast.core.model_runner import ModelRunner, ModelRunnerMetrics, _spec_decode_skips_runner_sampler
 from tensor_cast.core.user_config import UserInputConfig
-from tensor_cast.device import DeviceProfile
+from tensor_cast.device import A5, DeviceProfile
 from tensor_cast.memory_accounting import CacheMemoryEntry, CacheMemoryInventory
 from tensor_cast.model_config import (
     AttentionQuantConfig,
@@ -2209,6 +2209,32 @@ def test_pipeline_send_recv_estimator_records_p2p_statistics():
     assert result.statistics["target_rank"] == 2
     assert result.statistics["source_stage_id"] == 0
     assert result.statistics["target_stage_id"] == 1
+
+
+@pytest.mark.parametrize(
+    ("device_profile", "target_rank", "topology_idx", "link_count"),
+    [
+        pytest.param(A5.A950_486T_96G, 1, 2, 7, id="pod-same-mesh"),
+        pytest.param(A5.A950_486T_96G, 8, 1, 8, id="pod-cross-mesh"),
+        pytest.param(A5.A850_486T_112G_FM16, 1, 0, 15, id="non-pod-fm16"),
+    ],
+)
+def test_pipeline_send_recv_uses_bandwidth_at_selected_tier(device_profile, target_rank, topology_idx, link_count):
+    perf_model = AnalyticPerformanceModel(device_profile)
+    hidden_states = torch.empty(2, 1024, 1024, dtype=torch.float16, device="meta")
+
+    with Runtime(perf_model, device_profile) as runtime:
+        torch.ops.tensor_cast.pipeline_send_recv(hidden_states, 0, target_rank, 0, 1)
+
+    result = runtime.event_list[0].perf_results["analytic"]
+    expected_bandwidth = 56 * link_count * 1e9 * 0.85
+    assert result.statistics["topology_idx"] == topology_idx
+    assert result.statistics["bandwidth_bytes_ps"] == pytest.approx(expected_bandwidth)
+    assert result.execution_time_s == pytest.approx(
+        bytes_of_tensor(hidden_states) / expected_bandwidth
+        + device_profile.comm_grid.topologies[topology_idx].latency_s
+        + device_profile.static_cost.comm_op_cost_s
+    )
 
 
 def test_pipeline_send_recv_estimator_handles_empty_payload_and_invalid_rank():

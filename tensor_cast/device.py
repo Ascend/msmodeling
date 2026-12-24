@@ -37,6 +37,13 @@ class InterconnectTopology:
     latency_s: float
     comm_efficiency: float = 1.0
     type: InterconnectType = InterconnectType.CLOS
+    local_mesh_bandwidth_bytes_ps: float | None = None
+
+    @property
+    def transfer_bandwidth_bytes_ps(self) -> float:
+        if self.local_mesh_bandwidth_bytes_ps is not None:
+            return self.local_mesh_bandwidth_bytes_ps
+        return self.bandwidth_bytes_ps
 
 
 @dataclass
@@ -611,6 +618,8 @@ class A5:
             },
         )
 
+        # Both SERVER_UB grids model mixed routing without a separate local mesh budget.
+        # The POD override below does not apply to these profiles.
         SERVER_UB_128 = CommGrid(
             # 0: 5808, 1: FullMesh mixed with 5808 routing
             grid=torch.arange(128).reshape(16, 8),  # up to 128 devices
@@ -675,7 +684,9 @@ class A5:
                     comm_efficiency=0.85,
                 ),
                 2: InterconnectTopology(
-                    bandwidth_bytes_ps=56 * 15 * 1e9,  # TODO(jgong5): support hybrid 7-port FullMesh and 8-port CLOS
+                    bandwidth_bytes_ps=56 * 15 * 1e9,
+                    # Within the mesh, the other eight links route through the outer tier.
+                    local_mesh_bandwidth_bytes_ps=56 * 7 * 1e9,
                     latency_s=2.3 * 1e-6,  # count in routing with Unions (shorter than 5808)
                     comm_efficiency=0.85,
                     type=InterconnectType.FULL_MESH,

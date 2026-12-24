@@ -18,6 +18,7 @@
 
 import builtins
 import importlib.util
+import re
 import unittest
 from unittest import TestCase
 from unittest.mock import patch
@@ -49,3 +50,16 @@ class TestRenderHardwareProfileComparison(TestCase):
         txt = osum.render_hardware_profile_comparison(["__no_such_profile_for_ut__"])
         self.assertIn("__no_such_profile_for_ut__", txt)
         self.assertIn("-", txt)
+
+    @unittest.skipUnless(_torch_installed(), "torch not installed")
+    def test_comm_bandwidth_reports_effective_transfer_rate_for_pod_and_non_pod(self):
+        expected = {
+            "ATLAS_950_486T_96G": "190.4 | 380.8 | 333.2",
+            "ATLAS_850_486T_112G_FM16": "714",
+        }
+        txt = osum.render_hardware_profile_comparison(list(expected))
+
+        for device, bandwidth in expected.items():
+            with self.subTest(device=device):
+                row = next(line for line in txt.splitlines() if device in line)
+                self.assertRegex(row, rf"\|\s*{re.escape(bandwidth)}\s*\|$")

@@ -28,6 +28,7 @@ from tensor_cast.device import (
     InterconnectType,
     StaticCost,
 )
+from tensor_cast.performance_model.comm_analytic import CommAnalyticModel
 from tensor_cast.utils import DTYPE_FP4, DTYPE_FP8
 
 # ---------------------------------------------------------------------------
@@ -658,6 +659,19 @@ class A5InterconnectTestCase(unittest.TestCase):
         self.assertEqual(t.latency_s, 2.3 * 1e-6)
         self.assertEqual(t.comm_efficiency, 0.85)
         self.assertEqual(t.type, InterconnectType.FULL_MESH)
+
+    def test_pod_1k_collective_uses_only_links_at_its_selected_tier(self):
+        model = CommAnalyticModel(A5.A950_486T_96G)
+        payload = torch.empty(1024, device="meta")
+        local = model.all_gather(payload, 0, list(range(8))).statistics
+        partial_mesh = model.all_gather(payload, 0, list(range(4))).statistics
+        across_meshes = model.all_gather(payload, 0, list(range(16))).statistics
+        self.assertEqual(local["topology_tier"], 2)
+        self.assertEqual(local["bandwidth_bytes_ps"], 56 * 7 * 1e9 * 0.85)
+        self.assertEqual(partial_mesh["topology_tier"], 2)
+        self.assertAlmostEqual(partial_mesh["bandwidth_bytes_ps"] / 1e9, 56 * 3 * 0.85)
+        self.assertEqual(across_meshes["topology_tier"], 1)
+        self.assertEqual(across_meshes["bandwidth_bytes_ps"], 56 * 8 * 1e9 * 0.85)
 
     def test_pod_1k_max_devices(self):
         self.assertEqual(A5.Interconnect.POD_1K.grid.numel(), 1024)

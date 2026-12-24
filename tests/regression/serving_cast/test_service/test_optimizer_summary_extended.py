@@ -1132,8 +1132,8 @@ class TestRenderHardwareProfileComparisonStubbedImports(TestCase):
             memory_size_bytes=96 * (1024**3),
             comm_grid=SimpleNamespace(
                 topologies={
-                    0: SimpleNamespace(bandwidth_bytes_ps=120e9, comm_efficiency=0.8),
-                    3: SimpleNamespace(bandwidth_bytes_ps=60e9, comm_efficiency=0.92),
+                    0: SimpleNamespace(transfer_bandwidth_bytes_ps=120e9, comm_efficiency=0.8),
+                    3: SimpleNamespace(transfer_bandwidth_bytes_ps=60e9, comm_efficiency=0.92),
                 },
                 grid=_grid((2, 4)),
             ),
@@ -1147,7 +1147,7 @@ class TestRenderHardwareProfileComparisonStubbedImports(TestCase):
             memory_efficiency=0.5,
             memory_size_bytes=32 * (1024**3),
             comm_grid=SimpleNamespace(
-                topologies={1: SimpleNamespace(bandwidth_bytes_ps=30e9, comm_efficiency=0.61)},
+                topologies={1: SimpleNamespace(transfer_bandwidth_bytes_ps=30e9, comm_efficiency=0.61)},
                 grid=_grid((8,)),
             ),
         )
@@ -1203,7 +1203,7 @@ class TestRenderHardwareProfileComparisonStubbedImports(TestCase):
             memory_efficiency=1.0,
             memory_size_bytes=128 * (1024**3),
             comm_grid=SimpleNamespace(
-                topologies={0: SimpleNamespace(bandwidth_bytes_ps=10e9, comm_efficiency=0.55)},
+                topologies={0: SimpleNamespace(transfer_bandwidth_bytes_ps=10e9, comm_efficiency=0.55)},
                 grid=_grid((4, 2)),
             ),
         )

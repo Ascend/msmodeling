@@ -113,8 +113,9 @@ class CommAnalyticModel(PerformanceModel):
                 and self.op_efficiency.communication_override is not None
             ):
                 latency = 0.0
-        effective_bandwidth = topology.bandwidth_bytes_ps * efficiency
+        effective_bandwidth = topology.transfer_bandwidth_bytes_ps * efficiency
         if topology.type == InterconnectType.FULL_MESH:
+            # Unlike PP transfers, collectives scale the mesh budget by the participating peer fraction.
             group_size = len(group)
             max_group_size = math.prod(self.comm_grid.grid.shape[topology_idx:])
             effective_bandwidth *= (group_size - 1) / (max_group_size - 1)

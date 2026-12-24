@@ -1350,7 +1350,7 @@ def render_hardware_profile_comparison(device_names: list[str]) -> str:
         parts = []
         for idx in sorted(profile.comm_grid.topologies):
             topology = profile.comm_grid.topologies[idx]
-            eff_bw_gbs = topology.bandwidth_bytes_ps * topology.comm_efficiency / 1e9
+            eff_bw_gbs = topology.transfer_bandwidth_bytes_ps * topology.comm_efficiency / 1e9
             parts.append(_fmt_compact_num(eff_bw_gbs))
         return " | ".join(parts) if parts else "-"
 
@@ -1386,7 +1386,7 @@ def render_hardware_profile_comparison(device_names: list[str]) -> str:
             "  Notes:",
             "  - Cube/Vector Compute: nominal BF16 peak x compute_efficiency (FP16 peak if BF16 unset).",
             "  - HBM BW: nominal HBM bandwidth x memory_efficiency.",
-            "  - Comm BW: effective GB/s per topology (bandwidth_bytes_ps x comm_efficiency / 1e9), in topology order.",
+            "  - Comm BW: base transfer bandwidth x comm_efficiency, in GB/s and topology order.",
             "    Example: 50 x 0.7 = 35 GB/s.",
         ]
     )
