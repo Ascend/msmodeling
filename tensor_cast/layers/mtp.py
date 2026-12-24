@@ -27,7 +27,19 @@ from .sampler import Sampler, SamplingMetadata, select_lm_head_hidden_states
 from .utils import ModelWrapperBase
 
 
+def _split_mtp_output(output):
+    if not isinstance(output, tuple):
+        return output, None
+    # Only the (hidden_states, topk_indices) contract carries routing indices.
+    indices = output[1] if len(output) == 2 else None
+    if not isinstance(indices, torch.Tensor) or indices.dtype not in (torch.int32, torch.int64):
+        indices = None
+    return output[0], indices
+
+
 class MultiTokenPredictorLayer(torch.nn.Module):
+    captures_topk = True
+
     def __init__(self, hf_config, mtp_block: torch.nn.Module):
         super().__init__()
         self.emb_norm = torch.nn.RMSNorm(hf_config.hidden_size, eps=hf_config.rms_norm_eps)
@@ -50,19 +62,20 @@ class MultiTokenPredictorLayer(torch.nn.Module):
 
         hidden_states = self.linear_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
 
-        hidden_states = self.mtp_block(
+        capture_mtp_topk = kwargs.pop("_capture_mtp_topk", False)
+        block_output = self.mtp_block(
             hidden_states,
             position_ids=position_ids,
             position_embeddings=position_embeddings,
             **kwargs,
         )
-        if isinstance(hidden_states, tuple):
-            hidden_states = hidden_states[0]
-
-        return hidden_states
+        hidden_states, indices = _split_mtp_output(block_output)
+        return (hidden_states, indices) if capture_mtp_topk else hidden_states
 
 
 class BailingV3MultiTokenPredictorLayer(torch.nn.Module):
+    captures_topk = True
+
     def __init__(self, hf_config, mtp_block: torch.nn.Module):
         super().__init__()
         del hf_config
@@ -78,6 +91,7 @@ class BailingV3MultiTokenPredictorLayer(torch.nn.Module):
         **kwargs,
     ):
         del mtp_input_ids
+        capture_mtp_topk = kwargs.pop("_capture_mtp_topk", False)
         hidden_states = self.mtp_block(
             inputs_embeds,
             previous_hidden_states,
@@ -85,9 +99,8 @@ class BailingV3MultiTokenPredictorLayer(torch.nn.Module):
             position_embeddings=position_embeddings,
             **kwargs,
         )
-        if isinstance(hidden_states, tuple):
-            hidden_states = hidden_states[0]
-        return hidden_states
+        hidden_states, indices = _split_mtp_output(hidden_states)
+        return (hidden_states, indices) if capture_mtp_topk else hidden_states
 
 
 class HcStreamMultiTokenPredictorLayer(MultiTokenPredictorLayer):
@@ -200,19 +213,18 @@ class HcStreamMultiTokenPredictorLayer(MultiTokenPredictorLayer):
         if self.hc_mult > 1:
             hidden_states = hidden_states.unsqueeze(2).expand(-1, -1, self.hc_mult, -1).contiguous()
 
+        capture_mtp_topk = kwargs.pop("_capture_mtp_topk", False)
         hidden_states = self.mtp_block(
             hidden_states,
             position_ids=position_ids,
             position_embeddings=position_embeddings,
             **kwargs,
         )
-        if isinstance(hidden_states, tuple):
-            hidden_states = hidden_states[0]
-
+        hidden_states, indices = _split_mtp_output(hidden_states)
         if self.hc_mult > 1:
             hidden_states = torch.ops.tensor_cast.mhc_head(hidden_states)
 
-        return hidden_states
+        return (hidden_states, indices) if capture_mtp_topk else hidden_states
 
 
 class Qwen4ExpMultiTokenPredictorLayer(MultiTokenPredictorLayer):
@@ -255,17 +267,18 @@ class Qwen4ExpMultiTokenPredictorLayer(MultiTokenPredictorLayer):
         # model's stream initialization (Qwen4ExpTextModel.forward).
         hidden_states = hidden_states.repeat(1, 1, self.hc_count)
 
+        capture_mtp_topk = kwargs.pop("_capture_mtp_topk", False)
         hidden_states = self.mtp_block(
             hidden_states,
             position_ids=position_ids,
             position_embeddings=position_embeddings,
             **kwargs,
         )
-        if isinstance(hidden_states, tuple):
-            hidden_states = hidden_states[0]
+        hidden_states, indices = _split_mtp_output(hidden_states)
 
         # Reduce the stream bundle back to [B, S, D].
-        return self.hc_mixer(hidden_states)
+        hidden_states = self.hc_mixer(hidden_states)
+        return (hidden_states, indices) if capture_mtp_topk else hidden_states
 
 
 def _resolve_mtp_layer_cls(hf_config, mtp_block):
@@ -418,11 +431,19 @@ class MultiTokenPredictor(torch.nn.Module):
         inputs_embeds: Optional[torch.Tensor] = None,
         position_embeddings: Optional[torch.Tensor] = None,
         spec_step_idx: int = 0,
+        *,
+        capture_topk_indices: bool = False,
+        physical_layer_idx: Optional[int] = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        hidden_states = self.layers[spec_step_idx](
+        layer_idx = spec_step_idx if physical_layer_idx is None else physical_layer_idx
+        layer = self.layers[layer_idx]
+        capture = capture_topk_indices and getattr(layer, "captures_topk", False)
+        if capture:
+            kwargs["_capture_mtp_topk"] = True
+        layer_output = layer(
             inputs_embeds,
             positions,
             previous_hidden_states,
@@ -433,11 +454,17 @@ class MultiTokenPredictor(torch.nn.Module):
             spec_step_idx=spec_step_idx,
             **kwargs,
         )
-        intermediate_hidden_states = hidden_states
+        if capture:
+            intermediate_hidden_states, topk_indices = layer_output
+        else:
+            intermediate_hidden_states = layer_output[0] if isinstance(layer_output, tuple) else layer_output
+            topk_indices = None
         sampling_metadata: Optional[SamplingMetadata] = kwargs.get("sampling_metadata")
         assert sampling_metadata is not None, "No sampling metadata given for MTP"
-        hidden_states = select_lm_head_hidden_states(hidden_states, sampling_metadata, mode="proposal")
+        hidden_states = select_lm_head_hidden_states(intermediate_hidden_states, sampling_metadata, mode="proposal")
         hidden_states = self.lm_head(hidden_states)
+        if capture_topk_indices:
+            return hidden_states, intermediate_hidden_states, topk_indices
         return hidden_states, intermediate_hidden_states
 
 
@@ -478,6 +505,22 @@ class MtpWrapper(ModelWrapperBase):
     def get_rotary_emb(self):
         return _find_text_rotary_emb(self._inner)
 
+    def _run_proposal(self, i, input_ids, position_ids, hidden_states, inputs_embeds, position_embeddings, kwargs):
+        if i >= self.mtp.num_mtp_layers:
+            kwargs["physical_layer_idx"] = i % self.mtp.num_mtp_layers
+        return self.mtp.forward(
+            input_ids,
+            position_ids,
+            hidden_states,
+            inputs_embeds,
+            position_embeddings=position_embeddings,
+            spec_step_idx=i,
+            **kwargs,
+        )
+
+    def _proposal_runner(self, attention_meta):
+        return self._run_proposal
+
     def forward(
         self,
         input_ids: Optional[torch.Tensor],
@@ -497,10 +540,12 @@ class MtpWrapper(ModelWrapperBase):
             **kwargs,
         )
         next_tokens = self.sampler(logits, sampling_metadata)
+        num_speculative_tokens = self.mtp_config.speculative_token_count
+        run_proposal = self._proposal_runner(kwargs.get("attention_meta"))
         # The first target-model pass returns target tokens plus one bonus token per request.
         # This model assumes every speculative token is accepted and feeds the last returned token forward.
         output = torch.empty(
-            [next_tokens.size(0), self.mtp_config.num_mtp_layers + 1],
+            [next_tokens.size(0), num_speculative_tokens + 1],
             dtype=torch.long,
             device=next_tokens.device,
         )
@@ -513,7 +558,7 @@ class MtpWrapper(ModelWrapperBase):
                 hidden_states,
                 position_ids,
             )
-        for i in range(self.mtp_config.num_mtp_layers):
+        for i in range(num_speculative_tokens):
             if input_ids is not None:
                 input_ids = torch.ops.tensor_cast.shift_and_update_input_ids(
                     input_ids, sampling_metadata.query_start_loc, next_tokens
@@ -525,15 +570,10 @@ class MtpWrapper(ModelWrapperBase):
                     sampling_metadata.query_start_loc,
                     update_embeds,
                 )
-            logits, hidden_states = self.mtp.forward(
-                input_ids,
-                position_ids,
-                hidden_states,
-                mtp_inputs_embeds,
-                position_embeddings=position_embeddings,
-                spec_step_idx=i,
-                **kwargs,
+            mtp_kwargs = dict(kwargs)
+            logits, hidden_states = run_proposal(
+                i, input_ids, position_ids, hidden_states, mtp_inputs_embeds, position_embeddings, mtp_kwargs
             )
-            next_tokens = self.sampler(logits, sampling_metadata, mode="proposal")
+            next_tokens = self.sampler(logits, mtp_kwargs["sampling_metadata"], mode="proposal")
             output[:, i + 1] = next_tokens[:, -1]
         return output

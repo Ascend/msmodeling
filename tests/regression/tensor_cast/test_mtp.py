@@ -21,10 +21,13 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from parameterized import parameterized
+from tensor_cast.core.input_generator import RequestInfo, generate_inputs_varlen
 from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.layers.deepseek_v4 import HyperConnectedMultiTokenPredictorLayer
 from tensor_cast.layers.mtp import (
+    BailingV3MultiTokenPredictorLayer,
     HcStreamMultiTokenPredictorLayer,
+    MtpWrapper,
     MultiTokenPredictorLayer,
     Qwen4ExpMultiTokenPredictorLayer,
     _build_position_embeddings,
@@ -33,8 +36,10 @@ from tensor_cast.layers.mtp import (
     _rotary_emb_accepts_dtype,
 )
 from tensor_cast.layers.sampler import SamplingMetadata
+from tensor_cast.model_config import MtpConfig
 from tensor_cast.patch_torch import patch_torch
 from tensor_cast.transformers.custom_model_registry import get_mtp_block_module_name
+from tensor_cast.transformers.model import CausalLmWrapper
 
 from .test_common import (
     create_attn_metadata_and_kv_cache,
@@ -268,6 +273,173 @@ class TestRotaryEmbeddingSignature(unittest.TestCase):
         model = VlModel()
 
         assert _find_text_rotary_emb(model) is model.language_model.rotary_emb
+
+
+class _ProposalBlock(torch.nn.Module):
+    def __init__(self, hf_config, layer_idx):
+        super().__init__()
+        self.layer_idx = layer_idx
+
+    def forward(self, hidden_states, *, spec_step_idx, **kwargs):
+        states = torch.zeros_like(hidden_states)
+        states[..., (self.layer_idx + spec_step_idx // 2) % 3] = 1
+        if spec_step_idx == 0:
+            return states, torch.tensor([[7, 3]])
+        return states
+
+
+class _ProposalRotaryEmbedding(torch.nn.Module):
+    def forward(self, hidden_states, position_ids):
+        return None
+
+
+class _ProposalTarget(torch.nn.Module):
+    def __init__(self, hf_config):
+        super().__init__()
+        self.block = _ProposalBlock(hf_config, 0)
+        self.layer = torch.nn.Module()
+        self.layer.rotary_emb = _ProposalRotaryEmbedding()
+
+    def forward(self, input_ids, position_ids, inputs_embeds, **kwargs):
+        states = torch.tensor([[[1.0, 0.0, 0.0]]])
+        return states, states
+
+
+@pytest.mark.parametrize(
+    "queries, offsets",
+    [
+        ([(2, True)], [0, 2]),
+        ([(5, True)], [0, 5]),
+        ([(5, True), (3, True)], [0, 5, 8]),
+        ([(3, False), (5, True)], [0, 3, 8]),
+        ([(5, True), (3, False)], [0, 5, 8]),
+        ([(1, True)], [0, 1]),
+    ],
+)
+def test_zero_step_mtp_projects_request_tails(queries, offsets):
+    class PackedTarget(_ProposalTarget):
+        def forward(self, input_ids, **kwargs):
+            return (torch.eye(8)[input_ids],)
+
+    config = SimpleNamespace(
+        model_type="deepseek_v3", num_hidden_layers=1, hidden_size=8, vocab_size=8, rms_norm_eps=1e-6
+    )
+    mtp = MtpConfig(2, "_ProposalBlock", 0)
+    model = SimpleNamespace(
+        is_vl_model=False,
+        num_hidden_layers=0,
+        model_config=SimpleNamespace(
+            mtp_config=mtp,
+            hf_config=config,
+            mla_config=None,
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1, tensor_parallel_size=1, decode_context_parallel_size=1
+            ),
+        ),
+    )
+    requests = [RequestInfo(q, 16, is_decode=decode) for q, decode in queries]
+    metadata = generate_inputs_varlen(model, requests, block_size=128)["sampling_metadata"]
+    assert metadata.query_start_loc.tolist() == offsets
+    assert metadata.spec_decode_metadata is None
+    expected = torch.tensor(offsets[1:]) - 1
+    assert metadata.selected_token_indices.numel() == len(requests)
+    torch.testing.assert_close(metadata.selected_token_indices, expected)
+
+    target = CausalLmWrapper(config, PackedTarget(config))
+    with torch.no_grad():
+        target.lm_head.weight.copy_(torch.eye(8))
+    projected = []
+    target.lm_head.register_forward_pre_hook(lambda _, args: projected.append(args[0].shape))
+    wrapper = MtpWrapper(mtp, config, target)
+    for layer in wrapper.mtp.layers:
+        layer.register_forward_pre_hook(lambda *_: pytest.fail("zero steps must not run proposals"))
+    ids = torch.arange(offsets[-1]).unsqueeze(0)
+    output = wrapper(ids, ids, sampling_metadata=metadata)
+    assert projected == [(1, len(requests), 8)]
+    assert output.shape == (len(requests), 1)
+    torch.testing.assert_close(output[:, 0], expected)
+
+
+@pytest.fixture
+def proposal_wrapper():
+    hf_config = SimpleNamespace(num_hidden_layers=1, hidden_size=3, vocab_size=3, rms_norm_eps=1e-6)
+    wrapper = MtpWrapper(MtpConfig(2, "_ProposalBlock", 4), hf_config, _ProposalTarget(hf_config))
+    with torch.no_grad():
+        wrapper.mtp.lm_head.weight.copy_(torch.eye(3))
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "layer_cls",
+    [
+        MultiTokenPredictorLayer,
+        BailingV3MultiTokenPredictorLayer,
+        HcStreamMultiTokenPredictorLayer,
+        Qwen4ExpMultiTokenPredictorLayer,
+        HyperConnectedMultiTokenPredictorLayer,
+    ],
+)
+def test_mtp_capture_stops_at_layer_and_preserves_reduction(proposal_wrapper, layer_cls):
+    if layer_cls is Qwen4ExpMultiTokenPredictorLayer:
+        pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
+
+    class StrictBlock(torch.nn.Module):
+        def forward(
+            self,
+            hidden,
+            previous=None,
+            *,
+            position_ids,
+            position_embeddings,
+            spec_step_idx,
+            sampling_metadata,
+            input_ids=None,
+        ):
+            if spec_step_idx == 0:
+                return hidden, torch.tensor([[7, 3]])
+            if spec_step_idx == 1:
+                return hidden, torch.zeros(1, 2)
+            return hidden
+
+    config = SimpleNamespace(hidden_size=3, rms_norm_eps=1e-5, hc_mult=2, hc_count=2, hc_lowrank=2)
+    mtp = proposal_wrapper.mtp
+    mtp.layers[0] = layer_cls(config, StrictBlock())
+    ids = torch.zeros((1, 1), dtype=torch.long)
+    args = (ids, ids, torch.zeros(1, 1, 3))
+    kwargs = {"sampling_metadata": SamplingMetadata()}
+    logits, states = mtp(*args, **kwargs)
+    captured_logits, captured_states, indices = mtp(*args, capture_topk_indices=True, **kwargs)
+    assert captured_states.shape == states.shape == (1, 1, 3)
+    assert captured_logits.shape == logits.shape
+    torch.testing.assert_close(indices, torch.tensor([[7, 3]]))
+    for step in (1, 2):
+        assert mtp(*args, spec_step_idx=step, physical_layer_idx=0, capture_topk_indices=True, **kwargs)[2] is None
+
+
+def test_mtp_positive_rollout_requires_physical_layer():
+    with pytest.raises(ValueError, match="physical"):
+        _ = MtpConfig(0, num_speculative_tokens=1).speculative_token_count
+
+
+def test_mtp_wrapper_cycles_physical_layers_without_resetting_proposal_step(proposal_wrapper):
+    input_ids = torch.zeros((1, 1), dtype=torch.long)
+    assert proposal_wrapper(input_ids, input_ids, sampling_metadata=SamplingMetadata()).tolist() == [[0, 1, 2, 2, 0]]
+
+
+def test_multi_token_predictor_topk_is_optional_and_direct_indices_stay_strict(proposal_wrapper):
+    input_ids = torch.zeros((1, 1), dtype=torch.long)
+    args = (input_ids, input_ids, torch.zeros(1, 1, 3))
+    kwargs = {"sampling_metadata": SamplingMetadata()}
+    mtp = proposal_wrapper.mtp
+
+    logits, states = mtp(*args, **kwargs)
+    captured_logits, captured_states, indices = mtp(*args, capture_topk_indices=True, **kwargs)
+    torch.testing.assert_close(captured_logits, logits)
+    torch.testing.assert_close(captured_states, states)
+    torch.testing.assert_close(indices, torch.tensor([[7, 3]]))
+    assert mtp(*args, spec_step_idx=1, capture_topk_indices=True, **kwargs)[2] is None
+    with pytest.raises(IndexError):
+        mtp(*args, spec_step_idx=2, **kwargs)
 
 
 class MtpTestMixin:

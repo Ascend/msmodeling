@@ -198,6 +198,63 @@ def test_selected_token_indices_for_lmhead(qwen3_32b_lmhead_attention_transforme
     assert outputs.shape == output_shape
 
 
+@pytest.mark.parametrize("generate", [generate_inputs, generate_inputs_varlen])
+@pytest.mark.parametrize("steps", [0, 1, 4])
+def test_mtp_explicit_verification_window(generate, steps):
+    model = _fake_mtp_input_model()
+    model.model_config.mtp_config.num_speculative_tokens = steps
+    inputs = generate(model, [RequestInfo(5, 16, is_decode=True)], block_size=128)
+    spec = inputs["sampling_metadata"].spec_decode_metadata
+    if steps == 0:
+        assert spec is None
+        if generate is generate_inputs:
+            assert inputs["sampling_metadata"].selected_token_indices is None
+    else:
+        assert spec.num_speculative_tokens == steps
+        assert spec.logits_indices.tolist() == list(range(4 - steps, 5))
+
+
+def test_varlen_zero_step_mtp_samples_once_per_request():
+    model = _fake_mtp_input_model()
+    model.model_config.mtp_config.num_speculative_tokens = 0
+    requests = [RequestInfo(5, 16, is_decode=True), RequestInfo(3, 12, is_decode=True)]
+    metadata = generate_inputs_varlen(model, requests, block_size=128)["sampling_metadata"]
+    logits = torch.empty(1, 8, 8, device="meta")
+    assert Sampler()(logits, metadata).shape == (2, 1)
+
+
+def test_zero_step_mtp_preserves_prefill_selection():
+    model = _fake_mtp_input_model()
+    model.model_config.mtp_config.num_speculative_tokens = 0
+    requests = [RequestInfo(3, 3, is_decode=False), RequestInfo(5, 5, is_decode=False)]
+    metadata = generate_inputs_varlen(model, requests, block_size=128)["sampling_metadata"]
+    assert metadata.spec_decode_metadata is None
+    assert metadata.selected_token_indices.numel() == 2
+
+
+@pytest.mark.parametrize("mtp", [None, SimpleNamespace(num_mtp_layers=0), MtpConfig(0)])
+def test_varlen_ordinary_decode_keeps_all_rows(mtp):
+    model = _fake_mtp_input_model()
+    model.model_config.mtp_config = mtp
+    requests = [RequestInfo(3, 3, is_decode=False), RequestInfo(5, 16, is_decode=True)]
+    metadata = generate_inputs_varlen(model, requests, block_size=128)["sampling_metadata"]
+    assert metadata.spec_decode_metadata is None
+    assert metadata.selected_token_indices.numel() == 6
+
+
+def test_mtp_explicit_mixed_window_requires_all_decode_rows():
+    model = _fake_mtp_input_model()
+    model.model_config.mtp_config.num_speculative_tokens = 4
+    requests = [RequestInfo(3, 3, is_decode=False), RequestInfo(5, 16, is_decode=True)]
+    inputs = generate_inputs_varlen(model, requests, block_size=128)
+    spec = inputs["sampling_metadata"].spec_decode_metadata
+    assert spec.verification_lens == (1, 5)
+    assert spec.logits_indices.tolist() == [2, 3, 4, 5, 6, 7]
+    requests[1] = RequestInfo(3, 16, is_decode=True)
+    with pytest.raises(ValueError, match="full verification window"):
+        generate_inputs_varlen(model, requests, block_size=128)
+
+
 def test_generate_inputs_mtp_decode_does_not_select_all_packed_rows_for_target_lm_head():
     inputs = generate_inputs(
         _fake_mtp_input_model(),

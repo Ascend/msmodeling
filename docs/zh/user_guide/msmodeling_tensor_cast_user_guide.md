@@ -98,6 +98,10 @@ TensorCast 支持通过 `--speculative-method {dflash,dspark}` 启用 DFlash 或
 
 > 补充：MTP 建议优先使用统一接口 `--speculative-method mtp --num-speculative-tokens N`（与原有 `--num-mtp-tokens` 语义等价）。旧入口 `--num-mtp-tokens` 与新入口 `--speculative-method` / `--num-speculative-tokens` 不可混用；选用 `mtp` 时必须同时配置 `--num-speculative-tokens`。原有 `--num-mtp-tokens` 目前仍可单独兼容使用，后续版本将逐步弃用。新入口 `--speculative-method` 取值为 `{mtp,dflash,dspark}`。
 
+**仅限 Python 的 `MtpConfig`：** `num_mtp_layers` 指物理层数。逻辑步数 N（`num_speculative_tokens`）默认等于物理层数。N 大于 0 时至少需要一层，步数超过层数时按顺序循环使用。显式设置 N 为 0 时，每个请求只返回一个目标 token，不生成草稿。这不改变 CLI 中 `--num-mtp-tokens 0` 关闭 MTP 的行为。
+
+N 大于 0 时，完整验证窗口为每个 Decode 请求的最后 N+1 行。纯 Decode 批次中任一请求不足 N+1 行时，整批按普通方式采样。混合批次中每个 Prefill 请求取末行，每个 Decode 请求必须有完整窗口。
+
 **示例（Decode、DFlash）：**
 
 ```bash

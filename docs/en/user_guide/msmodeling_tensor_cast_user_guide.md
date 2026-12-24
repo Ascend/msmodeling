@@ -98,6 +98,10 @@ TensorCast supports Dflash or DSpark draft speculative decoding simulation throu
 
 > Note: For MTP, you are advised to use the unified interface `--speculative-method mtp --num-speculative-tokens N` (semantically equivalent to the original `--num-mtp-tokens`). The legacy entry point `--num-mtp-tokens` cannot be combined with the new entry points `--speculative-method` and `--num-speculative-tokens`. When you select `mtp`, you must also configure `--num-speculative-tokens`. The original `--num-mtp-tokens` is still supported on its own for compatibility and will be gradually deprecated in later versions. The new entry point `--speculative-method` accepts `{mtp,dflash,dspark}`.
 
+**Python `MtpConfig` only:** `num_mtp_layers` counts physical layers. The logical step count N (`num_speculative_tokens`) defaults to that count. A positive N requires at least one layer. Steps cycle through the layers in order. Setting N explicitly to zero returns one target token per request without generating drafts. The CLI option `--num-mtp-tokens 0` still disables MTP.
+
+For positive N, the full verification window covers the last N+1 rows of each decode request. In a decode-only batch, if any request has fewer rows, the entire batch uses ordinary sampling. In a mixed batch, each prefill request contributes its last row and each decode request must have a full window.
+
 **Example (Decode, Dflash):**
 
 ```bash

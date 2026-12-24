@@ -591,6 +591,17 @@ class MtpConfig:
     # None for auto mode, we would use the last decoder layer
     # class name as the mtp block module name
     mtp_block_module_name: Optional[str] = None
+    num_speculative_tokens: Optional[int] = None
+
+    @property
+    def speculative_token_count(self) -> int:
+        """Return rollout length independently of the checkpoint's block count."""
+        if self.num_speculative_tokens is None:
+            return self.num_mtp_layers
+        count = max(int(self.num_speculative_tokens), 0)
+        if count and self.num_mtp_layers <= 0:
+            raise ValueError("A positive MTP rollout requires at least one physical layer")
+        return count
 
 
 @dataclasses.dataclass

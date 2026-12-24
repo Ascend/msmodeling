@@ -110,7 +110,7 @@ def _spec_decode_skips_runner_sampler(model: object, input_kwargs: dict) -> bool
             return DflashWrapper._is_decode_step(input_kwargs)
         if isinstance(node, MtpWrapper):
             # MTP always samples internally (self.sampler = Sampler() in __init__).
-            # Its forward returns [batch, num_mtp_layers+1] token IDs, not logits.
+            # Its forward returns [batch, speculative_token_count + 1] token IDs, not logits.
             return True
         node = getattr(node, "_inner", None)
     return False

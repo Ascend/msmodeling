@@ -167,6 +167,11 @@ def _build_spec_decode_metadata(
     )
 
 
+def _mtp_token_count(model_config):
+    mtp = getattr(model_config, "mtp_config", None)
+    return getattr(mtp, "speculative_token_count", mtp.num_mtp_layers) if mtp else 0
+
+
 def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
     # TODO merge generate_inputs and generate_inputs_varlen
     # for now, unify the function signatures, Firstly.
@@ -263,7 +268,7 @@ def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
         if request.image_batch_size is not None or request.image_height is not None or request.image_width is not None:
             logger.warning("For non-VL models, the parameter input of the image is ignored")
     model_config = model.model_config
-    num_mtp_tokens = model_config.mtp_config.num_mtp_layers if model_config.mtp_config else 0
+    num_mtp_tokens = _mtp_token_count(model_config)
     draft_block = int(model_config.draft_block_size()) if config_has_draft_spec(model_config) else 0
     # SpecDecodeMetadata uses specs+bonus window aligned with existing Sampler.
     # DSpark sample_from_anchor=True semantically proposes B tokens, but verify window
@@ -2375,8 +2380,7 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
     requests: List[RequestInfo], each dict represents a request, containing keys: query_len, seq_len, is_decode
     """
     model_config = model.model_config
-    mtp = getattr(model_config, "mtp_config", None)
-    num_mtp_tokens = mtp.num_mtp_layers if mtp else 0
+    num_mtp_tokens = _mtp_token_count(model_config)
     draft_block = int(model_config.draft_block_size()) if config_has_draft_spec(model_config) else 0
     dflash_spec_tokens = max(draft_block - 1, 0)
 
@@ -2701,6 +2705,13 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
         sampling_meta.selected_token_indices = None
     elif num_mtp_tokens > 0 and all(is_decode_list):
         sampling_meta.selected_token_indices = None
+    elif (
+        num_mtp_tokens == 0
+        and any(is_decode_list)
+        and getattr(getattr(model_config, "mtp_config", None), "num_speculative_tokens", None) is not None
+    ):
+        # An explicit zero-step rollout still samples one target token per request.
+        sampling_meta.selected_token_indices = query_start_loc[1:] - 1
     else:
         selected_token_indices = []
 

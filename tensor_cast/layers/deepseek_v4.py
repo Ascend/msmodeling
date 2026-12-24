@@ -28,7 +28,7 @@ from .mla import (
     MultiheadLatentAttentionTensorCast,
     _resolve_sparse_topk_limit,
 )
-from .mtp import MultiTokenPredictorLayer
+from .mtp import MultiTokenPredictorLayer, _split_mtp_output
 from .quant_linear import TensorCastQuantLinear
 from .utils import apply_static_quant_linear, ModelWrapperBase
 
@@ -1756,29 +1756,6 @@ class HyperConnectedMultiTokenPredictorLayer(MultiTokenPredictorLayer):
         self.hc_head_base = torch.nn.Parameter(torch.empty(self.hc_mult, dtype=torch.float32))
         self.hc_head_scale = torch.nn.Parameter(torch.empty(1, dtype=torch.float32))
 
-    def _run_mtp_block(
-        self,
-        hidden_states: torch.Tensor,
-        position_ids: torch.Tensor,
-        position_embeddings: Optional[torch.Tensor],
-        mtp_input_ids: Optional[torch.Tensor],
-        **kwargs,
-    ) -> torch.Tensor:
-        """Normalize decoder output to the hidden stream consumed by the HC head."""
-        output = self.mtp_block(
-            hidden_states,
-            position_ids=position_ids,
-            position_embeddings=position_embeddings,
-            input_ids=mtp_input_ids,
-            **kwargs,
-        )
-        if isinstance(output, tuple):
-            # GLM5NextTextDecoderLayer returns (hidden_states, topk_indices).
-            # Its MTP sparse layers use full indexers, so the predictor only
-            # consumes the hidden stream; the auxiliary indices are unused here.
-            return output[0]
-        return output
-
     def forward(
         self,
         inputs_embeds: torch.Tensor,
@@ -1798,13 +1775,15 @@ class HyperConnectedMultiTokenPredictorLayer(MultiTokenPredictorLayer):
         # DeepseekV4Model.forward).
         hidden_states = hidden_states.unsqueeze(2).repeat(1, 1, self.hc_mult, 1)
 
-        hidden_states = self._run_mtp_block(
+        capture_mtp_topk = kwargs.pop("_capture_mtp_topk", False)
+        output = self.mtp_block(
             hidden_states,
             position_ids=position_ids,
             position_embeddings=position_embeddings,
-            mtp_input_ids=mtp_input_ids,
+            input_ids=mtp_input_ids,
             **kwargs,
         )
+        hidden_states, indices = _split_mtp_output(output)
 
         # HC-reduce [B,S,Hc,D] -> [B,S,D] so the downstream lm_head receives
         # the standard hidden-size tensor (mirrors ParallelHead.hc_head and
@@ -1818,4 +1797,4 @@ class HyperConnectedMultiTokenPredictorLayer(MultiTokenPredictorLayer):
             self.hc_eps,
         )
 
-        return hidden_states
+        return (hidden_states, indices) if capture_mtp_topk else hidden_states
