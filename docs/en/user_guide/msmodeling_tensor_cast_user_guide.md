@@ -446,6 +446,8 @@ A5's `W4A8_MXFP` uses MXFP4 weights and dynamic MXFP8 E4M3 activations, with one
 
 For VL models, you can set `--image-batch-size`, `--image-height`, and `--image-width` together to describe the number and resolution of the input images. For text-only models, you can omit these parameters.
 
+**Constant folding with `--compile`:** Even with constant inputs, this pass does not replace these runtime communication operations with constants: `all_gather`, `all_reduce`, `all_to_all`, `reduce_scatter`, `pp_sp_all_gather`, `moe_allgather_comm`, `pipeline_send_recv`, and `kv_offload_transfer`. Unused outputs can still be removed. This rule does not guarantee a communication charge in the end-to-end estimate.
+
 Run `python -m cli.inference.text_generate --help` for details.
 
 #### Export and override Roofline operator efficiencies

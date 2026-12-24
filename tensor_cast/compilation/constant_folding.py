@@ -14,6 +14,17 @@ from torch.fx import GraphModule, Node
 
 from .memory_registration import inherit_static_weight_origin
 
+_RUNTIME_COMMUNICATION_OPS = {
+    "tensor_cast::all_gather",
+    "tensor_cast::all_reduce",
+    "tensor_cast::all_to_all",
+    "tensor_cast::reduce_scatter",
+    "tensor_cast::pp_sp_all_gather",
+    "tensor_cast::moe_allgather_comm",
+    "tensor_cast::pipeline_send_recv",
+    "tensor_cast::kv_offload_transfer",
+}
+
 
 def replace_node_with_constant(
     gm: torch.fx.GraphModule,
@@ -97,6 +108,11 @@ class MetaConstantFolder(torch.fx.Interpreter):
         # 1. Handle nodes that are not foldable
         if node.op == "placeholder":
             return self.unknown_value  # This value is not known
+
+        # Communication still occurs at runtime even when all inputs are constant.
+        if node.op == "call_function" and isinstance(node.target, torch._ops.OpOverload):
+            if node.target.name() in _RUNTIME_COMMUNICATION_OPS:
+                return self.unknown_value
 
         if node.op == "output":
             # Just execute the output node to complete the trace

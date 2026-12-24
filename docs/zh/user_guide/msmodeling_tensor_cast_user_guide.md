@@ -439,6 +439,8 @@ A5 的 `W4A8_MXFP` 使用 MXFP4 权重、动态 MXFP8 E4M3 激活，两侧每 32
 
 对于 VL 模型，可同时设置 `--image-batch-size`、`--image-height` 和 `--image-width` 来描述输入图像数量与分辨率；纯文本模型可省略这些参数。
 
+**`--compile` 的常量折叠：** 即使输入为常量，常量折叠也不会把以下运行时通信替换为常量：`all_gather`、`all_reduce`、`all_to_all`、`reduce_scatter`、`pp_sp_all_gather`、`moe_allgather_comm`、`pipeline_send_recv` 和 `kv_offload_transfer`。未使用的输出仍可能被移除；该规则不保证端到端计费。
+
 运行 `python -m cli.inference.text_generate --help` 查看详情。
 
 #### 导出和覆盖 Roofline 算子利用率
