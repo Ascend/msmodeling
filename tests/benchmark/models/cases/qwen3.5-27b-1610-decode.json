@@ -2,8 +2,8 @@
   "type": "text",
   "name": "qwen3.5-27b-1610-decode",
   "description": "Qwen3.5-27B 1610 decode, 3 queries, qlen=4, ctx=16500, TP=2, W8A8, MTP=3, compile",
-  "initial_time_s": 0.027995,
-  "baseline_time_s": 0.03434,
+  "initial_time_s": 0.024843,
+  "baseline_time_s": 0.024843,
   "initial_tolerance": 0.1,
   "baseline_tolerance": 0.2,
   "operator_top_n": 10,
@@ -69,12 +69,12 @@
   "operators": [
     {
       "name": "tensor_cast.static_quant_linear.default",
-      "total_time_s": 0.009223,
+      "total_time_s": 0.009118,
       "num_calls": 137
     },
     {
       "name": "aten.mm.default",
-      "total_time_s": 0.00485,
+      "total_time_s": 0.004843,
       "num_calls": 4
     },
     {
@@ -84,7 +84,7 @@
     },
     {
       "name": "tensor_cast.linear_attn_recurrent_gated_delta_rule.default",
-      "total_time_s": 0.00197,
+      "total_time_s": 0.001966,
       "num_calls": 48
     },
     {
@@ -93,29 +93,29 @@
       "num_calls": 19
     },
     {
-      "name": "aten.mul.Tensor",
-      "total_time_s": 0.001065,
-      "num_calls": 455
-    },
-    {
-      "name": "prims.convert_element_type.default",
-      "total_time_s": 0.000831253,
-      "num_calls": 361
+      "name": "tensor_cast.quantize.default",
+      "total_time_s": 0.000448,
+      "num_calls": 204
     },
     {
       "name": "aten.add.Tensor",
-      "total_time_s": 0.0007381839999999999,
-      "num_calls": 345
+      "total_time_s": 0.00023,
+      "num_calls": 103
     },
     {
-      "name": "tensor_cast.quantize.default",
-      "total_time_s": 0.000593672,
-      "num_calls": 271
+      "name": "aten.mul.Tensor",
+      "total_time_s": 0.0002,
+      "num_calls": 97
     },
     {
-      "name": "aten.pow.Tensor_Scalar",
-      "total_time_s": 0.000430829,
-      "num_calls": 179
+      "name": "tensor_cast.swiglu.default",
+      "total_time_s": 0.000174,
+      "num_calls": 67
+    },
+    {
+      "name": "tensor_cast.add_rms_norm2.default",
+      "total_time_s": 0.000171,
+      "num_calls": 69
     }
   ]
 }

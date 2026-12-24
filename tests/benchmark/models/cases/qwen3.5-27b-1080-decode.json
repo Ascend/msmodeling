@@ -2,8 +2,8 @@
   "type": "text",
   "name": "qwen3.5-27b-1080-decode",
   "description": "Qwen3.5-27B 1080P decode, 8 queries, qlen=4, ctx=16500, TP=2, W8A8, MTP=3, compile",
-  "initial_time_s": 0.035076,
-  "baseline_time_s": 0.03984,
+  "initial_time_s": 0.031335,
+  "baseline_time_s": 0.031335,
   "initial_tolerance": 0.1,
   "baseline_tolerance": 0.2,
   "operator_top_n": 10,
@@ -69,22 +69,22 @@
   "operators": [
     {
       "name": "tensor_cast.static_quant_linear.default",
-      "total_time_s": 0.009302,
+      "total_time_s": 0.009196,
       "num_calls": 137
     },
     {
       "name": "tensor_cast.attention.default",
-      "total_time_s": 0.004971000000000001,
+      "total_time_s": 0.00497,
       "num_calls": 19
     },
     {
       "name": "aten.mm.default",
-      "total_time_s": 0.004869,
+      "total_time_s": 0.004852,
       "num_calls": 4
     },
     {
       "name": "tensor_cast.linear_attn_recurrent_gated_delta_rule.default",
-      "total_time_s": 0.004854,
+      "total_time_s": 0.004842,
       "num_calls": 48
     },
     {
@@ -93,29 +93,29 @@
       "num_calls": 134
     },
     {
-      "name": "aten.mul.Tensor",
-      "total_time_s": 0.001319,
-      "num_calls": 455
-    },
-    {
-      "name": "prims.convert_element_type.default",
-      "total_time_s": 0.001013,
-      "num_calls": 361
+      "name": "tensor_cast.quantize.default",
+      "total_time_s": 0.000514,
+      "num_calls": 204
     },
     {
       "name": "aten.add.Tensor",
-      "total_time_s": 0.00081849,
-      "num_calls": 345
+      "total_time_s": 0.00027,
+      "num_calls": 103
     },
     {
-      "name": "tensor_cast.quantize.default",
-      "total_time_s": 0.0006797899999999999,
-      "num_calls": 271
+      "name": "tensor_cast.swiglu.default",
+      "total_time_s": 0.00024,
+      "num_calls": 67
     },
     {
-      "name": "aten.pow.Tensor_Scalar",
-      "total_time_s": 0.000552212,
-      "num_calls": 179
+      "name": "tensor_cast.add_rms_norm2.default",
+      "total_time_s": 0.000224,
+      "num_calls": 69
+    },
+    {
+      "name": "aten.mul.Tensor",
+      "total_time_s": 0.000209,
+      "num_calls": 97
     }
   ]
 }

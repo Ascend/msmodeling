@@ -2,8 +2,8 @@
   "type": "text",
   "name": "qwen3.5-27b-3515-decode",
   "description": "Qwen3.5-27B 3515 decode, 1 query, qlen=4, ctx=4250, TP=2, W8A8, MTP=3, compile",
-  "initial_time_s": 0.024712,
-  "baseline_time_s": 0.02733,
+  "initial_time_s": 0.021794,
+  "baseline_time_s": 0.021794,
   "initial_tolerance": 0.1,
   "baseline_tolerance": 0.2,
   "operator_top_n": 10,
@@ -69,12 +69,12 @@
   "operators": [
     {
       "name": "tensor_cast.static_quant_linear.default",
-      "total_time_s": 0.009191000000000001,
+      "total_time_s": 0.009086,
       "num_calls": 137
     },
     {
       "name": "aten.mm.default",
-      "total_time_s": 0.004842,
+      "total_time_s": 0.00484,
       "num_calls": 4
     },
     {
@@ -83,39 +83,39 @@
       "num_calls": 134
     },
     {
-      "name": "aten.mul.Tensor",
-      "total_time_s": 0.0009634489999999999,
-      "num_calls": 455
-    },
-    {
       "name": "tensor_cast.linear_attn_recurrent_gated_delta_rule.default",
-      "total_time_s": 0.000816701,
+      "total_time_s": 0.000815,
       "num_calls": 48
     },
     {
-      "name": "prims.convert_element_type.default",
-      "total_time_s": 0.000758418,
-      "num_calls": 361
+      "name": "tensor_cast.quantize.default",
+      "total_time_s": 0.000421,
+      "num_calls": 204
+    },
+    {
+      "name": "tensor_cast.attention.default",
+      "total_time_s": 0.000253,
+      "num_calls": 19
     },
     {
       "name": "aten.add.Tensor",
-      "total_time_s": 0.000706061,
-      "num_calls": 345
+      "total_time_s": 0.000214,
+      "num_calls": 103
     },
     {
-      "name": "tensor_cast.quantize.default",
-      "total_time_s": 0.000559225,
-      "num_calls": 271
+      "name": "aten.mul.Tensor",
+      "total_time_s": 0.000196,
+      "num_calls": 97
     },
     {
-      "name": "aten.pow.Tensor_Scalar",
-      "total_time_s": 0.00038227599999999997,
-      "num_calls": 179
+      "name": "aten.cat.default",
+      "total_time_s": 0.000162,
+      "num_calls": 80
     },
     {
-      "name": "aten.mean.dim",
-      "total_time_s": 0.00037014499999999995,
-      "num_calls": 179
+      "name": "tensor_cast.add_rms_norm2.default",
+      "total_time_s": 0.000149,
+      "num_calls": 69
     }
   ]
 }

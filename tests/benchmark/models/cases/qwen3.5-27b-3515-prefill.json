@@ -2,8 +2,8 @@
   "type": "text",
   "name": "qwen3.5-27b-3515-prefill",
   "description": "Qwen3.5-27B 3515 prefill, 1 query, qlen=3510, TP=2, W8A8, compile",
-  "initial_time_s": 0.415842,
-  "baseline_time_s": 0.4471,
+  "initial_time_s": 0.319937,
+  "baseline_time_s": 0.319937,
   "initial_tolerance": 0.1,
   "baseline_tolerance": 0.3,
   "operator_top_n": 10,
@@ -78,34 +78,9 @@
       "num_calls": 128
     },
     {
-      "name": "aten.mul.Tensor",
-      "total_time_s": 0.040393,
-      "num_calls": 402
-    },
-    {
       "name": "tensor_cast.linear_attn_chunk_gated_delta_rule.default",
-      "total_time_s": 0.029873,
+      "total_time_s": 0.028565,
       "num_calls": 48
-    },
-    {
-      "name": "prims.convert_element_type.default",
-      "total_time_s": 0.029288,
-      "num_calls": 322
-    },
-    {
-      "name": "aten.pow.Tensor_Scalar",
-      "total_time_s": 0.019418,
-      "num_calls": 161
-    },
-    {
-      "name": "tensor_cast.quantize.default",
-      "total_time_s": 0.014568,
-      "num_calls": 256
-    },
-    {
-      "name": "aten.add.Tensor",
-      "total_time_s": 0.014013,
-      "num_calls": 321
     },
     {
       "name": "tensor_cast.attention.default",
@@ -116,6 +91,31 @@
       "name": "tensor_cast.swiglu.default",
       "total_time_s": 0.011242,
       "num_calls": 64
+    },
+    {
+      "name": "tensor_cast.quantize.default",
+      "total_time_s": 0.011172,
+      "num_calls": 192
+    },
+    {
+      "name": "tensor_cast.add_rms_norm2.default",
+      "total_time_s": 0.008846,
+      "num_calls": 64
+    },
+    {
+      "name": "aten.add.Tensor",
+      "total_time_s": 0.007016,
+      "num_calls": 96
+    },
+    {
+      "name": "tensor_cast.rms_norm_quant.default",
+      "total_time_s": 0.003398,
+      "num_calls": 64
+    },
+    {
+      "name": "tensor_cast.linear_attn_causal_conv.default",
+      "total_time_s": 0.003367,
+      "num_calls": 48
     }
   ]
 }

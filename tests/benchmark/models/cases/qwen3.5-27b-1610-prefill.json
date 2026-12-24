@@ -2,8 +2,8 @@
   "type": "text",
   "name": "qwen3.5-27b-1610-prefill",
   "description": "Qwen3.5-27B 1610 prefill, 1 query, qlen=16824, TP=2, W8A8, compile",
-  "initial_time_s": 2.198,
-  "baseline_time_s": 2.099,
+  "initial_time_s": 1.779,
+  "baseline_time_s": 1.779,
   "initial_tolerance": 0.1,
   "baseline_tolerance": 0.3,
   "baseline_max_increase_pct": 0.07,
@@ -70,12 +70,7 @@
   "operators": [
     {
       "name": "tensor_cast.static_quant_linear.default",
-      "total_time_s": 0.7145030000000001,
-      "num_calls": 128
-    },
-    {
-      "name": "tensor_cast.static_quant_linear_all_reduce.default",
-      "total_time_s": 0.331863,
+      "total_time_s": 0.714503,
       "num_calls": 128
     },
     {
@@ -84,39 +79,44 @@
       "num_calls": 16
     },
     {
-      "name": "aten.mul.Tensor",
-      "total_time_s": 0.19054900000000002,
-      "num_calls": 402
-    },
-    {
-      "name": "prims.convert_element_type.default",
-      "total_time_s": 0.13794,
-      "num_calls": 322
+      "name": "tensor_cast.static_quant_linear_all_reduce.default",
+      "total_time_s": 0.331863,
+      "num_calls": 128
     },
     {
       "name": "tensor_cast.linear_attn_chunk_gated_delta_rule.default",
-      "total_time_s": 0.134452,
+      "total_time_s": 0.128185,
       "num_calls": 48
     },
     {
-      "name": "aten.pow.Tensor_Scalar",
-      "total_time_s": 0.09185299999999999,
-      "num_calls": 161
+      "name": "tensor_cast.swiglu.default",
+      "total_time_s": 0.053401,
+      "num_calls": 64
     },
     {
       "name": "tensor_cast.quantize.default",
-      "total_time_s": 0.067887,
-      "num_calls": 256
+      "total_time_s": 0.05209,
+      "num_calls": 192
+    },
+    {
+      "name": "tensor_cast.add_rms_norm2.default",
+      "total_time_s": 0.041911,
+      "num_calls": 64
     },
     {
       "name": "aten.add.Tensor",
-      "total_time_s": 0.064732,
-      "num_calls": 321
+      "total_time_s": 0.0329,
+      "num_calls": 96
     },
     {
-      "name": "tensor_cast.swiglu.default",
-      "total_time_s": 0.053401000000000004,
+      "name": "tensor_cast.rms_norm_quant.default",
+      "total_time_s": 0.015797,
       "num_calls": 64
+    },
+    {
+      "name": "tensor_cast.linear_attn_causal_conv.default",
+      "total_time_s": 0.015766,
+      "num_calls": 48
     }
   ]
 }
