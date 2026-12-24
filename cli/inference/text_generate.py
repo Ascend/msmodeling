@@ -140,7 +140,7 @@ def _run_with_op_efficiency(model_runner, generate_inputs_func, *, profile_path,
         summary.print_info(profile_path)
     if report is not None:
         try:
-            report.export_xlsx(export_path)
+            report.export_xlsx(export_path, profile=profile)
         except ValueError as exc:
             sys.exit(str(exc))
         logging.getLogger(__name__).info("Exported operator efficiency workbook to %s", export_path)

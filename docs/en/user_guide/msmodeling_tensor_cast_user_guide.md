@@ -477,6 +477,8 @@ python -m cli.inference.text_generate tests/assets/model_config/qwen3_dense_0_6b
 
 You can choose any workbook names. Use separate input and output paths, and omit `--export-op-efficiency` for import only. Check `Operator efficiency overrides` in the terminal, compare `[analytic] Execution time` across the two runs, and compare `Duration(us)` in the workbooks for individual operators.
 
+An optional JSON sidecar uses the workbook's full filename plus `.json`, for example `forward-tuned.xlsx.json`. Use `{"includes_static_cost": true}` (also the default without a sidecar) when calibrated components already include static cost. Use `{"includes_static_cost": false}` when overrides represent dynamic work only. The analytic model then adds device scheduling and network startup. For a calibrated fused linear/all-reduce or dispatch/FFN/combine op, it charges one fused launch and retains startup for each modeled communication phase. Operators without an applicable override retain their default costs. Both `text_generate` and `throughput_optimizer` export a sidecar with the profile's cost basis. Keep it with the workbook when moving or reloading the file.
+
 #### Practice Cases and Result Analysis
 
 The following two cases use Hugging Face model IDs to demonstrate how to verify the execution mode, representative operators, input shapes, performance, memory, and bottlenecks from `text_generate` output. `text_generate` constructs only simulated input. It does not read actual text or image files and does not return natural language generation results. The examples disable linear layer quantization. The output values are used only to illustrate the analysis method and are not fixed acceptance thresholds.

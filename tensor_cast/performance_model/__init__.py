@@ -3052,10 +3052,14 @@ def _estimate_default(
     result = _estimate_default_without_static_cost(op_invoke_info, device_profile, op_efficiency=op_efficiency)
     if result.execution_time_s == 0:
         return result
-    # A measured efficiency already includes the operator's static cost.
-    if op_efficiency is not None and (
-        (op_efficiency.compute_source == "override" and result.statistics[StatsKey.COMPUTE] > 0)
-        or (op_efficiency.memory_source == "override" and result.statistics[StatsKey.MEMORY_ACCESS] > 0)
+    # An end-to-end efficiency already includes the operator's static cost.
+    if (
+        op_efficiency is not None
+        and op_efficiency.includes_static_cost
+        and (
+            (op_efficiency.compute_source == "override" and result.statistics[StatsKey.COMPUTE] > 0)
+            or (op_efficiency.memory_source == "override" and result.statistics[StatsKey.MEMORY_ACCESS] > 0)
+        )
     ):
         result.statistics["static_cost_time_s"] = 0.0
         return result
@@ -3163,7 +3167,12 @@ def _estimate_internal_multistream_anchor(
 @register_op_estimator(torch.ops.tensor_cast.reduce_scatter.default, None, supports_op_efficiency=True)
 @register_op_estimator(torch.ops.tensor_cast.all_to_all.default, None, supports_op_efficiency=True)
 def _estimate_collective_comm(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None, communication_context=None
+    op_invoke_info: OpInvokeInfo,
+    device_profile: DeviceProfile,
+    *,
+    op_efficiency=None,
+    communication_context=None,
+    fused=False,
 ) -> PerformanceModel.Result:
     from .comm_analytic import CommAnalyticModel
 
@@ -3172,10 +3181,17 @@ def _estimate_collective_comm(
     comm_model = CommAnalyticModel(device_profile, op_efficiency=context)
     comm_result = comm_model.process_op(op_invoke_info)
     result.combine(comm_result)
+    # A dynamic-only fused op pays the launch at the caller, not per subcollective.
     if not (
         context is not None
-        and context.communication_override is not None
-        and comm_result.statistics.get("message_size_bytes", 0) > 0
+        and (
+            (fused and context.uses_dynamic_only_override)
+            or (
+                context.includes_static_cost
+                and context.communication_override is not None
+                and comm_result.statistics.get("message_size_bytes", 0) > 0
+            )
+        )
     ):
         latency_floor_s = getattr(device_profile.static_cost, "comm_fixed_latency_s", 0.0)
         if latency_floor_s > 0.0:
@@ -3278,7 +3294,11 @@ def _estimate_pipeline_send_recv(
     latency_s = 0.0
     if payload_bytes > 0:
         transfer_time_s = payload_bytes / bandwidth_bytes_ps
-        if op_efficiency is None or op_efficiency.communication_override is None:
+        if (
+            op_efficiency is None
+            or not op_efficiency.includes_static_cost
+            or op_efficiency.communication_override is None
+        ):
             latency_s = topology.latency_s
             transfer_time_s += device_profile.static_cost.comm_op_cost_s + latency_s
 
@@ -3350,23 +3370,36 @@ def _tag_statistics(stats: dict[str, object], prefix: str) -> dict[str, object]:
     return tagged
 
 
-def _combine_linear_all_reduce_results(
-    linear_result: PerformanceModel.Result,
-    comm_result: PerformanceModel.Result,
+def _estimate_fused_linear_all_reduce(
+    linear_info: OpInvokeInfo,
+    comm_info: OpInvokeInfo,
+    device_profile: DeviceProfile,
     overlap_label: str,
     stats_prefix: str,
     time_key: str,
+    *,
+    op_efficiency=None,
 ) -> PerformanceModel.Result:
-    result = PerformanceModel.Result(linear_result.execution_time_s, dict(linear_result.statistics))
-    result.combine(PerformanceModel.Result(comm_result.execution_time_s, dict(comm_result.statistics)))
-    result.statistics = {
+    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
+    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency, fused=True)
+    launch_s = 0.0
+    if op_efficiency is not None and op_efficiency.uses_dynamic_only_override:
+        # The fused launch precedes both branches; it cannot overlap communication.
+        launch_s = linear_result.statistics.get("static_cost_time_s", 0.0)
+        linear_result.execution_time_s -= launch_s
+        linear_result.statistics["static_cost_time_s"] = 0.0
+    statistics = {
         "overlap_model": overlap_label,
         time_key: linear_result.execution_time_s,
         "all_reduce_time_s": comm_result.execution_time_s,
+        **_tag_statistics(linear_result.statistics, stats_prefix),
+        **_tag_statistics(comm_result.statistics, "all_reduce"),
     }
-    result.statistics.update(_tag_statistics(linear_result.statistics, stats_prefix))
-    result.statistics.update(_tag_statistics(comm_result.statistics, "all_reduce"))
-    return result
+    if launch_s:
+        statistics["static_cost_time_s"] = launch_s
+    return PerformanceModel.Result(
+        max(linear_result.execution_time_s, comm_result.execution_time_s) + launch_s, statistics
+    )
 
 
 @register_op_estimator(torch.ops.tensor_cast.matmul_all_reduce.default, None, supports_op_efficiency=True)
@@ -3384,26 +3417,21 @@ def _estimate_matmul_all_reduce(
         None,
         op_invoke_info.out,
     )
-    mm_result = _estimate_default(mm_info, device_profile, op_efficiency=op_efficiency)
-
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
         (op_invoke_info.out, rank, rank_group),
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
-
-    result = PerformanceModel.Result(mm_result.execution_time_s, dict(mm_result.statistics))
-    result.combine(PerformanceModel.Result(comm_result.execution_time_s, dict(comm_result.statistics)))
-    result.statistics = {
-        "overlap_model": "max(matmul, all_reduce)",
-        "matmul_time_s": mm_result.execution_time_s,
-        "all_reduce_time_s": comm_result.execution_time_s,
-    }
-    result.statistics.update(_tag_statistics(mm_result.statistics, "matmul"))
-    result.statistics.update(_tag_statistics(comm_result.statistics, "all_reduce"))
-    return result
+    return _estimate_fused_linear_all_reduce(
+        mm_info,
+        comm_info,
+        device_profile,
+        "max(matmul, all_reduce)",
+        "matmul",
+        "matmul_time_s",
+        op_efficiency=op_efficiency,
+    )
 
 
 @register_op_estimator(torch.ops.tensor_cast.static_quant_linear_all_reduce.default, None, supports_op_efficiency=True)
@@ -3432,22 +3460,20 @@ def _estimate_static_quant_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
-
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
         (op_invoke_info.out, rank, rank_group),
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
-
-    return _combine_linear_all_reduce_results(
-        linear_result,
-        comm_result,
+    return _estimate_fused_linear_all_reduce(
+        linear_info,
+        comm_info,
+        device_profile,
         "max(static_quant_linear, all_reduce)",
         "static_quant_linear",
         "static_quant_linear_time_s",
+        op_efficiency=op_efficiency,
     )
 
 
@@ -3479,22 +3505,20 @@ def _estimate_static_quant_linear_int4_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
-
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
         (op_invoke_info.out, rank, rank_group),
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
-
-    return _combine_linear_all_reduce_results(
-        linear_result,
-        comm_result,
+    return _estimate_fused_linear_all_reduce(
+        linear_info,
+        comm_info,
+        device_profile,
         "max(static_quant_linear_int4, all_reduce)",
         "static_quant_linear_int4",
         "static_quant_linear_int4_time_s",
+        op_efficiency=op_efficiency,
     )
 
 
@@ -3571,22 +3595,20 @@ def _estimate_fp8_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
-
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
         (op_invoke_info.out, rank, rank_group),
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
-
-    return _combine_linear_all_reduce_results(
-        linear_result,
-        comm_result,
+    return _estimate_fused_linear_all_reduce(
+        linear_info,
+        comm_info,
+        device_profile,
         "max(fp8_linear, all_reduce)",
         "fp8_linear",
         "fp8_linear_time_s",
+        op_efficiency=op_efficiency,
     )
 
 
@@ -3621,22 +3643,20 @@ def _estimate_mx_linear_all_reduce(
         None,
         op_invoke_info.out,
     )
-    linear_result = _estimate_default(linear_info, device_profile, op_efficiency=op_efficiency)
-
     comm_info = OpInvokeInfo(
         torch.ops.tensor_cast.all_reduce.default,
         (op_invoke_info.out, rank, rank_group),
         None,
         op_invoke_info.out,
     )
-    comm_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
-
-    return _combine_linear_all_reduce_results(
-        linear_result,
-        comm_result,
+    return _estimate_fused_linear_all_reduce(
+        linear_info,
+        comm_info,
+        device_profile,
         f"max({linear_name}, all_reduce)",
         linear_name,
         f"{linear_name}_time_s",
+        op_efficiency=op_efficiency,
     )
 
 
@@ -3847,10 +3867,10 @@ def _estimate_dfc_common(
                 combine_payload,
             )
             dispatch_result = _estimate_collective_comm(
-                dispatch_info, device_profile, communication_context=op_efficiency
+                dispatch_info, device_profile, communication_context=op_efficiency, fused=True
             )
             combine_result = _estimate_collective_comm(
-                combine_info, device_profile, communication_context=op_efficiency
+                combine_info, device_profile, communication_context=op_efficiency, fused=True
             )
             comm_time_s = dispatch_result.execution_time_s + combine_result.execution_time_s
             comm_mode = "moe_allgather"
@@ -3861,12 +3881,11 @@ def _estimate_dfc_common(
                 None,
                 routed_x,
             )
-            one_a2a_result = _estimate_collective_comm(comm_info, device_profile, communication_context=op_efficiency)
+            one_a2a_result = _estimate_collective_comm(
+                comm_info, device_profile, communication_context=op_efficiency, fused=True
+            )
             comm_time_s = 2 * one_a2a_result.execution_time_s
 
-    # --- Combine: max(compute, memory) + comm ---
-    # Spec formula: T_dfc = max(T_compute, T_memory) + T_comm
-    # No extra static_cost — DFC is a single fused kernel launch.
     roofline_time_s = max(total_compute_s, memory_time_s)
     total_time_s = roofline_time_s + comm_time_s
 
@@ -3884,6 +3903,10 @@ def _estimate_dfc_common(
             "is_compute_bound": total_compute_s > memory_time_s,
         },
     )
+    if op_efficiency is not None and op_efficiency.uses_dynamic_only_override:
+        launch_s = _estimate_static_cost(gmm1_props, device_profile)
+        result.execution_time_s += launch_s
+        result.statistics["static_cost_time_s"] = launch_s
     return result
 
 

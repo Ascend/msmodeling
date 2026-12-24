@@ -10,6 +10,7 @@
 
 """Excel input and reports for operator efficiency calibration."""
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,10 @@ def _xlsx_path(path):
     return path
 
 
+def _metadata_path(path):
+    return path.with_name(f"{path.name}.json")
+
+
 def validate_workbook_options(input_path, output_path, performance_models, match="invocation"):
     if match == "operator" and input_path is None:
         raise OpEfficiencyWorkbookError("--op-efficiency-match operator requires --op-efficiency-profile")
@@ -103,9 +108,21 @@ def load_op_efficiency_profile(path, device, *, match="invocation"):
                 raise ValueError(f"expected device {device!r}")
             if OUTSIDE_SHEET not in workbook.sheetnames:
                 raise ValueError(f"missing {OUTSIDE_SHEET!r} worksheet")
-            if match == "operator":
-                return _read_operator_profile(workbook, path, device)
-            return _read_layer_profile(workbook, path, device)
+            profile = (
+                _read_operator_profile(workbook, path, device)
+                if match == "operator"
+                else _read_layer_profile(workbook, path, device)
+            )
+            metadata_path = _metadata_path(path)
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return profile
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise OpEfficiencyWorkbookError(f"{metadata_path}: {exc}") from exc
+            if not isinstance(metadata, dict) or not isinstance(metadata.get("includes_static_cost"), bool):
+                raise OpEfficiencyWorkbookError(f"{metadata_path}: expected boolean includes_static_cost")
+            return replace(profile, includes_static_cost=metadata["includes_static_cost"])
         finally:
             workbook.close()
     except OpEfficiencyWorkbookError:
@@ -281,7 +298,7 @@ class OpEfficiencyReport:
                 self._outside.append((task_id, None, key, signature, duration, statistics))
         self._offset_us += total_s * 1e6
 
-    def export_xlsx(self, path):
+    def export_xlsx(self, path, *, profile: OpEfficiencyProfile | None = None):
         from openpyxl import Workbook
         from openpyxl.packaging.custom import StringProperty
 
@@ -328,7 +345,7 @@ class OpEfficiencyReport:
         full.freeze_panes = "C2"
         full.auto_filter.ref = full.dimensions
         _format_headers(full[1], {3, 7, 8, 10, 14})
-        _save_workbook(workbook, path)
+        _save_workbook(workbook, path, includes_static_cost=profile is None or profile.includes_static_cost)
 
     def _write_outside_sheet(self, workbook, layer_sheets):
         from openpyxl.styles import Font, PatternFill
@@ -386,16 +403,26 @@ def _format_editable_sheet(sheet):
     validation.add(f"J5:L{max(5, sheet.max_row)}")
 
 
-def _save_workbook(workbook, path):
-    temporary = None
+def _save_workbook(workbook, path, *, includes_static_cost):
+    temporary = []
+    metadata_path = _metadata_path(path)
     try:
         with NamedTemporaryFile(dir=path.parent, suffix=".xlsx", delete=False) as handle:
-            temporary = Path(handle.name)
-        workbook.save(temporary)
-        os.replace(temporary, path)
+            workbook_tmp = Path(handle.name)
+            temporary.append(workbook_tmp)
+        workbook.save(workbook_tmp)
+        with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", suffix=".json", delete=False) as handle:
+            metadata_tmp = Path(handle.name)
+            temporary.append(metadata_tmp)
+            json.dump({"includes_static_cost": includes_static_cost}, handle)
+            handle.write("\n")
+        os.replace(workbook_tmp, path)
+        os.replace(metadata_tmp, metadata_path)
     except OSError as exc:
-        raise ValueError(f"{path}: cannot write workbook; close the target if it is open in Excel: {exc}") from exc
+        raise ValueError(
+            f"{path}: cannot write workbook or sidecar; close the target if it is open in Excel: {exc}"
+        ) from exc
     finally:
         workbook.close()
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        for file in temporary:
+            file.unlink(missing_ok=True)

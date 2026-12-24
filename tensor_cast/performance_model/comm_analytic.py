@@ -107,7 +107,11 @@ class CommAnalyticModel(PerformanceModel):
         latency = topology.latency_s
         if self.op_efficiency is not None:
             efficiency = self.op_efficiency.communication_efficiency(efficiency, payload_bytes)
-            if payload_bytes > 0 and self.op_efficiency.communication_override is not None:
+            if (
+                payload_bytes > 0
+                and self.op_efficiency.includes_static_cost
+                and self.op_efficiency.communication_override is not None
+            ):
                 latency = 0.0
         effective_bandwidth = topology.bandwidth_bytes_ps * efficiency
         if topology.type == InterconnectType.FULL_MESH:

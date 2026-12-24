@@ -14,7 +14,8 @@ import pytest
 import torch
 from openpyxl import load_workbook
 
-from cli.inference import text_generate
+from cli.inference import text_generate, throughput_optimizer
+from tensor_cast import config as tensor_cast_config
 from tensor_cast.device import TEST_DEVICE
 from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
 from tensor_cast.performance_model.bound_analyzer import StatsKey
@@ -60,6 +61,56 @@ def baseline(tmp_path):
     path = tmp_path / "baseline.xlsx"
     export(run_forward(), path)
     return path
+
+
+def test_dynamic_only_workbook_preserves_launch_overhead(baseline):
+    with_workbook = load_workbook(baseline)
+    with_workbook["01_decoder"]["J5"] = 0.4
+    with_workbook.save(baseline)
+    with_workbook.close()
+
+    def first_matmul_time():
+        runtime = run_forward(load_op_efficiency_profile(baseline, TEST_DEVICE.name))
+        return next(
+            event.perf_results["analytic"].execution_time_s
+            for event in runtime.event_list
+            if event.op_invoke_info.func == torch.ops.aten.mm.default
+        )
+
+    metadata = baseline.with_suffix(".xlsx.json")
+    metadata.unlink(missing_ok=True)
+    inclusive_time = first_matmul_time()
+    metadata.write_text('{"includes_static_cost": true}', encoding="utf-8")
+    assert first_matmul_time() == inclusive_time
+    metadata.write_text('{"includes_static_cost": false}', encoding="utf-8")
+    assert first_matmul_time() == pytest.approx(inclusive_time + TEST_DEVICE.static_cost.mma_op_cost_s)
+
+
+@pytest.mark.parametrize("blocked_name", ["report.xlsx", "report.xlsx.json"])
+def test_export_cleans_up_temporary_files_on_replace_failure(tmp_path, blocked_name):
+    target = tmp_path / "report.xlsx"
+    blocked = tmp_path / blocked_name
+    blocked.mkdir()
+    with pytest.raises(ValueError, match="cannot write workbook or sidecar"):
+        export(run_forward(), target)
+    assert blocked.is_dir()
+    assert set(tmp_path.iterdir()) == {blocked, target}
+
+
+@pytest.mark.parametrize("value", ['"false"', "0", "1", "null"])
+def test_profile_requires_boolean_static_cost_metadata(baseline, value):
+    baseline.with_suffix(".xlsx.json").write_text(f'{{"includes_static_cost": {value}}}', encoding="utf-8")
+    with pytest.raises(OpEfficiencyWorkbookError, match="expected boolean includes_static_cost"):
+        load_op_efficiency_profile(baseline, TEST_DEVICE.name)
+
+
+def test_malformed_static_cost_metadata_reports_sidecar_and_coordinates(baseline):
+    metadata = baseline.with_suffix(".xlsx.json")
+    metadata.write_text('{\n  "includes_static_cost": }', encoding="utf-8")
+    with pytest.raises(OpEfficiencyWorkbookError) as error:
+        load_op_efficiency_profile(baseline, TEST_DEVICE.name)
+    assert str(metadata) in str(error.value)
+    assert "line 2 column 27" in str(error.value)
 
 
 def test_layer_roundtrip_and_per_call_cache(baseline, tmp_path):
@@ -181,7 +232,7 @@ def test_cli_workbook_lifecycle(tmp_path, monkeypatch, capsys, flags):
     def run(*options):
         monkeypatch.setattr("sys.argv", [*args, *options])
         text_generate.main()
-        assert "[analytic] Execution time:" in capsys.readouterr().out
+        return next(line for line in capsys.readouterr().out.splitlines() if "[analytic] Execution time:" in line)
 
     run("--export-op-efficiency", str(baseline))
     workbook = load_workbook(baseline)
@@ -191,11 +242,72 @@ def test_cli_workbook_lifecycle(tmp_path, monkeypatch, capsys, flags):
     workbook.remove(workbook[FULL_SHEET])  # A workbook from the core PR has editable sheets only.
     workbook.save(baseline)
     workbook.close()
+    baseline.with_suffix(".xlsx.json").write_text('{"includes_static_cost": false}', encoding="utf-8")
     options = ("--op-efficiency-profile", str(baseline))
     run(*options)
     assert not result.exists()
-    run(*options, "--export-op-efficiency", str(result))
-    assert len(load_op_efficiency_profile(result, TEST_DEVICE.name).cells) == 1
+    tuned_time = run(*options, "--export-op-efficiency", str(result))
+    profile = load_op_efficiency_profile(result, TEST_DEVICE.name)
+    assert len(profile.cells) == 1
+    assert profile.includes_static_cost is False
+    assert run("--op-efficiency-profile", str(result)) == tuned_time
+    # Reusing the output path must not retain the previous false sidecar.
+    run("--export-op-efficiency", str(result))
+    assert load_op_efficiency_profile(result, TEST_DEVICE.name).includes_static_cost is True
+
+
+def test_optimizer_winner_roundtrips_dynamic_only_profile(tmp_path, monkeypatch, capsys, caplog):
+    model = Path(__file__).resolve().parents[2] / "assets/model_config/qwen3_dense_0_6b"
+    args = [
+        "throughput_optimizer",
+        str(model),
+        "--device",
+        TEST_DEVICE.name,
+        "--num-devices",
+        "2",
+        "--tp-sizes",
+        "1",
+        "2",
+        "--batch-range",
+        "1",
+        "2",
+        "--input-length",
+        "16",
+        "--output-length",
+        "4",
+        "--disagg",
+        "--ttft-limit",
+        "1000",
+    ]
+
+    def run(output, *options):
+        caplog.clear()
+        monkeypatch.setattr("sys.argv", [*args, "--export-op-efficiency", str(output), *options])
+        throughput_optimizer.main()
+        stdout = capsys.readouterr().out
+        assert "Exporting operator efficiency workbook for best configuration" in caplog.text + stdout
+
+    baseline = tmp_path / "baseline.xlsx"
+    result = tmp_path / "winner.xlsx"
+    replay = tmp_path / "replay.xlsx"
+    run(baseline)
+    workbook = load_workbook(baseline)
+    workbook[OUTSIDE_SHEET]["K5"] = 0.3
+    workbook.save(baseline)
+    workbook.close()
+    baseline.with_suffix(".xlsx.json").write_text('{"includes_static_cost": false}', encoding="utf-8")
+    run(result, "--op-efficiency-profile", str(baseline), "--op-efficiency-match", "operator")
+    profile = load_op_efficiency_profile(result, TEST_DEVICE.name, match="operator")
+    assert profile.includes_static_cost is False
+    assert profile.overrides["aten.embedding.default"] == (None, 0.3, None)
+    run(replay, "--op-efficiency-profile", str(result), "--op-efficiency-match", "operator")
+    original = load_workbook(result, read_only=True)
+    reloaded = load_workbook(replay, read_only=True)
+    try:
+        assert list(reloaded[FULL_SHEET].values) == list(original[FULL_SHEET].values)
+    finally:
+        original.close()
+        reloaded.close()
 
 
 def test_operator_name_matches_across_shapes_and_rejects_conflicts(baseline):
@@ -294,6 +406,7 @@ def test_cli_rejects_invalid_workbook_options(monkeypatch, capsys, options, erro
         ("fp8_linear_all_reduce", "communication", "all_reduce_time_s"),
         ("w8a8_mxfp_linear_all_reduce", "communication", "all_reduce_time_s"),
         ("pipeline_send_recv", "communication", None),
+        ("all_reduce", "communication", None),
         ("moe_allgather_comm", "communication", None),
     ],
 )
@@ -347,6 +460,8 @@ def test_specialized_estimator_consumes_override(name, resource, stat, monkeypat
         args = (x.unsqueeze(0), experts, *gate, *weights(32), 0, [0, 1])
     elif name == "pipeline_send_recv":
         args = (x, 0, 1, 0, 1)
+    elif name == "all_reduce":
+        args = (x, 0, [0, 1])
     else:
         args = (x, x, x.shape[0], 0, [0, 1])
 
@@ -356,6 +471,11 @@ def test_specialized_estimator_consumes_override(name, resource, stat, monkeypat
     profile = OpEfficiencyProfile(TEST_DEVICE.name, {str(op): values}, {}, match="operator")
     baseline = AnalyticPerformanceModel(TEST_DEVICE).process_op(invoke)
     tuned = AnalyticPerformanceModel(TEST_DEVICE, op_efficiency_profile=profile).process_op(invoke)
+    unmatched = OpEfficiencyProfile(TEST_DEVICE.name, {}, {}, match="operator", includes_static_cost=False)
+    assert (
+        AnalyticPerformanceModel(TEST_DEVICE, op_efficiency_profile=unmatched).process_op(invoke).execution_time_s
+        == baseline.execution_time_s
+    )
 
     assert tuned.statistics[STAT_KEY][resource]["source"] == "override"
     if resource == "communication":
@@ -370,13 +490,41 @@ def test_specialized_estimator_consumes_override(name, resource, stat, monkeypat
         tuned = AnalyticPerformanceModel(TEST_DEVICE, op_efficiency_profile=profile).process_op(invoke)
         latency = baseline.statistics[prefix + "latency_s"]
         assert latency > 0
-        expected = 10e-6 + (2 if stat else 1) * latency
+        dynamic_profile = OpEfficiencyProfile(
+            TEST_DEVICE.name, profile.overrides, {}, match="operator", includes_static_cost=False
+        )
+        dynamic = AnalyticPerformanceModel(TEST_DEVICE, op_efficiency_profile=dynamic_profile).process_op(invoke)
+        expected = 10e-6 + (2 if stat or name == "all_reduce" else 1) * latency
         if stat is None:
             assert baseline.execution_time_s - tuned.execution_time_s == pytest.approx(expected)
+            assert dynamic.execution_time_s == pytest.approx(baseline.execution_time_s)
         else:
             assert baseline.statistics[stat] - tuned.statistics[stat] == pytest.approx(expected)
+            network_time = tuned.statistics[stat] + 2 * latency
+            linear_name = name.removesuffix("_all_reduce")
+            if name.startswith("w8a8_"):
+                linear_name = "w8a8_mxfp_linear"
+            compute_time = tuned.statistics[f"{linear_name}_time_s"]
+            launch = TEST_DEVICE.static_cost.mma_op_cost_s
+            assert dynamic.statistics[stat] == pytest.approx(network_time)
+            assert dynamic.execution_time_s == pytest.approx(max(compute_time - launch, network_time) + launch)
             for key in baseline.statistics:
                 if isinstance(key, str) and key.endswith(".static_cost_time_s"):
                     assert tuned.statistics[key] == baseline.statistics[key]
     else:
         assert tuned.statistics[stat] > baseline.statistics[stat]
+        if name.startswith("dispatch_ffn_combine"):
+            monkeypatch.setattr(TEST_DEVICE.static_cost, "comm_op_cost_s", 10e-6)
+            dynamic_profile = OpEfficiencyProfile(
+                TEST_DEVICE.name, profile.overrides, {}, match="operator", includes_static_cost=False
+            )
+            for threshold, mode in [(0, "all_to_all"), (x.shape[0], "moe_allgather")]:
+                monkeypatch.setattr(tensor_cast_config.moe_comm, "allgather_token_threshold", threshold)
+                tuned = AnalyticPerformanceModel(TEST_DEVICE, op_efficiency_profile=profile).process_op(invoke)
+                dynamic = AnalyticPerformanceModel(TEST_DEVICE, op_efficiency_profile=dynamic_profile).process_op(
+                    invoke
+                )
+                assert dynamic.statistics["comm_mode"] == mode
+                assert dynamic.execution_time_s == pytest.approx(
+                    tuned.execution_time_s - 2 * 10e-6 + TEST_DEVICE.static_cost.mma_op_cost_s
+                )

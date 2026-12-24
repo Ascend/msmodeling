@@ -38,12 +38,21 @@ class OpEfficiencyContext:
     memory_applied: bool = False
     communication_override: float | None = None
     communication_default: float | None = None
+    includes_static_cost: bool = True
 
     def communication_efficiency(self, default, payload_bytes):
         if not payload_bytes:
             return default
         self.communication_default = default
         return default if self.communication_override is None else self.communication_override
+
+    @property
+    def uses_dynamic_only_override(self):
+        return not self.includes_static_cost and (
+            (self.compute_applied and self.compute_source == "override")
+            or (self.memory_applied and self.memory_source == "override")
+            or (self.communication_default is not None and self.communication_override is not None)
+        )
 
     def statistics(self, device_profile):
         resources = (
@@ -73,6 +82,7 @@ class OpEfficiencyProfile:
     overrides: Mapping[EfficiencyKey, tuple[float | None, float | None, float | None]]
     cells: Mapping[tuple[EfficiencyKey, str], str]
     match: str = "invocation"
+    includes_static_cost: bool = True
 
     def __post_init__(self):
         object.__setattr__(self, "overrides", MappingProxyType(dict(self.overrides)))
@@ -85,7 +95,9 @@ class OpEfficiencyProfile:
 
     def resolve(self, key, device_profile):
         compute, memory, communication = self.overrides.get(key, (None, None, None))
-        return resolve_efficiencies(device_profile, compute, memory, communication)
+        return resolve_efficiencies(
+            device_profile, compute, memory, communication, includes_static_cost=self.includes_static_cost
+        )
 
 
 def operator_signature(info):
@@ -204,13 +216,14 @@ def layer_invocations(invocations):
         raise OpEfficiencyWorkbookError(f"Missing end marker for layer {layer[0]}")
 
 
-def resolve_efficiencies(device_profile, compute=None, memory=None, communication=None):
+def resolve_efficiencies(device_profile, compute=None, memory=None, communication=None, *, includes_static_cost=True):
     return OpEfficiencyContext(
         device_profile.compute_efficiency if compute is None else compute,
         device_profile.memory_efficiency if memory is None else memory,
         "device_default" if compute is None else "override",
         "device_default" if memory is None else "override",
         communication_override=communication,
+        includes_static_cost=includes_static_cost,
     )
 
 

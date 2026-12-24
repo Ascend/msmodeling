@@ -1371,7 +1371,7 @@ class ParallelRunner:
             summary.print_info(user_input.op_efficiency_profile, candidate=candidate)
         if report is not None and (replay_batch is None or not result.get_summary_df().empty):
             try:
-                report.export_xlsx(path)
+                report.export_xlsx(path, profile=analytic.op_efficiency_profile)
             except ValueError as exc:
                 logger.error("Operator efficiency workbook export failed: %s", exc)
             else:

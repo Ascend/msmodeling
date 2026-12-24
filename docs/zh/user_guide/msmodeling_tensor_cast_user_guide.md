@@ -470,6 +470,8 @@ python -m cli.inference.text_generate tests/assets/model_config/qwen3_dense_0_6b
 
 文件名可自定义，输入和输出路径须不同。去掉 `--export-op-efficiency` 即只导入重算。从终端的 `Operator efficiency overrides` 查看生效情况，比较重算前后的 `[analytic] Execution time`，并对照两份工作簿中的 `Duration(us)` 查看算子耗时变化。
 
+可在工作簿旁放置同名 JSON，文件名为工作簿完整文件名加 `.json`，例如 `forward-tuned.xlsx.json`。覆盖值已包含静态成本时使用 `{"includes_static_cost": true}`，无 JSON 文件时也采用此口径。若覆盖值只包含动态耗时，则使用 `{"includes_static_cost": false}`，由解析模型补计设备调度和网络启动开销。对已校准的融合 Linear/AllReduce 或 Dispatch/FFN/Combine 算子，只计一次融合算子启动，并保留各通信阶段的网络启动开销。未命中适用覆盖值的算子仍按默认口径计费。`text_generate` 和 `throughput_optimizer` 导出时均会写出记录成本口径的 JSON；移动或重新导入工作簿时请保留该文件。
+
 #### 实践案例与结果分析
 
 以下两个案例使用 Hugging Face 模型 ID，演示如何从 `text_generate` 输出核验执行模式、代表算子、输入 shape、性能、显存和瓶颈。`text_generate` 仅构造模拟输入，不读取实际文本或图片文件，也不返回自然语言生成结果。示例关闭线性层量化；输出数值仅用于说明分析方法，不作为固定验收阈值。
