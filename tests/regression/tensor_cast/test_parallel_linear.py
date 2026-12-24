@@ -27,11 +27,19 @@ from tensor_cast.layers.mla import MultiheadLatentAttentionTensorCast
 from tensor_cast.layers.parallel_linear import (
     ColumnParallelLinear,
     InvalidHeadParallelismError,
+    PcpWeightSwitchLinear,
     RowParallelLinear,
     get_qparam_shard_dim,
 )
 from tensor_cast.layers.quant_linear import TensorCastQuantLinear
-from tensor_cast.model_config import MlaConfig, ModelConfig, ParallelConfig, QuantConfig, WordEmbeddingTPMode
+from tensor_cast.model_config import (
+    LinearQuantConfig,
+    MlaConfig,
+    ModelConfig,
+    ParallelConfig,
+    QuantConfig,
+    WordEmbeddingTPMode,
+)
 from tensor_cast.parallel_group import ParallelGroup
 from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
 from tensor_cast.quantize_utils import LinearQuantType, QuantGranularity, QuantScheme
@@ -79,6 +87,110 @@ def test_invalid_head_parallelism_warns_and_raises(wrapper_cls, head_num, tp_siz
     assert [record.message for record in caplog.records if record.name == "tensor_cast.layers.parallel_linear"] == [
         message
     ]
+
+
+@pytest.mark.parametrize("use_weight_switch", [False, True], ids=["combined-row", "legacy-weight-switch"])
+def test_tp_pcp_decode_projection(monkeypatch, use_weight_switch):
+    # Global rank 1 is TP rank 1 and PCP rank 0, hence K shard 2, not 1.
+    combined = ParallelGroup(1, [[0, 1, 2, 3]], 4)
+    tp = ParallelGroup(1, [[0, 1], [2, 3]], 4)
+    pcp = ParallelGroup(1, [[0, 2], [1, 3]], 4)
+    linear = torch.nn.Linear(8, 1, bias=False)
+    with torch.no_grad():
+        linear.weight.copy_(torch.arange(8))
+    reductions = []
+
+    def reduce(partial, rank, ranks):
+        assert rank == 1
+        reductions.append(ranks)
+        expected, peers = {(0, 1, 2, 3): (131.0, 289), (0, 1): (131.0, 11), (1, 3): (142.0, 278)}[tuple(ranks)]
+        torch.testing.assert_close(partial, torch.tensor([[expected]]))
+        return partial + peers
+
+    monkeypatch.setattr(torch.ops.tensor_cast, "all_reduce", reduce)
+    tp_local_x = torch.arange(14.0, 18.0).view(1, 4)
+    if use_weight_switch:
+        projection = PcpWeightSwitchLinear(linear, tp, pcp, head_num=4)
+        output = projection(tp_local_x, is_prefill=False)
+        assert reductions == [[0, 1], [1, 3]]
+    else:
+        projection = RowParallelLinear(linear, combined, combined, head_num=4, pcp_shard_rank=2, pcp_input_group=pcp)
+        output = projection(tp_local_x)
+        assert reductions == [[0, 1, 2, 3]]
+        with pytest.raises(ValueError):
+            projection(torch.ones(1, 8))
+    torch.testing.assert_close(output, torch.tensor([[420.0]]))
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "op_name"),
+    [(LinearQuantType.MXFP4, "w4a4_mxfp_linear"), (LinearQuantType.MXFP8, "w8a8_mxfp_linear")],
+)
+def test_tp_pcp_decode_projection_keeps_mx_gemm_shapes(monkeypatch, quant_type, op_name):
+    combined = ParallelGroup(1, [[0, 1, 2, 3]], 4)
+    pcp = ParallelGroup(1, [[0, 2], [1, 3]], 4)
+    linear = TensorCastQuantLinear(
+        torch.nn.Linear(256, 3, bias=False, device="meta"),
+        LinearQuantConfig(
+            quant_type=quant_type, weight_group_size=32, weight_quant_granularity=QuantGranularity.PER_GROUP
+        ),
+    )
+    projection = RowParallelLinear(linear, combined, combined, head_num=4, pcp_shard_rank=2, pcp_input_group=pcp)
+
+    def gemm(x, weight, *, x_scale, w_scale, bias, out_dtype):
+        assert x.shape == (5, 64)
+        assert weight.shape == (64, 3)
+        assert x_scale.shape == (5, 2)
+        assert w_scale.shape == (3, 2)
+        assert bias is None
+        return x.new_empty((5, 3), dtype=out_dtype)
+
+    monkeypatch.setattr(torch.ops.tensor_cast, op_name, gemm)
+    assert projection(torch.empty(1, 5, 128, device="meta")).shape == (1, 5, 3)
+
+
+@pytest.mark.parametrize(
+    "granularity", [QuantGranularity.PER_GROUP, QuantGranularity.PER_CHANNEL, QuantGranularity.PER_TENSOR]
+)
+def test_tp_pcp_resident_projection_shards_only_k_qparams(granularity):
+    class PrequantizedLinear(TensorCastQuantLinear):
+        def quantize_weight(self, tensor, scale, offset, dtype):
+            return torch.empty_like(tensor, dtype=dtype)
+
+    combined = ParallelGroup(1, [[0, 1, 2, 3]], 4)
+    scales = {
+        QuantGranularity.PER_GROUP: torch.arange(1.0, 13.0).reshape(3, 4),
+        QuantGranularity.PER_CHANNEL: torch.arange(1.0, 4.0),
+        QuantGranularity.PER_TENSOR: torch.tensor(1.0),
+    }[granularity]
+    per_group = granularity == QuantGranularity.PER_GROUP
+    linear = PrequantizedLinear(
+        torch.nn.Linear(8, 3, bias=False),
+        LinearQuantConfig(
+            quant_type=LinearQuantType.W8A8 if per_group else LinearQuantType.HIF8,
+            weight_quant_granularity=granularity,
+            weight_group_size=2 if per_group else None,
+            weight_scale=scales,
+            weight_offset=scales + 12 if per_group else None,
+        ),
+    )
+    RowParallelLinear(linear, combined, combined, head_num=4, pcp_shard_rank=2)
+    expected = scales[:, 2:3] if per_group else scales
+    torch.testing.assert_close(linear.weight_scale, expected)
+    if per_group:
+        torch.testing.assert_close(linear.weight_offset, expected + 12)
+
+
+def test_tp_pcp_resident_projection_rejects_split_k_groups():
+    combined = _make_parallel_group(4)
+    linear = TensorCastQuantLinear(
+        torch.nn.Linear(192, 3, bias=False, device="meta"),
+        LinearQuantConfig(
+            quant_type=LinearQuantType.MXFP8, weight_group_size=32, weight_quant_granularity=QuantGranularity.PER_GROUP
+        ),
+    )
+    with pytest.raises(AssertionError, match="48 is not divisible by 32"):
+        RowParallelLinear(linear, combined, combined, head_num=4, pcp_shard_rank=0)
 
 
 class TestGetQparamShardDim(unittest.TestCase):

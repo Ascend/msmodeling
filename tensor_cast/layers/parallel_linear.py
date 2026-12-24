@@ -23,7 +23,7 @@ from torch import nn
 from torch.func import functional_call
 
 from ..parallel_group import ParallelGroup
-from ..quantize_utils import LinearQuantType
+from ..quantize_utils import LinearQuantType, QuantGranularity
 from ..utils import exact_division
 from .quant_linear import QuantLinearBase
 from .utils import get_partial_sharded, ModelWrapperBase
@@ -61,6 +61,15 @@ def get_qparam_shard_dim(tensor: torch.Tensor, weight_dim: int) -> int:
     return weight_dim
 
 
+def get_pcp_o_projection_group_size(linear: QuantLinearBase) -> Optional[int]:
+    """Return the logical K block size, or None for replicated weight qparams."""
+    if linear.group_size is not None:
+        return linear.group_size
+    if linear.quant_config.weight_quant_granularity == QuantGranularity.PER_GROUP:
+        return linear.quant_config.weight_group_size
+    return None
+
+
 class ParallelLinearBase(ModelWrapperBase):
     """
     A parallel linear layer that replaces a standard torch.nn.Linear layer.
@@ -88,6 +97,13 @@ class ParallelLinearBase(ModelWrapperBase):
 
 
 class RowParallelLinear(ParallelLinearBase):
+    """Row projection with optional TP×PCP residency and a combined reduction.
+
+    For TP×PCP, pass the combined group as ``tp_group`` and the K-shard index
+    in TP-major order as ``pcp_shard_rank``. If ``pcp_input_group`` is set,
+    the input is already TP-local and only its PCP coordinate is sliced.
+    """
+
     def __init__(
         self,
         linear_layer: Union[torch.nn.Linear, QuantLinearBase],
@@ -98,12 +114,19 @@ class RowParallelLinear(ParallelLinearBase):
         reduce_output: bool = True,
         gather_slice_data: Optional[bool] = None,
         disable_tp: bool = False,
+        *,
+        pcp_shard_rank: Optional[int] = None,
+        pcp_input_group: Optional[ParallelGroup] = None,
     ):
         super().__init__(linear_layer)
         self.tp_group = tp_group
         self.disable_tp = disable_tp
         self.tp_size = 1 if disable_tp else self.tp_group.world_size
+        self.pcp_shard_rank = pcp_shard_rank
+        self.pcp_input_group = pcp_input_group
         self.tp_rank = 0 if disable_tp else self.tp_group.rank_in_group
+        if pcp_shard_rank is not None:
+            self.tp_rank = pcp_shard_rank
         if head_num is None:
             self.in_features_per_partition = math.ceil(self.in_features / self.tp_size)
         else:
@@ -154,7 +177,19 @@ class RowParallelLinear(ParallelLinearBase):
             and dim == 1
             and self._inner.weight_scale.ndim == 1
         )
-        if (
+        if self.is_quant and self.pcp_shard_rank is not None:
+            # Scalar and output-channel qparams apply to every K shard.
+            group_size = get_pcp_o_projection_group_size(self._inner)
+            if group_size is not None and self.tp_size > 1:
+                exact_division(self.in_features_per_partition, group_size)
+                groups = exact_division(self.in_features, group_size)
+                for name in ("weight_scale", "weight_offset"):
+                    qparam = getattr(self._inner, name)
+                    if qparam is not None:
+                        if qparam.ndim == 0 or qparam.shape[-1] != groups:
+                            raise ValueError(f"TP×PCP row projection {name} does not match the K groups")
+                        replace_with_sharded_tensor(self._inner, name, self.tp_size, self.tp_rank, True, dim=-1)
+        elif (
             self.is_quant
             and not replicate_hif8_scale
             and self._inner.weight_scale.ndim > 0
@@ -194,7 +229,11 @@ class RowParallelLinear(ParallelLinearBase):
             x = self.global_tp_group.slice(x, dim=0)
             x = self.tp_group.all_gather(x, dim=0)
 
-        if self.gather_slice_data or self.slice_input_by_last_dim:
+        if self.pcp_input_group is not None:
+            if x.shape[-1] != self.in_features_per_partition * self.pcp_input_group.world_size:
+                raise ValueError("TP×PCP row projection requires the full TP-local activation width")
+            x = self.pcp_input_group.slice(x, dim=-1)
+        elif self.gather_slice_data or self.slice_input_by_last_dim:
             x = get_partial_sharded(x, self.tp_size, self.tp_rank, dim=-1)
 
         output = self._inner(x)
