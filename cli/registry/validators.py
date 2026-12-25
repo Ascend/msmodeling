@@ -99,6 +99,23 @@ def product_eq_num_devices(params: dict[str, Any]) -> str | None:
     return f"tp_size({tp}) × dp_size({dp}) × pp_size({pp}) × pcp_size({pcp}) must equal num_devices({num_devices})"
 
 
+def pp_layer_partitions(params: dict[str, Any]) -> str | None:
+    """Validate the flat text-generation CLI partition; the planner checks the layer sum."""
+    raw = params.get("pp-layer-partitions")
+    if raw is None:
+        return None
+    try:
+        counts = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return f"--pp-layer-partitions must be valid JSON: {exc}"
+    if not isinstance(counts, list) or not counts or any(type(n) is not int or n <= 0 for n in counts):
+        return "--pp-layer-partitions must be a flat JSON list of positive integers, e.g. '[42, 36]'"
+    pp_size = params.get("pp-size") or 1
+    if pp_size <= 1 or len(counts) != pp_size:
+        return "--pp-layer-partitions length must equal --pp-size, which must be greater than 1"
+    return None
+
+
 def moe_product_eq_num_devices(params: dict[str, Any]) -> str | None:
     """MoE parallel groups partition the token domain of each pipeline stage.
 
