@@ -45,7 +45,9 @@ agent **不执行 assignee 指派、不打 `sig:XXX` 标签**——SIG 路由、
 1. CLI 读取 PR、评论、关联 Issue 和权威 diff。
 2. 参考 `sig_ownership.json` 了解变更所属 SIG 和候选角色（信息性，不执行指派或打标签）。
 3. 读取变更文件的必要上下文和相关规范。
-4. 生成候选 finding。
+4. 生成候选 finding。对新增或扩展的用户可见特性，按[新特性资料同步](development-workflow.md#新特性资料同步)
+   逐项核对本 PR 的中文资料变更。缺少对应中文资料或内容与实现不符时，列为阻塞项并指出需要补充的文件，修正前不得给出 `/lgtm`。
+   仅未同步英文资料不构成阻塞项。
 5. 对每条 finding 核验准确性、影响、行号、严重度、建议和重复情况。
 6. 行级 finding 使用 CLI inline comment；总体检视结论通过 `gitcode pr comment` 提交，检视通过时在同一 PR 评论 `/lgtm`，由 后台合入管理服务 自动通知 approver，不手动指派 approver。
 7. 给出风险等级和合入建议，但未经授权不审批。

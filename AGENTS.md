@@ -242,6 +242,13 @@ python scripts/ai/check_gitcode_cli.py --json
 
 测试或构建未运行时必须说明原因和残余风险，不得标记为通过。
 
+### 新特性必须同步更新中文资料
+
+新增或扩展用户可见特性时，必须在**同一 PR** 中更新对应的中文用户资料，并同步更新
+`README.md` 中的模型支持记录或“已支持特性”对应模块。
+提交前按[开发工作流](spec/workflows/development-workflow.md#新特性资料同步)核对代码与资料。
+中文资料缺失或与实现不符时，作者必须补齐，检视者应列为阻塞项，修正前不得建议合入。
+
 ## 10. Commit 与 PR
 
 - Conventional Commits；
