@@ -117,6 +117,11 @@ def _grouped_matmul_swiglu_out(
     *,
     packed_4bit_weight: bool,
 ) -> torch.Tensor:
+    """Infer the fused GMM+SwiGLU output shape.
+
+    ``swiglu_limit`` only changes the epilogue arithmetic, so it never affects
+    the shape inferred here.
+    """
     M = sum(xi.shape[0] for xi in x)
     if not w:
         return torch.empty((M, 0), dtype=dtype, device="meta")
@@ -146,6 +151,7 @@ def _(
     bias: List[Optional[torch.Tensor]],
     *,
     is_mtp_unfused: bool = False,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     dtype = x[0].dtype if x else torch.float32
     return _grouped_matmul_swiglu_out(x, w, dtype, packed_4bit_weight=False)
@@ -163,6 +169,7 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_mtp_unfused: bool = False,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     if out_dtype is None:
         out_dtype = x[0].dtype if x else torch.float32
@@ -181,6 +188,7 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_mtp_unfused: bool = False,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     if out_dtype is None:
         out_dtype = x[0].dtype if x else torch.float32
@@ -226,6 +234,7 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_mtp_unfused: bool = False,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     if out_dtype is None:
         out_dtype = x[0].dtype if x else torch.float32
@@ -242,6 +251,7 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_mtp_unfused: bool = False,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     if out_dtype is None:
         out_dtype = x[0].dtype if x else torch.float32
@@ -259,6 +269,7 @@ def _(
     group_size: int,
     *,
     is_mtp_unfused: bool = False,
+    swiglu_limit: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Native MXFP4 GMM1 fusion: GMM + SwiGLU + post-activation MX quant.
 

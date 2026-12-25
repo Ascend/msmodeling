@@ -329,6 +329,76 @@ class DfcPassNightlyTestCase(DfcPassTestMixin, unittest.TestCase):
 
 
 class DfcPassUnitTestCase(unittest.TestCase):
+    @staticmethod
+    def _dfc_swiglu_region_graph(swiglu_limit=None):
+        """Build a one-expert region that DFC can fold when unclamped."""
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        expert_indices = graph.placeholder("expert_indices")
+        gate_up_weight = graph.placeholder("gate_up_weight")
+        down_weight = graph.placeholder("down_weight")
+
+        routed = graph.call_function(
+            torch.ops.tensor_cast.init_routing_v2.default,
+            args=(x, expert_indices),
+        )
+        kwargs = {} if swiglu_limit is None else {"swiglu_limit": swiglu_limit}
+        activated = graph.call_function(
+            torch.ops.tensor_cast.grouped_matmul_swiglu.default,
+            args=([routed], [gate_up_weight], [None]),
+            kwargs=kwargs,
+        )
+        projected = graph.call_function(
+            torch.ops.tensor_cast.grouped_matmul.default,
+            args=([activated], [down_weight], [None]),
+        )
+        output = graph.call_function(
+            torch.ops.tensor_cast.unpermute_tokens.default,
+            args=(projected, expert_indices),
+        )
+        graph.output(output)
+        return fx.GraphModule(torch.nn.Module(), graph)
+
+    def test_dfc_skips_clamped_swiglu_regions(self):
+        """Only swiglu_limit blocks DFC folding; the unclamped twin still folds.
+
+        Scenario: the same one-expert region is folded with and without
+        swiglu_limit=30.0. The unclamped control must produce
+        dispatch_ffn_combine, while the clamped variant must stay unfolded and
+        keep grouped_matmul_swiglu with its swiglu_limit argument intact.
+        """
+        unclamped = DispatchFFNCombinePass()(self._dfc_swiglu_region_graph())
+        unclamped_targets = {node.target for node in unclamped.graph.nodes if node.op == "call_function"}
+        self.assertIn(torch.ops.tensor_cast.dispatch_ffn_combine.default, unclamped_targets)
+
+        gm = DispatchFFNCombinePass()(self._dfc_swiglu_region_graph(30.0))
+        targets = {node.target for node in gm.graph.nodes if node.op == "call_function"}
+        fused = [
+            node
+            for node in gm.graph.nodes
+            if node.op == "call_function" and node.target == torch.ops.tensor_cast.grouped_matmul_swiglu.default
+        ]
+
+        self.assertNotIn(torch.ops.tensor_cast.dispatch_ffn_combine.default, targets)
+        self.assertTrue(fused)
+        self.assertEqual(fused[0].kwargs.get("swiglu_limit"), 30.0)
+
+    def test_dfc_quant_schema_ignores_epilogue_kwargs(self):
+        """DFC argument extraction must ignore epilogue-only swiglu_limit.
+
+        Scenario: the fused quant-INT8 and quant-INT4 GMM+SwiGLU op schemas
+        carry kw-only is_mtp_unfused and swiglu_limit arguments in addition to
+        the eight DFC quant positional arguments. Weight-only argument
+        extraction must still resolve the same five weight/bias positions
+        instead of rejecting the schema as having unexpected arguments.
+        """
+        expected = (1, 2, 3, 6, 7)
+        for target in (
+            torch.ops.tensor_cast.grouped_matmul_quant_swiglu.default,
+            torch.ops.tensor_cast.grouped_matmul_quant_int4_swiglu.default,
+        ):
+            self.assertEqual(DispatchFFNCombinePass._get_weight_only_arg_indices(target), expected)
+
     def test_dfc_respects_per_region_opt_out(self):
         graph = fx.Graph()
         x = graph.placeholder("x")

@@ -710,9 +710,11 @@ class SinkSplitPass(TensorCastGraphModulePass):
 
         matches = []
         for node in graph.nodes:
-            if node.target != torch.ops.tensor_cast.swiglu.default or len(node.args) != 2:
+            if node.target not in (torch.ops.tensor_cast.swiglu.default, torch.ops.tensor_cast.clamped_swiglu.default):
                 continue
-            gate_getitem, up_getitem = node.args
+            if len(node.args) < 2:
+                continue
+            gate_getitem, up_getitem = node.args[:2]
             if not (
                 isinstance(gate_getitem, Node)
                 and isinstance(up_getitem, Node)
@@ -729,6 +731,21 @@ class SinkSplitPass(TensorCastGraphModulePass):
             matches.append(_SwigluSinkMatch(node, gate_getitem, up_getitem, gate_getitem.args[1]))
 
         if not matches:
+            return None
+        first = matches[0].swiglu_node
+
+        def _swiglu_signature(node: Node):
+            # Clamped SwiGLU exposes the same limit whether passed positionally
+            # or as the keyword-only ``limit`` argument; normalize it before
+            # comparing experts so mixed call forms with equal limits can sink.
+            if node.target == torch.ops.tensor_cast.clamped_swiglu.default:
+                limit = node.args[2] if len(node.args) > 2 else node.kwargs.get("limit")
+                other_kwargs = tuple(sorted((key, value) for key, value in node.kwargs.items() if key != "limit"))
+                return node.target, limit, other_kwargs
+            return node.target, tuple(node.args[2:]), tuple(sorted(node.kwargs.items()))
+
+        first_signature = _swiglu_signature(first)
+        if any(_swiglu_signature(match.swiglu_node) != first_signature for match in matches[1:]):
             return None
         split_indices = {user.args[1] for user in split_node.users if user.target == operator.getitem}
         sibling_indices = {user.args[1] for user in sibling_split.users if user.target == operator.getitem}
@@ -750,7 +767,11 @@ class SinkSplitPass(TensorCastGraphModulePass):
         split_dim = token_split.args[2] if len(token_split.args) > 2 else 0
 
         with graph.inserting_before(template.swiglu_node):
-            swiglu = graph.call_function(torch.ops.tensor_cast.swiglu.default, args=(gate, up))
+            swiglu = graph.call_function(
+                template.swiglu_node.target,
+                args=(gate, up, *template.swiglu_node.args[2:]),
+                kwargs=template.swiglu_node.kwargs,
+            )
             split = graph.call_function(
                 torch.ops.aten.split_with_sizes.default,
                 args=(swiglu, token_split.args[1], split_dim),

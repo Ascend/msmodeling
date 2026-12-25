@@ -499,9 +499,11 @@ class DispatchFFNCombinePass(TensorCastGraphModulePass):
         schema = getattr(target, "_schema", None)
         if schema is None:
             raise TypeError(f"DFC argument extraction expects a torch op overload with a _schema, got {target!r}")
-        # Exclude the runtime-only is_mtp_unfused kwarg injected by the DFC-disabled
-        # region tagging; it is not part of the DFC kernel schema.
-        return tuple(arg.name for arg in schema.arguments if arg.name != "is_mtp_unfused")
+        # Exclude runtime/epilogue-only kwargs that are not part of the DFC
+        # kernel schema: is_mtp_unfused is injected by the DFC-disabled region
+        # tagging, and swiglu_limit is an epilogue argument carried by fused
+        # GMM+SwiGLU ops (clamped regions are rejected before DFC folding).
+        return tuple(arg.name for arg in schema.arguments if arg.name not in ("is_mtp_unfused", "swiglu_limit"))
 
     @staticmethod
     def _check_node_arg_index(node: fx.Node, index: int) -> None:
@@ -583,6 +585,10 @@ class DispatchFFNCombinePass(TensorCastGraphModulePass):
                 has_ffn_compute = True
             if self._is_swiglu(node):
                 has_swiglu = True
+            if self._is_grouped_matmul_swiglu(node) and node.kwargs.get("swiglu_limit") is not None:
+                # The DFC kernels have no clamped SwiGLU epilogue; folding the
+                # region would drop the clamp and change the model semantics.
+                return False, "clamped_swiglu_region_unsupported"
 
         # Validate required operator counts
         if not has_permute:

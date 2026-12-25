@@ -927,6 +927,41 @@ def test_grouped_quant_swiglu_properties_include_native_quantization(limit, keyw
     assert props.memory_write_bytes == 18 + 3 * 4
 
 
+def test_grouped_matmul_swiglu_clamped_still_fuses():
+    """Clamped GMM+SwiGLU properties read swiglu_limit and bill clamp work.
+
+    Scenario: one expert with M=2 and N=12 gate/up features (6 output features)
+    runs grouped_matmul_swiglu without and with swiglu_limit=7.0. The clamped
+    epilogue must add four clamp comparisons per output activation (11 vs 7 GP
+    ops) instead of falling back to the unclamped seven-op formula after the
+    fusion pass writes swiglu_limit.
+    """
+    x = [torch.empty((2, 4), dtype=torch.bfloat16, device="meta")]
+    w = [torch.empty((4, 12), dtype=torch.bfloat16, device="meta")]
+    bias = [None]
+    op = torch.ops.tensor_cast.grouped_matmul_swiglu
+    base_args = (x, w, bias)
+    base_out = op.default(*base_args)
+    base = OpInvokeInfo(op.default, base_args, {}, base_out).get_perf_properties()
+    clamped_out = op.default(*base_args, swiglu_limit=7.0)
+    clamped = OpInvokeInfo(op.default, base_args, {"swiglu_limit": 7.0}, clamped_out).get_perf_properties()
+
+    # Fused clamped epilogue billing must match the standalone clamped_swiglu
+    # op for the same [M=2, n_gate=6] output shape.
+    gate = torch.empty((2, 6), dtype=torch.bfloat16, device="meta")
+    up = torch.empty((2, 6), dtype=torch.bfloat16, device="meta")
+    standalone_out = torch.ops.tensor_cast.clamped_swiglu.default(gate, up, 7.0)
+    standalone = OpInvokeInfo(
+        torch.ops.tensor_cast.clamped_swiglu.default, (gate, up, 7.0), {}, standalone_out
+    ).get_perf_properties()
+
+    # M * n_gate = 2 * 6 = 12 output activations, each gaining four clamps.
+    assert clamped.compute_ops[torch.bfloat16].gp_ops - base.compute_ops[torch.bfloat16].gp_ops == 12 * 4
+    assert clamped.compute_ops[torch.bfloat16].gp_ops == standalone.compute_ops[torch.bfloat16].gp_ops
+    assert clamped.memory_read_bytes == base.memory_read_bytes
+    assert clamped.memory_write_bytes == base.memory_write_bytes
+
+
 def test_grouped_matmul_swiglu_meta_ops_halve_gate_up_features():
     x = [torch.empty((2, 4), device="meta"), torch.empty((1, 4), device="meta")]
     w = [torch.empty((4, 12), device="meta"), torch.empty((4, 12), device="meta")]

@@ -85,6 +85,24 @@ def test_grouped_matmul_swiglu_pass_rejects_unsafe_shapes_and_users():
     assert not any(node.target == torch.ops.tensor_cast.swiglu.default for node in split_sizes.graph.nodes)
 
 
+def test_grouped_matmul_clamped_swiglu_keeps_gate_up_order():
+    """Clamped SwiGLU with swapped gate/up operands must not be folded.
+
+    Scenario: grouped_matmul feeds a clamped_swiglu built from split(..., (2, -1))
+    whose gate/up operands are intentionally reversed. That order does not
+    match the fused kernel contract, so the pass must leave clamped_swiglu in
+    the graph instead of emitting grouped_matmul_swiglu.
+    """
+    gm = _build_grouped_matmul_swiglu_graph(torch.ops.aten.split.Tensor, (2, -1))
+    activation = next(node for node in gm.graph.nodes if node.target == torch.ops.tensor_cast.swiglu.default)
+    gate, up = activation.args
+    activation.target = torch.ops.tensor_cast.clamped_swiglu.default
+    activation.args = (up, gate, 7.0)
+    GroupedMatmulSwigluPass()(gm)
+    assert any(node.target == torch.ops.tensor_cast.clamped_swiglu.default for node in gm.graph.nodes)
+    assert not any(node.target == torch.ops.tensor_cast.grouped_matmul_swiglu.default for node in gm.graph.nodes)
+
+
 @pytest.mark.parametrize("quant_format", ["mxfp4", "mxfp8", "w4a8_mxfp"])
 @pytest.mark.parametrize("matching_format", [True, False])
 def test_grouped_mx_swiglu_pass_fuses_matching_post_activation_quantization(quant_format, matching_format):
@@ -319,8 +337,17 @@ def test_sink_split_fuses_tuple_returning_dynamic_quant_before_quantized_gmm():
     assert torch.ops.tensor_cast.static_quant_linear.default not in targets
 
 
-def test_sink_split_exposes_quantized_gmm_swiglu_pattern():
-    """Sink per-expert token splits so the existing GMM-SwiGLU pass can fire."""
+@pytest.mark.parametrize("limits", [None, (7.0, 7.0), (7.0, 8.0)])
+def test_sink_split_exposes_quantized_gmm_swiglu_pattern(limits):
+    """Sink per-expert splits so the GMM-SwiGLU pass can fuse the quantized pattern.
+
+    Parametrized scenarios for per-expert SwiGLU clamps:
+    - limits=None: plain SwiGLU fuses into grouped_matmul_quant_swiglu with no
+      swiglu_limit.
+    - limits=(7.0, 7.0): equal clamps fuse with swiglu_limit=7.0.
+    - limits=(7.0, 8.0): different clamps cannot be represented by one fused
+      op, so both clamped_swiglu nodes must remain unfolded.
+    """
     graph = fx.Graph()
     x = graph.placeholder("x")
     x.meta["val"] = torch.empty((4, 8), dtype=torch.int8, device="meta")
@@ -362,7 +389,11 @@ def test_sink_split_exposes_quantized_gmm_swiglu_pattern():
         expert_gate.meta["val"] = hidden_split.meta["val"][0]
         expert_up = graph.call_function(operator.getitem, args=(hidden_split, 1))
         expert_up.meta["val"] = hidden_split.meta["val"][1]
-        output = graph.call_function(torch.ops.tensor_cast.swiglu.default, args=(expert_gate, expert_up))
+        activation = (
+            torch.ops.tensor_cast.swiglu.default if limits is None else torch.ops.tensor_cast.clamped_swiglu.default
+        )
+        args = (expert_gate, expert_up) if limits is None else (expert_gate, expert_up, limits[expert_index])
+        output = graph.call_function(activation, args=args)
         output.meta["val"] = torch.empty((2, 4), dtype=torch.bfloat16, device="meta")
         outputs.append(output)
     graph.output(outputs)
@@ -371,7 +402,94 @@ def test_sink_split_exposes_quantized_gmm_swiglu_pattern():
     result = GroupedMatmulSwigluPass()(graph_module)
     targets = [node.target for node in result.graph.nodes if node.op == "call_function"]
 
-    assert torch.ops.tensor_cast.grouped_matmul_quant_swiglu.default in targets
+    if limits == (7.0, 8.0):
+        assert torch.ops.tensor_cast.grouped_matmul_quant_swiglu.default not in targets
+        assert targets.count(torch.ops.tensor_cast.clamped_swiglu.default) == 2
+    else:
+        fused = [n for n in result.graph.nodes if n.target == torch.ops.tensor_cast.grouped_matmul_quant_swiglu.default]
+        assert len(fused) == 1
+        assert fused[0].kwargs.get("swiglu_limit") == (None if limits is None else 7.0)
+        assert torch.ops.tensor_cast.swiglu.default not in targets
+        assert torch.ops.tensor_cast.clamped_swiglu.default not in targets
+
+
+@pytest.mark.parametrize("keyword_first", [False, True])
+def test_sink_split_matches_equivalent_clamped_swiglu_arg_forms(keyword_first):
+    """Equal clamps sink when experts bind the limit positionally or by keyword.
+
+    Scenario: two quantized GMM experts use clamped_swiglu with the same
+    clamp limit 7.0, but one expert passes it positionally
+    (clamped_swiglu(gate, up, 7.0)) and the other as a keyword
+    (clamped_swiglu(gate, up, limit=7.0)). The two forms have identical clamp
+    semantics, so sink-split must accept the group and the following
+    GMM+SwiGLU pass must fuse it with swiglu_limit=7.0.
+    """
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((4, 8), dtype=torch.int8, device="meta")
+    weight = graph.placeholder("weight")
+    weight.meta["val"] = torch.empty((8, 8), dtype=torch.int8, device="meta")
+    weight_scale = graph.placeholder("weight_scale")
+    weight_scale.meta["val"] = torch.empty((8,), device="meta")
+    activation_scale = graph.placeholder("activation_scale")
+    activation_scale.meta["val"] = torch.empty((4, 1), device="meta")
+    gmm = graph.call_function(
+        torch.ops.tensor_cast.grouped_matmul_quant.default,
+        args=(
+            [x],
+            [weight],
+            [weight_scale],
+            [None],
+            [activation_scale],
+            [None],
+            [None],
+            torch.bfloat16,
+        ),
+    )
+    gmm.meta["val"] = torch.empty((4, 8), dtype=torch.bfloat16, device="meta")
+    expert_split = graph.call_function(torch.ops.aten.split_with_sizes.default, args=(gmm, [2, 2], 0))
+    expert_split.meta["val"] = (
+        torch.empty((2, 8), dtype=torch.bfloat16, device="meta"),
+        torch.empty((2, 8), dtype=torch.bfloat16, device="meta"),
+    )
+    outputs = []
+    for expert_index in range(2):
+        expert_hidden = graph.call_function(operator.getitem, args=(expert_split, expert_index))
+        expert_hidden.meta["val"] = expert_split.meta["val"][expert_index]
+        hidden_split = graph.call_function(torch.ops.aten.split_with_sizes.default, args=(expert_hidden, [4, 4], 1))
+        hidden_split.meta["val"] = (
+            torch.empty((2, 4), dtype=torch.bfloat16, device="meta"),
+            torch.empty((2, 4), dtype=torch.bfloat16, device="meta"),
+        )
+        expert_gate = graph.call_function(operator.getitem, args=(hidden_split, 0))
+        expert_gate.meta["val"] = hidden_split.meta["val"][0]
+        expert_up = graph.call_function(operator.getitem, args=(hidden_split, 1))
+        expert_up.meta["val"] = hidden_split.meta["val"][1]
+        if expert_index == int(keyword_first):
+            output = graph.call_function(
+                torch.ops.tensor_cast.clamped_swiglu.default,
+                args=(expert_gate, expert_up),
+                kwargs={"limit": 7.0},
+            )
+        else:
+            output = graph.call_function(
+                torch.ops.tensor_cast.clamped_swiglu.default,
+                args=(expert_gate, expert_up, 7.0),
+            )
+        output.meta["val"] = torch.empty((2, 4), dtype=torch.bfloat16, device="meta")
+        outputs.append(output)
+    graph.output(outputs)
+
+    graph_module = SinkSplitPass()(fx.GraphModule({}, graph))
+    result = GroupedMatmulSwigluPass()(graph_module)
+    targets = [node.target for node in result.graph.nodes if node.op == "call_function"]
+    fused = [
+        node for node in result.graph.nodes if node.target == torch.ops.tensor_cast.grouped_matmul_quant_swiglu.default
+    ]
+
+    assert len(fused) == 1
+    assert fused[0].kwargs.get("swiglu_limit") == 7.0
+    assert torch.ops.tensor_cast.clamped_swiglu.default not in targets
     assert torch.ops.tensor_cast.swiglu.default not in targets
 
 

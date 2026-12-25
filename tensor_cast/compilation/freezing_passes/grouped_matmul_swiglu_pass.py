@@ -66,10 +66,12 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
             if not self._is_valid_swiglu_start(node):
                 continue
 
-            gate_node, up_node = node.args
+            gate_node, up_node = node.args[:2]
 
             # 1. Validate getitem nodes
             if not self._is_valid_getitem_pair(gate_node, up_node):
+                continue
+            if (gate_node.args[1], up_node.args[1]) != (0, 1):
                 continue
 
             # 2. Validate Split node (compatible with split.Tensor and split_with_sizes)
@@ -101,12 +103,21 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
                 _, fused_target = self._post_quant_ops[matmul_node.target]
                 new_args = (*new_args, group_size)
 
+            new_kwargs = dict(matmul_node.kwargs)
+            if node.target == torch.ops.tensor_cast.clamped_swiglu.default:
+                limit = node.args[2] if len(node.args) > 2 else node.kwargs.get("limit")
+                if not isinstance(limit, (int, float)) or "swiglu_limit" in new_kwargs:
+                    continue
+                if not any(arg.name == "swiglu_limit" for arg in fused_target._schema.arguments):
+                    continue
+                new_kwargs["swiglu_limit"] = float(limit)
+
             with graph.inserting_before(node):
                 fused_node = graph.create_node(
                     "call_function",
                     fused_target,
                     args=new_args,
-                    kwargs=matmul_node.kwargs,  # Preserve kwargs if any
+                    kwargs=new_kwargs,
                 )
 
             if post_quant_match is not None:
@@ -130,14 +141,14 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
         return gm
 
     def _is_valid_swiglu_start(self, node: fx.Node) -> bool:
-        """Check if the node is a standard swiglu call."""
+        """Check for a standard or clamped SwiGLU call."""
         if node.op != "call_function":
             return False
-        if node.target != torch.ops.tensor_cast.swiglu.default:
-            return False
-        if len(node.args) != 2:
-            return False
-        return True
+        if node.target == torch.ops.tensor_cast.swiglu.default:
+            return len(node.args) == 2
+        if node.target == torch.ops.tensor_cast.clamped_swiglu.default:
+            return len(node.args) in (2, 3)
+        return False
 
     def _is_valid_getitem_pair(self, gate_node: fx.Node, up_node: fx.Node) -> bool:
         """Check if nodes are two getitem operations with indices 0 and 1."""
@@ -271,7 +282,7 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
         if not isinstance(group_size, int) or group_size <= 0:
             return None
         if quant_target == torch.ops.tensor_cast.dynamic_quantize_mxfp8.default:
-            gate, up = swiglu_node.args
+            gate, up = swiglu_node.args[:2]
             if (gate.args[1], up.args[1]) != (0, 1) or group_size != MXFP8_GROUP_SIZE:
                 return None
             split = gate.args[0]

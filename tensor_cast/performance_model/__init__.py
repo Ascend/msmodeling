@@ -2514,6 +2514,25 @@ def _swiglu_epilogue_dtype(op_invoke_info: OpInvokeInfo, out_dtype_arg_index: in
     return out_dtype or torch.bfloat16
 
 
+def _swiglu_clamp_enabled(op_invoke_info: OpInvokeInfo) -> bool:
+    """Return whether this grouped SwiGLU epilogue carries an enabled clamp.
+
+    The kw-only ``swiglu_limit`` defaults to ``None`` on the fused GMM+SwiGLU
+    ops; any explicit limit enables the two clamp comparisons on both gate and
+    up before SiLU/multiply.  The legacy ``grouped_matmul_quant_swiglu.quantized``
+    op instead defaults its positional limit to ``0.0`` and only enables the
+    clamp when the limit is positive.
+    """
+    limit = op_invoke_info.kwargs.get("swiglu_limit")
+    if limit is None and len(op_invoke_info.args) > 8:
+        limit = op_invoke_info.args[8]
+    if limit is None:
+        return False
+    if op_invoke_info.func == torch.ops.tensor_cast.grouped_matmul_quant_swiglu.quantized:
+        return limit > 0
+    return True
+
+
 @dataclass
 class _GroupedMatmulContext:
     x: torch.Tensor
@@ -2599,6 +2618,9 @@ def _swiglu_fusion_properties_helper(
     dtype = config.epilogue_dtype if config.epilogue_dtype is not None else x[0].dtype
     total_swiglu_ops = 0
     total_post_quant_ops = 0
+    # SiLU (~6 FLOPs) + Gate Mul (1 FLOP) = 7 FLOPs per output; an enabled
+    # clamped SwiGLU adds four clamp comparisons (gate/up min/max bounds).
+    swiglu_ops_per_output = 11 if _swiglu_clamp_enabled(op_invoke_info) else 7
     properties = op_invoke_info.get_memory_access_properties()
 
     count = len(x)
@@ -2652,8 +2674,7 @@ def _swiglu_fusion_properties_helper(
 
             if n_total > 0:
                 n_gate = n_total // 2
-                # SiLU (~6 FLOPs) + Gate Mul (1 FLOP) = 7 FLOPs
-                total_swiglu_ops += M * n_gate * 7
+                total_swiglu_ops += M * n_gate * swiglu_ops_per_output
                 if config.post_quant_group_size is not None:
                     group_size = config.post_quant_group_size
                     total_post_quant_ops += 2 * M * n_gate + M * math.ceil(n_gate / group_size)
@@ -2793,13 +2814,12 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
         ),
     )
     payload = op_invoke_info.out[0]
-    limit = op_invoke_info.args[8] if len(op_invoke_info.args) > 8 else op_invoke_info.kwargs.get("swiglu_limit", 0.0)
-    # Per-token max reduction, scale, round, clamp/cast; gate/up clamp adds
-    # four comparisons per output activation when enabled by V4 config.
+    # Per-token max reduction, scale, round, and clamp/cast.  Gate/up clamp
+    # comparisons are accounted by _swiglu_fusion_properties_helper above.
     _accumulate_compute_ops(
         properties,
         _swiglu_epilogue_dtype(op_invoke_info, 7),
-        gp_ops=payload.numel() * (5 + (4 if limit > 0 else 0)),
+        gp_ops=payload.numel() * 5,
     )
     return properties
 
