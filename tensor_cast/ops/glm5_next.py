@@ -21,6 +21,56 @@ import torch
 from ..utils import register_tensor_cast_op
 
 
+@register_tensor_cast_op("glm5_next_router_linear")
+def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Model BF16 router inputs and output with FP32 accumulation."""
+    if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
+        raise ValueError("router linear requires [tokens, hidden] and [experts, hidden]")
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError("router linear requires BF16 activations and weights")
+    return torch.empty((x.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+
+
+@register_tensor_cast_op("glm5_next_moe_gating_topk")
+def _(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    top_k: int,
+    num_groups: int,
+    topk_groups: int,
+    normalize: bool,
+    route_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GLM grouped sigmoid routing; logits and correction bias are FP32."""
+    if logits.dtype != torch.float32 or bias.dtype != torch.float32:
+        raise ValueError("GLM MoE gating requires FP32 logits and bias")
+    if logits.ndim != 2:
+        raise ValueError("GLM MoE gating requires 2D logits with shape [tokens, experts]")
+    tokens, experts = logits.shape
+    if bias.shape not in ((experts,), (tokens, experts)):
+        raise ValueError("GLM MoE gating bias must have shape [experts] or [tokens, experts]")
+    if num_groups <= 0 or experts % num_groups != 0:
+        raise ValueError("GLM MoE gating requires a positive num_groups dividing experts")
+    experts_per_group = experts // num_groups
+    if topk_groups <= 0 or topk_groups > num_groups:
+        raise ValueError("GLM MoE gating topk_groups must be in [1, num_groups]")
+    if top_k <= 0 or top_k > topk_groups * experts_per_group:
+        raise ValueError("GLM MoE gating top_k exceeds the experts in the selected top-k groups")
+    scores = logits.sigmoid()
+    choices = scores + bias
+    groups = choices.reshape(tokens, num_groups, experts_per_group)
+    group_scores = groups.topk(2, dim=-1)[0].sum(dim=-1)
+    group_idx = group_scores.topk(topk_groups, dim=-1, sorted=False)[1]
+    group_mask = torch.zeros_like(group_scores)
+    group_mask.scatter_(1, group_idx, 1)
+    mask = group_mask.unsqueeze(-1).expand_as(groups).reshape_as(choices)
+    indices = choices.masked_fill(~mask.bool(), float("-inf")).topk(top_k, dim=-1)[1]
+    weights = scores.gather(1, indices)
+    if normalize:
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return weights * route_scale, indices
+
+
 @register_tensor_cast_op("glm5_next_kda", mutates_args=("state",))
 def _(
     q: torch.Tensor,

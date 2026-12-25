@@ -79,6 +79,7 @@ def patch_method_for_glm5_next(_model) -> None:
         Glm5NextTextDecoderLayer,
         Glm5NextTextHyperHead,
         Glm5NextTextLinearAttention,
+        Glm5NextTextTopkRouter,
         Glm5NextTextHyperConnection,
         Glm5NextTextMLP,
         Glm5NextTextModel,
@@ -90,6 +91,24 @@ def patch_method_for_glm5_next(_model) -> None:
         Glm5NextTextLinearAttention.forward = glm5_next_kda_forward
         Glm5NextTextHyperConnection.forward = glm5_next_mhc_forward
         Glm5NextTextHyperHead.forward = glm5_next_mhc_head_forward
+
+        def router_forward(self, hidden_states):
+            hidden_states = hidden_states.view(-1, self.hidden_dim)
+            logits = torch.ops.tensor_cast.glm5_next_router_linear(
+                hidden_states.to(torch.bfloat16), self.weight.to(torch.bfloat16)
+            )
+            weights, indices = torch.ops.tensor_cast.glm5_next_moe_gating_topk(
+                logits.float(),
+                self.e_score_correction_bias.float(),
+                self.top_k,
+                self.num_group,
+                self.topk_group,
+                self.norm_topk_prob,
+                self.routed_scaling_factor,
+            )
+            return logits, weights, indices
+
+        Glm5NextTextTopkRouter.forward = router_forward
 
         def patched_mlp_forward(self, hidden_states):
             return self.down_proj(

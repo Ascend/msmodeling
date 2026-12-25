@@ -648,3 +648,100 @@ def test_glm5_next_decoder_forwards_pcp_context_to_the_moe(block_type, spec_step
     assert seen["meta"] is meta
     assert seen["mlp_mode"] == ("global" if spec_step_idx == 0 else None)
     assert seen["pcp_mode"] == ("global" if spec_step_idx == 0 else None)
+
+
+def test_glm_router_bf16_output_and_grouped_fp32_gating():
+    """GLM5Next router: BF16 linear meta shape plus grouped FP32 sigmoid gating.
+
+    Scenario: the router linear consumes BF16 hidden states and weights and
+    emits BF16 logits [tokens, experts]; the gating op then consumes FP32
+    logits and correction bias, selects top-k experts inside the top-k groups,
+    normalizes the chosen sigmoid weights, and applies route_scale. The test
+    checks the meta shape/dtype and the exact grouped top-k selection and
+    weights against a reference implementation.
+    """
+    x = torch.empty((3, 16), dtype=torch.bfloat16, device="meta")
+    w = torch.empty((8, 16), dtype=torch.bfloat16, device="meta")
+    logits_meta = torch.ops.tensor_cast.glm5_next_router_linear(x, w)
+    assert logits_meta.shape == (3, 8)
+    assert logits_meta.dtype == torch.bfloat16
+
+    logits = torch.tensor([[0.3, -0.4, 0.1, 0.9, -0.7, 0.8, -0.2, 0.5]], dtype=torch.float32)
+    bias = torch.tensor([0.1, 0.0, 0.3, -0.2, 0.0, 0.1, 0.0, -0.1], dtype=torch.float32)
+    weights, indices = torch.ops.tensor_cast.glm5_next_moe_gating_topk(logits, bias, 2, 2, 1, True, 2.0)
+    scores = logits.sigmoid()
+    choices = scores + bias
+    group = choices.view(1, 2, 4).topk(2, dim=-1)[0].sum(-1).topk(1, dim=-1)[1]
+    mask = torch.zeros((1, 2), dtype=torch.bool).scatter_(1, group, True)
+    expected_indices = choices.masked_fill(~mask.unsqueeze(-1).expand(1, 2, 4).reshape_as(choices), float("-inf")).topk(
+        2, dim=-1
+    )[1]
+    expected_weights = scores.gather(1, expected_indices)
+    expected_weights = 2 * expected_weights / (expected_weights.sum(-1, keepdim=True) + 1e-20)
+    assert torch.equal(indices, expected_indices)
+    torch.testing.assert_close(weights, expected_weights)
+
+
+def test_glm_gating_rejects_experts_not_divisible_by_num_groups():
+    """Grouped gating must reject an experts-per-group layout that is not exact.
+
+    Scenario: 4 tokens with 5 experts split into 2 groups cannot form equal
+    groups; reshape would silently mix experts from different tokens instead
+    of returning a valid routing result, so the op must raise before reshaping.
+    """
+    logits = torch.zeros((4, 5), dtype=torch.float32)
+    bias = torch.zeros((5,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="num_groups"):
+        torch.ops.tensor_cast.glm5_next_moe_gating_topk(logits, bias, 2, 2, 1, True, 2.0)
+
+
+def test_glm_gating_top_k_bounded_by_selected_group_capacity():
+    """top_k may equal, but not exceed, the expert capacity of selected groups.
+
+    Scenario: 2 tokens with 8 experts in 2 groups and topk_groups=1 give a
+    selected-group capacity of 4 experts. Requesting top_k=4 is valid and all
+    returned experts come from one group; requesting top_k=5 must raise instead
+    of filling padding slots with masked experts from the unselected group.
+    """
+    logits = torch.zeros((2, 8), dtype=torch.float32)
+    bias = torch.zeros((8,), dtype=torch.float32)
+    bias[:4] = 1.0  # Force group 0 to be selected.
+
+    weights, indices = torch.ops.tensor_cast.glm5_next_moe_gating_topk(logits, bias, 4, 2, 1, True, 2.0)
+    assert weights.shape == (2, 4)
+    assert indices.shape == (2, 4)
+    assert bool((indices < 4).all())
+    torch.testing.assert_close(weights.sum(-1), torch.full((2,), 2.0))
+
+    with pytest.raises(ValueError, match="top_k"):
+        torch.ops.tensor_cast.glm5_next_moe_gating_topk(logits, bias, 5, 2, 1, True, 2.0)
+    with pytest.raises(ValueError, match="topk_groups"):
+        torch.ops.tensor_cast.glm5_next_moe_gating_topk(logits, bias, 1, 2, 3, True, 2.0)
+
+
+def test_glm_gating_rejects_non_2d_logits_and_bad_bias_shape():
+    """Gating must reject non-2D logits and bias shapes that broadcast per token.
+
+    Scenario: a 3D logits tensor cannot describe [tokens, experts]; and a
+    bias shaped [4, 1] with [4, 8] logits would silently broadcast one value
+    across all experts for a token instead of applying an expert-level bias.
+    Both must raise ValueError, while bias shapes [experts] and
+    [tokens, experts] remain accepted.
+    """
+    bias_vector = torch.zeros((8,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="2D logits"):
+        torch.ops.tensor_cast.glm5_next_moe_gating_topk(
+            torch.zeros((2, 2, 8), dtype=torch.float32), bias_vector, 2, 2, 1, True, 2.0
+        )
+
+    logits = torch.zeros((4, 8), dtype=torch.float32)
+    with pytest.raises(ValueError, match="bias"):
+        torch.ops.tensor_cast.glm5_next_moe_gating_topk(
+            logits, torch.zeros((4, 1), dtype=torch.float32), 2, 2, 1, True, 2.0
+        )
+
+    weights, indices = torch.ops.tensor_cast.glm5_next_moe_gating_topk(
+        logits, torch.zeros((4, 8), dtype=torch.float32), 2, 2, 1, True, 2.0
+    )
+    assert weights.shape == (4, 2)
+    assert indices.shape == (4, 2)

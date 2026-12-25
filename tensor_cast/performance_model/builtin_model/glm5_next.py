@@ -50,6 +50,27 @@ def _requests(query_lens, seq_lens, num_tokens):
     return list(zip(queries, lengths))
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.glm5_next_router_linear.default)
+def router_linear_properties(info):
+    x, weight = info.args
+    props = info.get_memory_access_properties()
+    _accumulate_compute_ops(props, torch.bfloat16, mma_ops=2 * x.shape[0] * x.shape[1] * weight.shape[0])
+    return props
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.glm5_next_moe_gating_topk.default)
+def router_gating_properties(info):
+    logits, _bias, top_k, num_groups, _topk_groups, normalize, _scale = info.args
+    tokens, experts = logits.shape
+    props = info.get_memory_access_properties()
+    # Sigmoid, bias and masks plus grouped and expert selection; comparisons
+    # use a linear approximation and should be calibrated against profiling.
+    ops = _elementwise_sigmoid_ops(logits.numel()) + 3 * logits.numel()
+    ops += tokens * (num_groups * 3 + experts + top_k * (3 if normalize else 1))
+    _accumulate_compute_ops(props, torch.float32, gp_ops=ops)
+    return props
+
+
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.glm5_next_kda.default)
 def kda_properties(info):
     q, _k, _v, forget, beta, gate, conv, a_log, _dt, _norm, state, qlens, slens, phases, lower, _eps = info.args
