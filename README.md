@@ -16,9 +16,15 @@
 
 ## ✨ 最新消息
 
+| 正式版本 | GitCode 发布日期 | 版本说明 |
+| --- | --- | --- |
+| MindStudio Modeling 26.3.0 | 2026-12-19 | [查看发布说明](https://gitcode.com/Ascend/msmodeling/releases/tag_MindStudio_26.3.0.B090_001) |
+| MindStudio Modeling 26.2.0 | 2026-10-16 | [查看发布说明](https://gitcode.com/Ascend/msmodeling/releases/tag_MindStudio_26.2.0.B110_001) |
+| MindStudio Modeling 26.1.0 | 2026-07-27 | [查看发布说明](https://gitcode.com/Ascend/msmodeling/releases/tag_MindStudio_26.1.0.B100_002) |
+
 <span style="font-size:14px;">
 
-持续支持 DeepSeek、Kimi、Qwen、GLM、MiniMax 等国内主流大模型，点击系列名称展开查看新增支持记录。<br>
+持续支持 DeepSeek、Kimi、Qwen、GLM、MiniMax、Step 等国内主流大模型，点击系列名称展开查看新增支持记录。<br>
 
 <details>
 <summary><b>DeepSeek 系列</b></summary>
@@ -33,6 +39,7 @@
 <details>
 <summary><b>Kimi 系列</b></summary>
 
+🔹 [2026.12.03] msModeling 新增 **Kimi-K3.1-Pro** 模型支持（文本输入）<br>
 🔹 [2026.08.27] msModeling 新增 **Kimi-K3** 模型支持<br>
 🔹 [2026.06.11] msModeling 新增 **Kimi-K2.6** 模型支持<br>
 🔹 [2026.05.27] msModeling 新增 **Kimi-K2.5** 模型支持<br>
@@ -43,6 +50,7 @@
 <details>
 <summary><b>Qwen 系列</b></summary>
 
+🔹 [2026.10.29] msModeling 新增 **Qwen3.8-Flash-Next** 模型支持（需安装 `transformers>=5.16.0,<5.17.0`）<br>
 🔹 [2026.08.27] msModeling 新增 **Qwen3.8 系列**模型支持<br>
 🔹 [2026.07.14] msModeling 新增 **Qwen3.6** 图片输入支持<br>
 🔹 [2026.07.14] msModeling 新增 **Qwen3.6 Dense / MoE** 文本输入支持<br>
@@ -57,6 +65,7 @@
 <details>
 <summary><b>GLM 系列</b></summary>
 
+🔹 [2026.10.14] msModeling 支持 **GLM-5.3-Flash** 的 MTP 投机解码仿真<br>
 🔹 [2026.09.16] msModeling 新增 **GLM-5.3-Flash** 模型支持<br>
 🔹 [2026.07.07] msModeling 新增 **GLM5.2** 模型支持<br>
 🔹 [2026.06.04] msModeling 新增 **GLM5.1** 模型支持<br>
@@ -67,7 +76,9 @@
 
 <details>
 <summary><b>MiniMax 系列</b></summary>
-🔹 [2026.07.31] msModeling 新增 MiniMax M3 模型支持<br>
+
+🔹 [2026.11.12] msModeling 新增 **MiniMax-M3.1-Flash** 模型支持<br>
+🔹 [2026.07.31] msModeling 新增 **MiniMax M3** 模型支持<br>
 🔹 [2026.06.25] msModeling 新增 **MiniMax M2.7** 模型支持<br>
 🔹 [2026.05.29] msModeling 新增 **MiniMax M2.5** 模型支持<br>
 🔹 [2025.12.18] msModeling 新增 **MiniMax M2** 模型支持<br>
@@ -84,6 +95,16 @@
 <details>
 <summary><b>近期特性更新</b></summary>
 
+🔹 [2026.12.12] Roofline 支持导出全量算子报表，按算子名称调整利用率并用于吞吐寻优<br>
+🔹 [2026.12.11] OptiX 支持在 vLLM 多机混部和完整 PD 分离集群的 PSO 与 FineTune 寻优中提前停止评测<br>
+🔹 [2026.12.10] 新增预填充上下文并行（PCP）仿真，可估算显存占用和执行时间<br>
+🔹 [2026.12.09] OptiX 支持在异构多机集群上搜索 Prefill 与 Decode 的部署配比<br>
+🔹 [2026.12.07] Atlas A5 新增 W4A8_MXFP 混合精度仿真，支持专家 GMM 与 SwiGLU 融合<br>
+🔹 [2026.11.28] DSpark 投机解码新增自适应验证仿真<br>
+🔹 [2026.11.17] 服务化仿真支持多模态编码器缓存和前缀缓存，可搜索缓存配置<br>
+🔹 [2026.10.28] Web UI 吞吐寻优新增 Benchmark 模式，可通过精简表单快速对比配置<br>
+🔹 [2026.10.16] 吞吐寻优新增容量规划模式，可根据目标 QPS 和时延约束估算最少卡数<br>
+🔹 [2026.10.12] 新增 KV Cache 卸载仿真，可评估显存节省量与数据传输开销<br>
 🔹 [2026.09.15] 新增校准解析性能模型，可使用校准画像修正 Roofline 延迟估算<br>
 🔹 [2026.09.14] 流水线并行（PP）支持与 MTP、DFlash、DSpark 投机解码联合搜索<br>
 🔹 [2026.09.08] OptiX 新增 AI Agent 闭环寻优模式<br>
@@ -111,8 +132,9 @@
 🔹 MTP、DFlash、DSpark 投机解码仿真<br>
 🔹 编译与图优化、多流通算掩盖<br>
 🔹 量化仿真（W8A8 / W4A8 / FP8 / W4A4_MXFP / W4A8_MXFP / W8A8_MXFP / HIF8 等）<br>
-🔹 并行与 MoE 扩展（TP / DP / EP / PP / DCP，及 Embedding TP、Vision TP 等细粒度并行）<br>
+🔹 并行与 MoE 扩展（TP / DP / EP / PP / PCP / DCP，及 Embedding TP、Vision TP 等细粒度并行）<br>
 🔹 性能模型切换（Roofline / 校准解析模型 / Profiling）<br>
+🔹 Roofline 算子利用率 Excel 导入导出与按算子调参<br>
 🔹 Chrome Trace / Debug<br>
 🔹 视频生成 DiT 仿真（Ulysses、CFG、DiT Cache）<br>
 
@@ -126,7 +148,8 @@
 🔹 并行策略搜索（TP / EP / MOE-DP / PP / DCP）<br>
 🔹 MTP / DFlash / DSpark 投机解码配置搜索，支持与 PP 联合搜索<br>
 🔹 Chunked Prefill 仿真<br>
-🔹 Prefix Cache 仿真<br>
+🔹 容量规划与请求并发上限设置<br>
+🔹 Prefix Cache 仿真与多模态编码器缓存仿真<br>
 🔹 变长负载仿真<br>
 🔹 多流通算掩盖<br>
 🔹 跨硬件对比<br>
@@ -139,6 +162,7 @@
 🔹 LLM / VL 前向仿真与视频生成仿真<br>
 🔹 吞吐寻优实验（PD 混部 / 分离 / 配比）<br>
 🔹 命令预览与任务缓存<br>
+🔹 吞吐寻优支持 Benchmark 与全量模式切换<br>
 🔹 结果展示与导出（曲线、表格、显存/算子明细、Excel）<br>
 
 </details>
@@ -147,6 +171,7 @@
 <summary><b>服务化实测寻优</b></summary>
 
 🔹 服务框架实测寻优（PSO + Early Rejection）与 AI Agent 闭环寻优<br>
+🔹 多机混部、PD 分离实测寻优与异构集群配比搜索<br>
 🔹 多引擎支持（vLLM、MindIE）与评测策略<br>
 🔹 自定义寻优配置与断点续跑<br>
 
