@@ -79,6 +79,7 @@ from tensor_cast.pipeline_parallel import (
 )
 from tensor_cast.runtime import Runtime
 from tensor_cast.transformers.utils import get_attention_quant_config
+from tests.helpers.model_assets import vendored_model_config_path
 
 
 @pytest.mark.parametrize("sparse", [False, True])
@@ -969,6 +970,80 @@ def test_stage_boundary_ranks_follow_pipeline_parallel_group_layout():
     rank_specific_config.rank = 5
 
     assert _stage_boundary_ranks(rank_specific_config, stage_id=0) == (5, 7)
+
+
+@pytest.mark.parametrize(("pcp_size", "dp_size", "dcp_size"), [(1, 2, 1), (2, 1, 2), (2, 2, 2)])
+def test_pipeline_rank_round_trip_preserves_dense_coordinates(pcp_size, dp_size, dcp_size):
+    tp_size = pp_size = 2
+    world_size = dp_size * pp_size * pcp_size * tp_size
+    for rank in range(world_size):
+        parallel = ParallelConfig(
+            world_size=world_size,
+            rank=rank,
+            tensor_parallel_size=tp_size,
+            data_parallel_size=dp_size,
+            pipeline_parallel_size=pp_size,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            o_proj_tensor_parallel_size=1,
+            o_proj_data_parallel_size=dp_size * tp_size,
+            mlp_tensor_parallel_size=1,
+            mlp_data_parallel_size=dp_size * tp_size,
+        )
+        model_config = ModelConfig(parallel, QuantConfig(), hf_config=_FakeTextConfig(num_hidden_layers=4))
+        stages = build_pipeline_plan(model_config, pp_size).stages
+        dp, pp, pcp, tp = torch.unravel_index(torch.tensor(rank), (dp_size, pp_size, pcp_size, tp_size))
+        local_rank = int((dp * pcp_size + pcp) * tp_size + tp)
+        peers = _stage_boundary_ranks(parallel, stage_id=0)
+        assert peers[int(pp)] == rank
+        assert peers[1] - peers[0] == pcp_size * tp_size
+        for stage in stages:
+            config = build_stage_model_config(model_config, stage).parallel_config
+            groups = ParallelGroupManager(config)
+            assert config.rank == local_rank
+            assert config.data_parallel_size == dp_size
+            assert groups.o_proj_dp_group.world_size == dp_size * tp_size
+            assert groups.mlp_dp_group.world_size == dp_size * tp_size
+            assert groups.pcp_group.rank_in_group == int(pcp)
+            assert groups.dcp_group.world_size == dcp_size
+            assert groups.dcp_group.rank_in_group == int(tp) % dcp_size
+
+
+def test_qwen3_pipeline_sends_between_stages_not_within_pcp_group(monkeypatch):
+    original_get_parallel_config = UserInputConfig.get_parallel_config
+
+    def rank_two(user_input):
+        parallel = original_get_parallel_config(user_input)
+        parallel.rank = 2
+        return parallel
+
+    monkeypatch.setattr(UserInputConfig, "get_parallel_config", rank_two)
+    user_input = UserInputConfig(
+        model_id=vendored_model_config_path("Qwen/Qwen3-0.6B"),
+        device="TEST_DEVICE",
+        world_size=8,
+        pp_size=2,
+        pcp_size=2,
+        tp_size=2,
+        dcp_size=2,
+        num_queries=1,
+        query_len=16,
+        num_hidden_layers_override=2,
+        disable_repetition=True,
+    )
+    runner = ModelRunner(user_input)
+    runtimes = []
+    runner.run_inference(runtime_observer=runtimes.append)
+    transfers = [
+        event.op_invoke_info.args[1:3]
+        for runtime in runtimes
+        for event in runtime.event_list
+        if event.op_invoke_info.func == torch.ops.tensor_cast.pipeline_send_recv.default
+    ]
+    assert transfers == [(2, 6)]
+    assert [stage.model.model_config.parallel_config.rank for stage in runner.model.stages] == [2, 2]
+    lm_head = runner.model.stages[-1].model._inner.lm_head
+    assert lm_head.tp_group.world_size == 4
 
 
 def test_pp_missing_layer_passthroughs_inputs():

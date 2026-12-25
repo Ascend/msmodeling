@@ -329,6 +329,25 @@ class TestWorkloadCache(TestCase):
         mxfp128.quantize_attention_action = mxfp144.quantize_attention_action = "MXFP8"
         self.assertNotEqual(cache.make_model_key(mxfp128), cache.make_model_key(mxfp144))
 
+    def test_model_template_and_workload_keys_include_pipeline_layout(self):
+        cache = WorkloadCache()
+        base = _user_input("DEVICE_A", tp_size=2)
+        base.pp_size = 2
+        base.dp_size = None
+        base.pp_layer_partition = (2, 2)
+        base.pcp_size = 2
+        base.dcp_size = 1
+        requests = [RequestInfo(query_len=128, seq_len=128, is_decode=False, concurrency=4)]
+        model_key = cache.make_model_key(base)
+        workload_key = cache.make_workload_key(model_key, requests, generate_inputs)
+        for field, value in [("pp_layer_partition", (1, 3)), ("pcp_size", 1), ("dcp_size", 2)]:
+            candidate = SimpleNamespace(**{**vars(base), field: value})
+            candidate_key = cache.make_model_key(candidate)
+            with self.subTest(field=field, identity="model template"):
+                self.assertNotEqual(model_key, candidate_key)
+            with self.subTest(field=field, identity="workload"):
+                self.assertNotEqual(workload_key, cache.make_workload_key(candidate_key, requests, generate_inputs))
+
     def test_workload_key_is_shape_sensitive(self):
         cache = WorkloadCache()
         model_key = cache.make_model_key(_user_input("DEVICE_A"))

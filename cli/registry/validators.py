@@ -136,7 +136,7 @@ def moe_product_eq_num_devices(params: dict[str, Any]) -> str | None:
 
 
 def per_layer_product_eq_num_devices(params: dict[str, Any]) -> str | None:
-    """Per-layer TP×DP==num_devices/PP for o_proj/mlp/lmhead.
+    """Per-layer TP×DP==num_devices/(PP×PCP) for o_proj/mlp/lmhead.
 
     Args:
         params: Dict keyed by kebab-case param names.
@@ -149,9 +149,10 @@ def per_layer_product_eq_num_devices(params: dict[str, Any]) -> str | None:
         return None
 
     pp = params.get("pp-size") or 1
-    if num_devices % pp:
-        return f"num_devices({num_devices}) must be divisible by pp_size({pp})"
-    stage_devices = num_devices // pp
+    pcp = params.get("pcp-size") or 1
+    if num_devices % (pp * pcp):
+        return f"num_devices({num_devices}) must be divisible by pp_size({pp}) × pcp_size({pcp})"
+    domain_devices = num_devices // (pp * pcp)
     groups = [
         ("o-proj-tp-size", "o-proj-dp-size", "o_proj"),
         ("mlp-tp-size", "mlp-dp-size", "mlp"),
@@ -166,13 +167,13 @@ def per_layer_product_eq_num_devices(params: dict[str, Any]) -> str | None:
         if (tp_raw is None or tp_raw == "") and (dp_raw is None or dp_raw == ""):
             continue
 
-        tp = 1 if (tp_raw is None or tp_raw == "") else tp_raw
-        dp = (stage_devices // tp) if (dp_raw is None or dp_raw == "") else dp_raw
+        tp = (params.get("tp-size") or 1) if (tp_raw is None or tp_raw == "") else tp_raw
+        dp = (domain_devices // tp) if (dp_raw is None or dp_raw == "") else dp_raw
 
-        if tp * dp != stage_devices:
+        if tp * dp != domain_devices:
             return (
                 f"{name}: {tp_field}({tp}) × {dp_field}({dp}) must equal "
-                f"num_devices({num_devices}) / pp_size({pp}) = {stage_devices}"
+                f"num_devices({num_devices}) / (pp_size({pp}) × pcp_size({pcp})) = {domain_devices}"
             )
 
     return None

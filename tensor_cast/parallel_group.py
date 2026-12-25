@@ -145,10 +145,18 @@ class ParallelGroupManager:
         tensor_parallel_size = self.parallel_config.tensor_parallel_size
         data_parallel_size = self.parallel_config.data_parallel_size
         pipeline_parallel_size = self.parallel_config.pipeline_parallel_size
+        pcp_size = self.parallel_config.prefill_context_parallel_size
 
         all_ranks = np.arange(world_size)
+        # Dense axes [DP, PP, PCP, TP] must match the pipeline runner's rank projection.
+        dense_ranks = all_ranks.reshape(data_parallel_size, pipeline_parallel_size, pcp_size, tensor_parallel_size)
 
-        def initialize_parallel(
+        def initialize_parallel(rank_grid, axis):
+            # Ranks vary along axis within a group; all other coordinates identify the group.
+            rank_groups = rank_grid.swapaxes(axis, -1).reshape(-1, rank_grid.shape[axis])
+            return ParallelGroup(rank, rank_groups.tolist(), world_size)
+
+        def initialize_legacy_parallel(
             parallel_type,
             tensor_parallel_size,
             data_parallel_size,
@@ -163,76 +171,23 @@ class ParallelGroupManager:
                 tensor_parallel_size,
             )
 
-            if parallel_type == ParallelGroupType.EXPERT_PARALLEL:
-                rank_groups = rank_groups_raw.swapaxes(3, -1).reshape(-1, expert_parallel_size)
-            elif parallel_type == ParallelGroupType.DATA_PARALLEL:
-                rank_groups = rank_groups_raw.swapaxes(1, -1).reshape(-1, data_parallel_size)
-            elif parallel_type == ParallelGroupType.PIPELINE_PARALLEL:
-                rank_groups = rank_groups_raw.swapaxes(2, -1).reshape(-1, pipeline_parallel_size)
-            elif parallel_type == ParallelGroupType.TENSOR_PARALLEL:
-                rank_groups = rank_groups_raw.reshape(-1, tensor_parallel_size)
-            else:
-                raise ValueError(f"parallel_type: {parallel_type} is invalid")
+            axis = {
+                ParallelGroupType.DATA_PARALLEL: 1,
+                ParallelGroupType.PIPELINE_PARALLEL: 2,
+                ParallelGroupType.EXPERT_PARALLEL: 3,
+                ParallelGroupType.TENSOR_PARALLEL: 4,
+            }[parallel_type]
+            return initialize_parallel(rank_groups_raw, axis)
 
-            _ParallelGroup = ParallelGroup(
-                rank=rank,
-                rank_groups=[x.tolist() for x in rank_groups],
-                global_world_size=world_size,
-            )
-            return _ParallelGroup
+        self.dp_group = initialize_parallel(dense_ranks, 0)
+        self.pcp_group = initialize_parallel(dense_ranks, 2)
+        self.tp_group = initialize_parallel(dense_ranks, 3)
 
-        self.tp_group = initialize_parallel(
-            ParallelGroupType.TENSOR_PARALLEL,
-            tensor_parallel_size,
-            data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-        )
-
-        # Decode Context Parallel reuses the TP communication domain: each DCP
-        # group is a contiguous sub-slice of size ``decode_context_parallel_size``
-        # within a TP group. TP is the fastest-varying axis of the rank grid and
-        # ``tp_size % dcp_size == 0`` is enforced by ParallelConfig, so the plain
-        # ``all_ranks.reshape(-1, dcp_size)`` produced by the TENSOR_PARALLEL path
-        # always lies inside a single TP group, regardless of pp/dp. We collapse
-        # the remaining dims into ``data_parallel_size`` (and keep pp=1) purely so
-        # the intermediate 5-D reshape stays valid. dcp_size == 1 yields singleton
-        # groups, so all DCP collectives become no-ops via the ``world_size == 1``
-        # guards.
+        # DCP splits each TP group into contiguous slices. The vocabulary-shard
+        # group instead combines the full contiguous PCP × TP block.
         dcp_size = self.parallel_config.decode_context_parallel_size
-        self.dcp_group = initialize_parallel(
-            ParallelGroupType.TENSOR_PARALLEL,
-            dcp_size,
-            world_size // dcp_size,
-        )
-
-        # Prefill Context Parallel occupies the rank axis immediately outside
-        # TP: vllm-ascend lays the stage out as ``reshape(-1, DP, PP, PCP, TP)``,
-        # so a PCP group is a stride-``tp_size`` slice of ``pcp_size`` ranks.
-        # PCP expands world_size instead of reusing TP devices, so the group is
-        # disjoint from both the TP and the DP domain.
-        pcp_size = self.parallel_config.prefill_context_parallel_size
-        pcp_rank_groups = all_ranks.reshape(-1, pcp_size, tensor_parallel_size).swapaxes(-1, -2).reshape(-1, pcp_size)
-        self.pcp_group = ParallelGroup(
-            rank=rank,
-            rank_groups=[x.tolist() for x in pcp_rank_groups],
-            global_world_size=world_size,
-        )
-        # Linearized TP x PCP grid (PCP innermost). vLLM-Ascend names this axis
-        # for vocabulary-sharded embedding/lm_head weights, where a head-parallel
-        # PCP rank and a TP rank both own a slice of the same weight.
-        tp_pcp_rank_groups = all_ranks.reshape(-1, tensor_parallel_size * pcp_size)
-        self.tp_pcp_group = ParallelGroup(
-            rank=rank,
-            rank_groups=[x.tolist() for x in tp_pcp_rank_groups],
-            global_world_size=world_size,
-        )
-
-        self.dp_group = initialize_parallel(
-            ParallelGroupType.DATA_PARALLEL,
-            tensor_parallel_size,
-            data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-        )
+        self.dcp_group = initialize_parallel(dense_ranks.reshape(-1, dcp_size), -1)
+        self.tp_pcp_group = initialize_parallel(dense_ranks.reshape(-1, pcp_size * tensor_parallel_size), -1)
 
         def local_tp_group(size):
             groups = [ranks[i : i + size] for ranks in self.dp_group.rank_groups for i in range(0, len(ranks), size)]
@@ -242,67 +197,47 @@ class ParallelGroupManager:
         self.qkv_iproj_tp_group = local_tp_group(self.parallel_config.qkv_iproj_tp_size)
         self.gproj_tp_group = local_tp_group(self.parallel_config.gproj_tp_size)
 
-        self.o_proj_tp_group = initialize_parallel(
-            ParallelGroupType.TENSOR_PARALLEL,
-            self.parallel_config.o_proj_tensor_parallel_size,
-            self.parallel_config.o_proj_data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
+        # Component TP/DP repartitions the same ranks without moving them to a
+        # different pipeline stage or PCP token lane.
+        stage_pcp_lanes = dense_ranks.transpose(1, 2, 0, 3)
+
+        def component_groups(tp_size, dp_size):
+            # Restore [DP, PP, PCP, TP] with the component sizes and return (TP group, DP group).
+            grid = stage_pcp_lanes.reshape(pipeline_parallel_size, pcp_size, dp_size, tp_size).transpose(2, 0, 1, 3)
+            return initialize_parallel(grid, 3), initialize_parallel(grid, 0)
+
+        self.o_proj_tp_group, self.o_proj_dp_group = component_groups(
+            self.parallel_config.o_proj_tensor_parallel_size, self.parallel_config.o_proj_data_parallel_size
         )
-        self.o_proj_dp_group = initialize_parallel(
-            ParallelGroupType.DATA_PARALLEL,
-            self.parallel_config.o_proj_tensor_parallel_size,
-            self.parallel_config.o_proj_data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
+        self.mlp_tp_group, self.mlp_dp_group = component_groups(
+            self.parallel_config.mlp_tensor_parallel_size, self.parallel_config.mlp_data_parallel_size
+        )
+        self.lmhead_tp_group, self.lmhead_dp_group = component_groups(
+            self.parallel_config.lmhead_tensor_parallel_size, self.parallel_config.lmhead_data_parallel_size
         )
 
-        self.mlp_tp_group = initialize_parallel(
-            ParallelGroupType.TENSOR_PARALLEL,
-            self.parallel_config.mlp_tensor_parallel_size,
-            self.parallel_config.mlp_data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-        )
-        self.mlp_dp_group = initialize_parallel(
-            ParallelGroupType.DATA_PARALLEL,
-            self.parallel_config.mlp_tensor_parallel_size,
-            self.parallel_config.mlp_data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-        )
-
-        self.lmhead_tp_group = initialize_parallel(
-            ParallelGroupType.TENSOR_PARALLEL,
-            self.parallel_config.lmhead_tensor_parallel_size,
-            self.parallel_config.lmhead_data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-        )
-        self.lmhead_dp_group = initialize_parallel(
-            ParallelGroupType.DATA_PARALLEL,
-            self.parallel_config.lmhead_tensor_parallel_size,
-            self.parallel_config.lmhead_data_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-        )
-
-        self.all_rank_group = initialize_parallel(
+        self.all_rank_group = initialize_legacy_parallel(
             ParallelGroupType.TENSOR_PARALLEL,
             world_size // pipeline_parallel_size,
             1,
             pipeline_parallel_size=pipeline_parallel_size,
         )
 
-        self.ep_group = initialize_parallel(
+        self.ep_group = initialize_legacy_parallel(
             ParallelGroupType.EXPERT_PARALLEL,
             self.parallel_config.moe_tensor_parallel_size,
             self.parallel_config.moe_data_parallel_size,
             expert_parallel_size=self.parallel_config.expert_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
         )
-        self.moe_tp_group = initialize_parallel(
+        self.moe_tp_group = initialize_legacy_parallel(
             ParallelGroupType.TENSOR_PARALLEL,
             self.parallel_config.moe_tensor_parallel_size,
             self.parallel_config.moe_data_parallel_size,
             expert_parallel_size=self.parallel_config.expert_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
         )
-        self.moe_dp_group = initialize_parallel(
+        self.moe_dp_group = initialize_legacy_parallel(
             ParallelGroupType.DATA_PARALLEL,
             self.parallel_config.moe_tensor_parallel_size,
             self.parallel_config.moe_data_parallel_size,
@@ -310,13 +245,13 @@ class ParallelGroupManager:
             pipeline_parallel_size=pipeline_parallel_size,
         )
 
-        self.vision_tp_group = initialize_parallel(
+        self.vision_tp_group = initialize_legacy_parallel(
             ParallelGroupType.TENSOR_PARALLEL,
             self.parallel_config.vision_tensor_parallel_size,
             self.parallel_config.vision_data_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
         )
-        self.vision_dp_group = initialize_parallel(
+        self.vision_dp_group = initialize_legacy_parallel(
             ParallelGroupType.DATA_PARALLEL,
             self.parallel_config.vision_tensor_parallel_size,
             self.parallel_config.vision_data_parallel_size,

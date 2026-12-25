@@ -77,6 +77,37 @@ class TestValidatorIntegration:
             argv.extend(["--moe-tp-size", str(moe_tp)])
         assert self._parse("text_generate", argv).pp_size == 4
 
+    @pytest.mark.parametrize("component", ["o-proj", "mlp", "lmhead"])
+    @pytest.mark.parametrize("explicit_tp", [False, True])
+    def test_text_generate_component_dp_accounts_for_pcp(self, component, explicit_tp, capsys):
+        argv = [
+            "--model-id",
+            "Qwen/Qwen3-0.6B",
+            "--num-devices",
+            "16",
+            "--tp-size",
+            "2",
+            "--pp-size",
+            "2",
+            "--pcp-size",
+            "2",
+            "--dcp-size",
+            "2",
+            "--num-queries",
+            "2",
+            "--query-length",
+            "16",
+        ]
+        if explicit_tp:
+            argv += [f"--{component}-tp-size", "2"]
+        dp_option = f"--{component}-dp-size"
+        ns = self._parse("text_generate", [*argv, dp_option, "2"])
+        assert getattr(ns, f"{component.replace('-', '_')}_dp_size") == 2
+        with pytest.raises(SystemExit) as error:
+            self._parse("text_generate", [*argv, dp_option, "4"])
+        assert error.value.code == 2
+        assert dp_option.removeprefix("--") in capsys.readouterr().err
+
     def test_moe_global_group_cannot_span_pipeline_stages(self):
         assert (
             V.moe_product_eq_num_devices(
