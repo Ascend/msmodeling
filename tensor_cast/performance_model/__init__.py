@@ -1192,21 +1192,62 @@ def _(
     return _attention_properties_helper(op_invoke_info, query, key, request_total_seq_lens, query_lens, query.dtype)
 
 
+def _mimo_causal_counts(query, key, block_table, seq_lens, query_lens, window):
+    """Count visible query-key pairs and distinct KV rows. Zero means full history."""
+
+    def visible_pairs(total, queries):
+        # Sum the increasing causal prefix, then the queries with a full window.
+        first = total - queries + 1
+        if not window:
+            return queries * (first + total) // 2
+        if isinstance(total, torch.Tensor):
+            end = total.clamp_max(window)
+            count = (end - first + 1).clamp_min(0)
+        else:
+            end = min(total, window)
+            count = max(0, end - first + 1)
+        return count * (first + end) // 2 + (queries - count) * window
+
+    if query.ndim == 4:
+        batch, queries = query.shape[:2]
+        total = key.size(1)
+        if not queries:
+            return 0, 0
+        rows = min(total, window + queries - 1) if window else total
+        return batch * visible_pairs(total, queries), batch * rows
+
+    if _tensor_value_unavailable(seq_lens) or _tensor_value_unavailable(query_lens):
+        # Bound each query by the window and each request by its addressable cache.
+        tokens = _query_token_count(query)
+        if block_table is None:
+            return tokens * min(window or key.size(0), key.size(0)), key.size(0)
+        batch, capacity = block_table.size(0), block_table.size(1) * key.size(1)
+        window = window or capacity
+        rows = tokens + min(batch, tokens) * (window - 1)
+        return tokens * min(window, capacity), min(batch * capacity, rows)
+
+    # Use int64 before multiplying lengths. The first query reads up to W rows,
+    # and each subsequent query in the same request adds only one new row.
+    total, queries = seq_lens.long(), query_lens.long()
+    pairs = visible_pairs(total, queries)
+    rows = torch.minimum(total, queries + window - 1) if window else total
+    return pairs.sum().item(), rows.masked_fill(queries == 0, 0).sum().item()
+
+
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.mimo_v2_attention.default)
 def _(
     op_invoke_info: OpInvokeInfo,
 ) -> OpInvokeInfo.PerformanceProperties:
-    assert len(op_invoke_info.args) == 12
-    query, key, value = op_invoke_info.args[:3]
-    block_table = op_invoke_info.args[4]
-    request_total_seq_lens = op_invoke_info.args[6]
-    query_lens = op_invoke_info.args[7]
-    qk_head_dim = int(op_invoke_info.args[8])
-    v_head_dim = int(op_invoke_info.args[9])
-    sinks = op_invoke_info.args[10]
-    out_dtype = op_invoke_info.args[11]
+    named = get_named_args(op_invoke_info)
+    window = named.get("sliding_window")
+    query, key, value = named["query"], named["key"], named["value"]
+    block_table = named["block_table"]
+    qk_head_dim = int(named["qk_head_dim"])
+    v_head_dim = int(named["v_head_dim"])
+    sinks = named["sinks"]
+    out_dtype = named["out_dtype"]
     query_lens, request_total_seq_lens = _normalize_query_lens_and_request_total_seq_lens(
-        query, query_lens, request_total_seq_lens
+        query, named["query_lens"], named["seq_lens"]
     )
 
     if query.ndim == 4:
@@ -1214,18 +1255,21 @@ def _(
         batch_size, query_len_per_seq, num_q_heads, actual_qk_head_dim = query.size()
         if actual_qk_head_dim != qk_head_dim:
             raise ValueError("MiMo V2 query head dimension does not match qk_head_dim")
-        key_len_per_seq = key.size(1)
-        context_len_product_sum = batch_size * query_len_per_seq * key_len_per_seq
     else:
         if query.size(-1) % qk_head_dim != 0:
             raise ValueError("MiMo V2 query width must be divisible by qk_head_dim")
         num_q_heads = query.size(-1) // qk_head_dim
-        if _tensor_value_unavailable(request_total_seq_lens) or _tensor_value_unavailable(query_lens):
-            context_len_product_sum = _attention_context_sum_from_metadata(query, key, block_table)
-        else:
-            context_len_product_sum = torch.sum(
-                query_lens.to(request_total_seq_lens.dtype) * request_total_seq_lens
-            ).item()
+
+    if window is not None:
+        context_len_product_sum, cache_tokens = _mimo_causal_counts(
+            query, key, block_table, request_total_seq_lens, query_lens, window
+        )
+    elif query.ndim == 4:
+        context_len_product_sum = batch_size * query_len_per_seq * key.size(1)
+    elif _tensor_value_unavailable(request_total_seq_lens) or _tensor_value_unavailable(query_lens):
+        context_len_product_sum = _attention_context_sum_from_metadata(query, key, block_table)
+    else:
+        context_len_product_sum = torch.sum(query_lens.long() * request_total_seq_lens.long()).item()
 
     bmm1_ops = context_len_product_sum * num_q_heads * qk_head_dim * 2
     bmm2_ops = context_len_product_sum * num_q_heads * v_head_dim * 2
@@ -1233,12 +1277,15 @@ def _(
     softmax_elements = context_len_product_sum + _query_token_count(query) * sink_columns
     softmax_ops = softmax_elements * num_q_heads * 4
 
-    if block_table is None:
+    if block_table is None and window is None:
         properties = op_invoke_info.get_memory_access_properties()
     else:
         properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={1, 2})
         kv_row_elements = key.size(-2) * (qk_head_dim + v_head_dim)
-        if _tensor_value_unavailable(request_total_seq_lens):
+        if window is not None:
+            if key.ndim == 2:
+                kv_row_elements = key.size(-1) + value.size(-1)
+        elif _tensor_value_unavailable(request_total_seq_lens):
             batch_size = int(block_table.size(0))
             max_seq_len = int(block_table.size(1) * key.size(1))
             cache_tokens = batch_size * max_seq_len

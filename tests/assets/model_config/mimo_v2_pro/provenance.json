@@ -1,0 +1,8 @@
+{
+  "source": "huggingface",
+  "repo_id": "XiaomiMiMo/MiMo-V2.5-Pro",
+  "revision": "21d1ecfecd7bd70f31be25ca49d7edd21f003659",
+  "files": [
+    "config.json"
+  ]
+}

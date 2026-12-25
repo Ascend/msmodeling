@@ -147,8 +147,15 @@ def _(
     v_head_dim: int,
     sinks: Optional[torch.Tensor],
     out_dtype: torch.dtype,
+    sliding_window: Optional[int] = None,
 ) -> torch.Tensor:
-    """Fused MiMo V2 attention with asymmetric QK and V head dimensions."""
+    """MiMo attention cost mode. None keeps the legacy dense estimate.
+
+    Pro uses causal attention with zero for full history or a positive
+    window width including the current token.
+    """
+    if sliding_window is not None and sliding_window < 0:
+        raise ValueError("MiMo V2 sliding_window must be non-negative")
     if qk_head_dim <= 0 or v_head_dim <= 0:
         raise ValueError("MiMo V2 attention head dimensions must be positive")
     if query.shape[-1] % qk_head_dim != 0:

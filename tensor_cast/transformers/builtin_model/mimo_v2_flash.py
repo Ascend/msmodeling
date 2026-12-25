@@ -146,6 +146,7 @@ class MiMoV2AttentionTensorCast(AttentionTensorCast):
             v_head_dim,
             sinks,
             out_dtype,
+            kwargs.get("sliding_window"),
         )
 
 

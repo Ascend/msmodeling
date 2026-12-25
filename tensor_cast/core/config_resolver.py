@@ -214,6 +214,8 @@ class ConfigResolver:
             enable_dsa_cp=self.user_input.enable_sequence_parallel and self._has_dsa_structure(),
         )
         model_type = str(getattr(self.hf_config, "model_type", ""))
+        if model_type == "mimo_v2":
+            self.hf_config.validate_pro(self.user_input)
         if model_type == "mimo_v2_flash" and self.user_input.quantize_attention_action == QuantizeAttentionAction.HIF8:
             raise ValueError("HIF8 KV is not supported for MiMo V2 Flash")
         if self.user_input.quantize_attention_action == QuantizeAttentionAction.HIF8 and model_type in {

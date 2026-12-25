@@ -1097,13 +1097,13 @@ def _is_v4_model(model) -> bool:
     return False
 
 
-def _is_mimo_v2_flash_model(model) -> bool:
+def _is_mimo_v2_model(model) -> bool:
     """Return True when the model uses MiMo V2's asymmetric K/V cache rows."""
     for config in (
         getattr(getattr(model, "model_config", None), "hf_config", None),
         getattr(model, "text_config", None),
     ):
-        if config is not None and getattr(config, "model_type", None) == "mimo_v2_flash":
+        if config is not None and getattr(config, "model_type", None) in ("mimo_v2_flash", "mimo_v2"):
             return True
     return False
 
@@ -1820,11 +1820,13 @@ def _get_kv_cache_info(
                     dtype=kvcache_dtype,
                     device="meta",
                 )
-        elif _is_mimo_v2_flash_model(model):
+        elif _is_mimo_v2_model(model):
             pattern = model.text_config.hybrid_layer_pattern
             if not pattern:
                 raise ValueError("MiMo V2 hybrid_layer_pattern must not be empty")
-            is_swa = bool(pattern[i % len(pattern)])
+            # Pro prediction layers have their own SWA cache, independent of the backbone pattern.
+            is_pro_mtp = getattr(model.text_config, "model_type", None) == "mimo_v2" and i >= text_layer_count
+            is_swa = is_pro_mtp or bool(pattern[i % len(pattern)])
             if is_swa:
                 total_kv_heads = int(model.text_config.swa_num_key_value_heads)
                 qk_head_dim = int(model.text_config.swa_head_dim)

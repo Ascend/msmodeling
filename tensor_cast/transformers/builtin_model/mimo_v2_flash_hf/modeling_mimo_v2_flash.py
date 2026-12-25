@@ -308,6 +308,11 @@ class MiMoV2Attention(nn.Module):
             self.num_key_value_heads = config.num_key_value_heads
 
         self.rope_dim = int(self.head_dim * config.partial_rotary_factor)
+        self.v_scale = None
+        self.sliding_window = None
+        if config.model_type == "mimo_v2":
+            self.v_scale = config.attention_value_scale
+            self.sliding_window = config.sliding_window if is_swa else 0
         self.num_key_value_groups = self.num_attention_heads // self.num_key_value_heads
         self.attention_bias = config.attention_bias
         self.attention_dropout: float = config.attention_dropout
@@ -347,6 +352,8 @@ class MiMoV2Attention(nn.Module):
         query_states = self.q_proj(hidden_states).view(qk_hidden_shape).transpose(1, 2)
         key_states = self.k_proj(hidden_states).view(qk_hidden_shape).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(v_hidden_shape).transpose(1, 2)
+        if self.v_scale is not None:
+            value_states = value_states * self.v_scale
 
         cos, sin = position_embeddings
 
@@ -367,6 +374,8 @@ class MiMoV2Attention(nn.Module):
             self.config._attn_implementation, eager_attention_forward
         )
 
+        if self.sliding_window is not None:
+            kwargs["sliding_window"] = self.sliding_window
         attn_output, attn_weights = attention_interface(
             self,
             query_states,
@@ -385,6 +394,10 @@ class MiMoV2Attention(nn.Module):
         return attn_output, attn_weights
 
 
+class MiMoV2SlidingAttention(MiMoV2Attention):
+    """A distinct module keeps Pro windowed and global layers separate during layer reuse."""
+
+
 class MiMoV2DecoderLayer(nn.Module):
     """
     MiMoV2 Decoder Layer. It dynamically chooses the correct attention
@@ -394,22 +407,23 @@ class MiMoV2DecoderLayer(nn.Module):
     def __init__(self, config: MiMoV2FlashConfig, layer_idx: int):
         super().__init__()
 
-        # Choose sliding-window vs full attention from hybrid_layer_pattern when present.
+        # The Pro draft always uses SWA and a dense FFN, even when a shortened
+        # backbone makes its layer index fall inside the original layer tables.
+        is_mtp = config.model_type == "mimo_v2" and layer_idx >= config.num_hidden_layers
         pattern = getattr(config, "hybrid_layer_pattern", None)
-        if pattern is None or layer_idx >= len(pattern):
-            is_swa_layer = False
-        else:
-            is_swa_layer = pattern[layer_idx] == 1
+        is_swa_layer = is_mtp or (pattern is not None and layer_idx < len(pattern) and pattern[layer_idx] == 1)
         if is_swa_layer:
             self.attention_type = "sliding_window_attention"
-            self.self_attn = MiMoV2Attention(config, True, layer_idx)
+            attention_cls = MiMoV2SlidingAttention if config.model_type == "mimo_v2" else MiMoV2Attention
+            self.self_attn = attention_cls(config, True, layer_idx)
         else:
             self.attention_type = "full_attention"
             self.self_attn = MiMoV2Attention(config, False, layer_idx)
 
         moe_layer_freq = getattr(config, "moe_layer_freq", [])
         use_moe = (
-            getattr(config, "n_routed_experts", None) is not None
+            not is_mtp
+            and getattr(config, "n_routed_experts", None) is not None
             and layer_idx < len(moe_layer_freq)
             and moe_layer_freq[layer_idx] == 1
         )
@@ -418,6 +432,7 @@ class MiMoV2DecoderLayer(nn.Module):
 
         self.input_layernorm = MiMoV2RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)
         self.post_attention_layernorm = MiMoV2RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)
+        self.final_layernorm = MiMoV2RMSNorm(config.hidden_size, eps=config.layernorm_epsilon) if is_mtp else None
         self.hidden_size = config.hidden_size
 
     def forward(
@@ -451,6 +466,8 @@ class MiMoV2DecoderLayer(nn.Module):
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
+        if self.final_layernorm is not None:
+            hidden_states = self.final_layernorm(hidden_states)
         return hidden_states
 
 
@@ -475,14 +492,16 @@ class MiMoV2FlashRotaryEmbedding(nn.Module):
 
         self.config = config
         self.rope_init_fn = ROPE_INIT_FUNCTIONS["llama3"]
-        if is_swa:
-            self.config.rope_theta = config.swa_rope_theta
-            self.config.head_dim = config.swa_head_dim
-
-        import torch
-
-        dim = config.hidden_size // config.num_attention_heads
-        base = getattr(config, "rope_theta", 10000.0)
+        if config.model_type == "mimo_v2":
+            # Pro rotates 64 of 192 Q/K channels, independent of hidden_size / heads (48).
+            dim = int((config.swa_head_dim if is_swa else config.head_dim) * config.partial_rotary_factor)
+            base = config.swa_rope_theta if is_swa else config.rope_theta
+        else:
+            if is_swa:
+                self.config.rope_theta = config.swa_rope_theta
+                self.config.head_dim = config.swa_head_dim
+            dim = config.hidden_size // config.num_attention_heads
+            base = getattr(config, "rope_theta", 10000.0)
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
         self.attention_scaling = 1.0
 
