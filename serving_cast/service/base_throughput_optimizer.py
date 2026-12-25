@@ -17,7 +17,7 @@
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from typing import Optional
 
@@ -107,6 +107,7 @@ class _PPWaveEvaluation:
     # see _evaluate_pp_wave). None for decode waves and non-repeated
     # estimates.
     prefill_request_ttft_s: float | None = None
+    raw_breakdowns: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,7 @@ class _PPMicrobatchProfile:
     profile: PipelineProfile
     profiling_source_times_s: dict[str, float]
     profiling_miss_reasons: dict[str, int]
+    raw_breakdowns: dict = field(default_factory=dict)
 
 
 class BaseThroughputOptimizer(ABC):
@@ -1828,6 +1830,7 @@ class BaseThroughputOptimizer(ABC):
             )
         profile_record = _PPMicrobatchProfile(
             profile=profile,
+            raw_breakdowns=metrics.breakdowns,
             profiling_source_times_s=self._profiling_metric_values(metrics, "profiling_source_times_s"),
             profiling_miss_reasons=self._profiling_metric_values(metrics, "profiling_miss_reasons"),
         )
@@ -2046,6 +2049,34 @@ class BaseThroughputOptimizer(ABC):
             )
 
         min_remaining_bytes = min(memory_estimate.remaining_bytes_s) if memory_estimate.remaining_bytes_s else 0
+        raw_breakdowns = {}
+        for record in profile_records:
+            for name, values in record.raw_breakdowns.items():
+                if name.endswith("_OpBound"):
+                    target = raw_breakdowns.setdefault(
+                        name,
+                        dict.fromkeys(
+                            ("memory_bound", "communication_bound", "compute_bound_mma", "compute_bound_gp"), 0.0
+                        ),
+                    )
+                    for key, value in values.items():
+                        if key in target:
+                            target[key] += value
+        for record in profile_records:
+            for name, values in record.raw_breakdowns.items():
+                if name.endswith("_pipeline_parallel"):
+                    target = raw_breakdowns.get(name.removesuffix("_pipeline_parallel") + "_OpBound")
+                    if target is not None:
+                        target["communication_bound"] = target.get("communication_bound", 0.0) + values.get(
+                            "communication", 0.0
+                        )
+                    else:
+                        pp_target = raw_breakdowns.setdefault(
+                            name, dict.fromkeys(("compute", "communication", "bubble"), 0.0)
+                        )
+                        for key, value in values.items():
+                            if key in pp_target and isinstance(value, (int, float)):
+                                pp_target[key] += float(value)
         return _PPWaveEvaluation(
             profiles=profiles,
             schedule=schedule,
@@ -2057,4 +2088,5 @@ class BaseThroughputOptimizer(ABC):
             profiling_source_times_s=profiling_source_times_s,
             profiling_miss_reasons=profiling_miss_reasons,
             prefill_request_ttft_s=prefill_request_ttft_s,
+            raw_breakdowns=raw_breakdowns,
         )

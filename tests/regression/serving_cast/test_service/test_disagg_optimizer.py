@@ -19,6 +19,7 @@ from functools import partial
 from unittest.mock import Mock, patch
 
 import pandas as pd
+import pytest
 from serving_cast.service.disagg_throughput_optimizer import (
     _format_profiling_sources,
     _profiling_result_kind,
@@ -2033,3 +2034,136 @@ class TestDecodeWithLengthDistribution(unittest.TestCase):
         # Decode latency is the decode step itself, not a collapsed 0.
         self.assertEqual(row["tpot"], 12.5)
         self.assertGreater(row["tpot"], 0)
+
+
+def _run_pp_prefill_breakdown_case(breakdowns):
+    """Evaluate one dp=2, pp=2, batch=3, input=8 PP>1 prefill candidate."""
+    strategy = _make_pp_disagg_strategy(dp=2, pp=2, tp=1)
+    profile = _pp_profile((2.0, 2.0), include_transfers=False)
+    metrics = _PPMetrics(profile)
+    metrics.breakdowns = breakdowns
+    data = OptimizerData(
+        ttft_limits=100000,
+        tpot_limits=None,
+        batch_size=3,
+        input_length=8,
+        output_length=8,
+        max_batched_tokens=4,
+        serving_cost=0,
+    )
+    with patch.object(strategy, "_get_forward_info", return_value=metrics):
+        return strategy.get_inference_info(data).get_summary_df().iloc[0]
+
+
+def test_pp_prefill_exports_raw_bound_attribution_and_consistent_rate():
+    """PP>1 prefill exposes per-wave raw OpBound attribution and explicit timings.
+
+    Scenario: dp=2, pp=2, batch_size=3, input_length=8, max_batched_tokens=4,
+    stage compute times (2.0s, 2.0s). The chunked prefill produces a 12.0s
+    steady pipeline interval and a 12000ms wave-1 weighted TTFT; with dp=2 the
+    completed-token basis is batch_size * input_length * dp = 48, so
+    throughput is 48 / 12.0 = 4.0 token/s. The mocked forward returns one
+    analytic_OpBound breakdown with 40% memory and 60% MMA compute, which must
+    aggregate to ``Mem 40.00 | Comm 0.00 | Cube 60.00 | Vec 0.00``. TTFT and
+    throughput are asserted against their separate anchors instead of a
+    product identity that only happens to hold for this configuration.
+    """
+    row = _run_pp_prefill_breakdown_case({"analytic_OpBound": {"memory_bound": 0.4, "compute_bound_mma": 0.6}})
+    assert row["percentage_breakdowns"] == "Mem 40.00 | Comm 0.00 | Cube 60.00 | Vec 0.00"
+    assert row["ttft"] == 12000.0
+    assert row["token/s"] == pytest.approx(3 * 8 * 2 / 12.0, rel=1e-3)
+
+
+def test_pp_prefill_exports_pipeline_parallel_without_opbound():
+    """A pipeline_parallel-only breakdown keeps its PP attribution.
+
+    Scenario: the microbatch breakdown has only analytic_pipeline_parallel
+    (compute 0.5, communication 0.2, bubble 0.3) and no analytic_OpBound.
+    Aggregation must not fabricate an OpBound bucket that would reduce the
+    pipeline record to communication-only and drop PP compute/bubble; the
+    percentage_breakdowns must include the PP Compute/Comm/Bubble fields.
+    """
+    row = _run_pp_prefill_breakdown_case(
+        {"analytic_pipeline_parallel": {"compute": 0.5, "communication": 0.2, "bubble": 0.3}}
+    )
+    assert row["percentage_breakdowns"] == (
+        "Mem 0.00 | Comm 0.00 | Cube 0.00 | Vec 0.00 | PP Compute 50.00 | PP Comm 20.00 | PP Bubble 30.00"
+    )
+
+
+def test_pp_prefill_merges_pipeline_parallel_comm_into_existing_opbound():
+    """Pipeline-parallel communication folds into an existing OpBound bucket.
+
+    Scenario: the same forward records both analytic_OpBound (40% memory,
+    60% MMA compute) and analytic_pipeline_parallel (communication 0.2 with
+    compute 0.5 and bubble 0.3). Communication must be added to the existing
+    OpBound communication_bound before percentage normalization, giving
+    Mem 33.33 | Comm 16.67 | Cube 50.00 | Vec 0.00.
+    """
+    row = _run_pp_prefill_breakdown_case(
+        {
+            "analytic_OpBound": {"memory_bound": 0.4, "compute_bound_mma": 0.6},
+            "analytic_pipeline_parallel": {"compute": 0.5, "communication": 0.2, "bubble": 0.3},
+        }
+    )
+    assert row["percentage_breakdowns"] == "Mem 33.33 | Comm 16.67 | Cube 50.00 | Vec 0.00"
+
+
+def test_pp_prefill_without_breakdowns_keeps_empty_attribution():
+    """No raw breakdown data must keep the legacy empty percentage_breakdowns.
+
+    Scenario: the mocked PP metrics carry an empty breakdowns mapping. The
+    disagg PP row must leave percentage_breakdowns as the empty string rather
+    than formatting a misleading all-zero attribution string.
+    """
+    row = _run_pp_prefill_breakdown_case({})
+    assert row["percentage_breakdowns"] == ""
+
+
+def test_pp_prefill_aggregates_distinct_microbatch_attribution_and_separate_timing():
+    """Distinct chunk records accumulate in attribution; TTFT and throughput stay separate.
+
+    Scenario: dp=1, pp=4, batch_size=2, input_length=8, max_batched_tokens=5.
+    Chunk 1 (query_len=5, seq_len=5) uses the heavy stage profile and
+    analytic_OpBound memory 1; chunk 2 (query_len=3, seq_len=8) uses the light
+    stage profile with analytic_OpBound compute 2 and
+    analytic_pipeline_parallel communication 1. Each chunk contributes two
+    microbatches, so the aggregate counters are Mem=2, Comm=2, Cube=4,
+    Vec=0 -> 25% / 25% / 50% / 0%. Wave-1 weighted TTFT is 4405ms while the
+    steady pipeline period is 2.5s, so throughput is independently
+    2 * 8 * 1 / 2.5 = 6.4 token/s; the product with TTFT does not equal the
+    completed token count and must not be used as the assertion.
+    """
+    strategy = _make_pp_disagg_strategy(dp=1, pp=4, tp=1)
+    heavy = _pp_profile((0.30, 0.40, 0.55, 0.42), include_transfers=False)
+    light = _pp_profile((0.95, 0.85, 0.70, 0.83), include_transfers=False)
+
+    def fake_forward(concurrency, optimizer_data, is_decode, **kwargs):
+        if kwargs.get("query_len") == 5:
+            metrics = _PPMetrics(heavy)
+            metrics.breakdowns = {"analytic_OpBound": {"memory_bound": 1.0}}
+            return metrics
+        metrics = _PPMetrics(light)
+        metrics.breakdowns = {
+            "analytic_OpBound": {"compute_bound_mma": 2.0},
+            "analytic_pipeline_parallel": {"compute": 0.0, "communication": 1.0, "bubble": 0.0},
+        }
+        return metrics
+
+    data = OptimizerData(
+        ttft_limits=100000,
+        tpot_limits=None,
+        batch_size=2,
+        input_length=8,
+        output_length=8,
+        max_batched_tokens=5,
+        serving_cost=0,
+        num_mtp_tokens=0,
+        mtp_acceptance_rate=[],
+    )
+    with patch.object(strategy, "_get_forward_info", side_effect=fake_forward):
+        row = strategy.get_inference_info(data).get_summary_df().iloc[0]
+
+    assert row["percentage_breakdowns"] == "Mem 25.00 | Comm 25.00 | Cube 50.00 | Vec 0.00"
+    assert row["ttft"] == 4405.0
+    assert row["token/s"] == pytest.approx(2 * 8 * 1 / 2.5, rel=1e-3)

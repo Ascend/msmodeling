@@ -715,7 +715,7 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
             token_s_device,
             parallel,
             batch_size,
-            "",
+            format_breakdowns(wave.raw_breakdowns) if wave.raw_breakdowns else "",
             _format_profiling_sources(profiling_source_times_s),
             PROFILING_SOURCE_SCOPE,
             _profiling_result_kind(profiling_source_times_s),
