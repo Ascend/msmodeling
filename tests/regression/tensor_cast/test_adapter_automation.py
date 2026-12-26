@@ -1018,7 +1018,7 @@ python -m cli.inference.text_generate MiniMaxAI/MiniMax-M2.7 \
 
         The Gated DeltaNet ``linear_attn`` TP plan in ``transformations.py`` is gated
         on ``model_family == "qwen3_5"``, and the profile reuses
-        ``patch_method_for_qwen3_5`` (which sets ``tensor_cast_tp_size`` per head).
+        ``patch_qwen3_5_and_3_8_decoders`` (which sets ``tensor_cast_tp_size`` per head).
         Splitting the family off to a private ``qwen3_8`` breaks TP>1 GDN sharding.
         Regression for review feedback: family must not be split off.
         """

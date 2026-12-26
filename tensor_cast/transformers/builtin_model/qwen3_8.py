@@ -16,7 +16,8 @@
 
 from ...model_config import MoEFieldNames
 from ..custom_model_registry import ModelProfile, register_model_profile
-from .qwen3_5_moe import patch_method_for_qwen3_5
+from .qwen_packed_projections import pack_qwen_projections
+from .qwen3_5_moe import patch_qwen3_5_and_3_8_decoders
 
 
 register_model_profile(
@@ -32,10 +33,11 @@ register_model_profile(
         mtp_block_module_name="Qwen3_5MoeDecoderLayer",
         # Qwen3.8 open-source weights are Qwen3_5MoeForCausalLM + model_type=qwen3_5_moe_text,
         # a text-only MoE variant of the Qwen3.5 family (reusing Qwen3_5 module names and
-        # patch_method_for_qwen3_5). model_family must be "qwen3_5" so the Gated DeltaNet
+        # patch_qwen3_5_and_3_8_decoders). model_family must be "qwen3_5" so the Gated DeltaNet
         # linear_attn TP plan gate in transformations.py (model_family == "qwen3_5") matches;
         # otherwise TP>1 sharding diverges from the patch and breaks.
         model_family="qwen3_5",
-        patch_method=patch_method_for_qwen3_5,
+        patch_method=patch_qwen3_5_and_3_8_decoders,
+        post_shard_method=pack_qwen_projections,
     )
 )

@@ -15,13 +15,15 @@
 # -------------------------------------------------------------------------
 
 from ..custom_model_registry import ModelProfile, register_model_profile
-from .qwen3_5_moe import patch_method_for_qwen3_5, QWEN3_5_VISUAL_CONFIG
+from .qwen_packed_projections import pack_qwen_projections
+from .qwen3_5_moe import patch_qwen3_5_and_3_8_decoders, QWEN3_5_VISUAL_CONFIG
 
 register_model_profile(
     ModelProfile(
         model_type="qwen3_5",
         model_family="qwen3_5",
-        patch_method=patch_method_for_qwen3_5,
+        patch_method=patch_qwen3_5_and_3_8_decoders,
+        post_shard_method=pack_qwen_projections,
         **QWEN3_5_VISUAL_CONFIG,
     )
 )

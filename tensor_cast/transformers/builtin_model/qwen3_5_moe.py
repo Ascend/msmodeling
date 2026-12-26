@@ -18,13 +18,13 @@ import torch
 
 from ...model_config import MoEFieldNames
 from ...layers.minimax_m3_attention import GemmaRMSNormFusedWrapper
-from ...utils import exact_division
 from ..custom_model_registry import (
     ModelProfile,
     register_model_profile,
     resolve_visual_config,
 )
 from ..utils import has_previous_linear_attention_state, is_recurrent_linear_attention_decode_batch
+from .qwen_packed_projections import local_gdn_layout, pack_qwen_projections
 
 QWEN3_5_VISUAL_CONFIG = resolve_visual_config({})
 
@@ -95,7 +95,8 @@ def _get_qwen3_5_layer_type(layer) -> str:
     return str(layer_type)
 
 
-def patch_method_for_qwen3_5(model):
+def patch_qwen3_5_and_3_8_decoders(model):
+    """Patch the shared Qwen3.5 Dense/MoE and Qwen3.8 text MoE decoder interfaces."""
     from transformers.models.qwen3_5.modeling_qwen3_5 import (
         Qwen3_5GatedDeltaNet,
         Qwen3_5DecoderLayer,
@@ -108,13 +109,6 @@ def patch_method_for_qwen3_5(model):
         Qwen3_5MoeModel,
         Qwen3_5MoeTextModel,
     )
-
-    def _get_local_linear_attn_heads(self):
-        tp_size = getattr(self, "tensor_cast_tp_size", 1)
-        return (
-            exact_division(self.num_k_heads, tp_size),
-            exact_division(self.num_v_heads, tp_size),
-        )
 
     def _patched_update_linear_attn_mask(self, attention_mask, cache_position):
         # Qwen3.5 linear-attention mask path has tensor-value-based branches that
@@ -163,7 +157,7 @@ def patch_method_for_qwen3_5(model):
         attention_mask=None,
         **kwargs,
     ):
-        local_num_k_heads, local_num_v_heads = _get_local_linear_attn_heads(self)
+        local_num_k_heads, local_num_v_heads, qkvz_widths = local_gdn_layout(self)
         batch_size, seq_len, _ = hidden_states.shape
         has_previous_state = has_previous_linear_attention_state(
             cache_params,
@@ -179,10 +173,17 @@ def patch_method_for_qwen3_5(model):
         if attention_mask is not None:
             hidden_states = torch.ops.tensor_cast.linear_attn_apply_padding_mask(hidden_states, attention_mask)
 
-        mixed_qkv = self.in_proj_qkv(hidden_states)
-        z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, local_num_v_heads, self.head_v_dim)
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        if hasattr(self, "in_proj_qkvz"):
+            mixed_qkv, z = self.in_proj_qkvz(hidden_states).split(qkvz_widths, dim=-1)
+        else:
+            mixed_qkv = self.in_proj_qkv(hidden_states)
+            z = self.in_proj_z(hidden_states)
+        z = z.reshape(batch_size, seq_len, local_num_v_heads, self.head_v_dim)
+        if hasattr(self, "in_proj_ba"):
+            b, a = self.in_proj_ba(hidden_states).chunk(2, dim=-1)
+        else:
+            b = self.in_proj_b(hidden_states)
+            a = self.in_proj_a(hidden_states)
 
         core_batch_size = batch_size
         core_seq_len = seq_len
@@ -323,8 +324,11 @@ def patch_method_for_qwen3_5(model):
     def _patched_mlp_forward(self, x):
         # vLLM computes SiLU(gate) * up inside a single SwiGlu kernel; without
         # the fusion the graph charges a separate silu plus a full-tensor mul.
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+        if hasattr(self, "gate_up_proj"):
+            gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        else:
+            gate = self.gate_proj(x)
+            up = self.up_proj(x)
         if getattr(getattr(self, "config", None), "hidden_act", "silu") in ("silu", "swish"):
             hidden_states = torch.ops.tensor_cast.swiglu(gate, up)
         else:
@@ -364,7 +368,8 @@ register_model_profile(
         ),
         mtp_block_module_name="Qwen3_5MoeDecoderLayer",
         model_family="qwen3_5",
-        patch_method=patch_method_for_qwen3_5,
+        patch_method=patch_qwen3_5_and_3_8_decoders,
+        post_shard_method=pack_qwen_projections,
         **QWEN3_5_VISUAL_CONFIG,
     )
 )

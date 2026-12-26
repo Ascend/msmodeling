@@ -117,7 +117,7 @@ def _patched_linear_attn_forward(
 
     Qwen4Exp shares Qwen3.5's four independent projections (``in_proj_qkv`` /
     ``in_proj_z`` / ``in_proj_b`` / ``in_proj_a``) plus the FLA-style l2norm
-    delta rule, so the numeric body matches ``patch_method_for_qwen3_5``.
+    delta rule, so the numeric body matches ``patch_qwen3_5_and_3_8_decoders``.
     """
     local_num_k_heads, local_num_v_heads = _get_local_linear_attn_heads(self)
     batch_size, seq_len, _ = hidden_states.shape
