@@ -26,6 +26,9 @@ from cli.inference.reports.latency import (
     LatencyReport,
     OperatorSample,
     SweepPoint,
+    render_html,
+    report_from_payload,
+    report_payload,
 )
 
 
@@ -271,6 +274,142 @@ def test_operator_selection_keeps_ten_percent_share_or_top_ten() -> None:
     assert len(selected) >= 10
 
 
+def test_html_includes_full_operator_shape():
+    report = _report()
+    report.points[0].operators = (_sample("aten.add [8, 4]", 0.009, 0.009, 0),)
+    assert "aten.add [8, 4]" in render_html(report)
+
+
+def test_network_chart_marks_out_of_memory() -> None:
+    report = _report()
+    report.points.append(_point(16, 0.002, 0.002))
+    report.points[-1].oom = True
+    report.points[-1].memory_available_gb = -1.5
+
+    page = render_html(report)
+
+    assert "class='oom-region'" in page
+    assert "class='oom-boundary'" in page
+    assert "class='point network-point oom-point'" in page
+    assert "class='oom first-oom-label'>OOM</text>" in page
+    assert "batch 16 显存不足" in page
+    assert "可用显存 -1.50 GB" in page
+
+
+def test_frontier_preserves_device_count_and_speculative_step_metadata() -> None:
+    report = _report()
+    original = report_payload(report)
+    assert report_from_payload(original).num_devices is None
+    report.num_devices = 8
+    report.average_tokens_per_step = 2.5
+    payload = report_payload(report)
+    assert payload["points"] == original["points"]
+    restored = report_from_payload(payload)
+    assert restored.num_devices == 8
+    assert restored.average_tokens_per_step == 2.5
+    page = render_html(restored)
+    assert page.index('id="frontier"') < page.index("id='network-readout'")
+    assert 'id="pf-x"' in page and 'id="pf-y"' in page
+    assert "<script src" not in page
+
+
+def test_html_marks_the_bound_change_and_top_operators() -> None:
+    page = render_html(_report())
+
+    assert "从 batch 8 起转为计算 compute" in page
+    assert "算子时延" in page
+    assert "id='op-tags'" in page
+    assert "data-op='*'" in page
+    assert "data-op='aten.mm'" in page
+    assert "id='point-readout'" in page
+    assert "class='point'" in page
+    assert "占整网" in page
+    assert "id='download-report'" in page
+    report = _report()
+    report.command = "msmodeling inference text-generate MODEL \\\n  --num-queries 1 2 4 8"
+    page_with_command = render_html(report)
+    assert "id='copy-command'" in page_with_command
+    assert "id='command-text'" in page_with_command
+    assert "--num-queries 1 2 4 8" in page_with_command
+    assert page.count("<polyline") >= 2
+    assert "<strong>横轴</strong> Batch size" in page
+    assert "<strong>纵轴</strong> 算子 analytic avg（ms）" in page
+    assert "aten.mm" in page
+    assert "memory →" not in page or "访存 memory → 计算 compute" in page
+    assert "Qwen/Qwen3-0.6B" in page
+
+
+def test_text_generate_command_groups_each_flag() -> None:
+    from cli.inference.text_generate import format_text_generate_command
+
+    command = format_text_generate_command(
+        [
+            "MODEL",
+            "--num-queries",
+            "1",
+            "2",
+            "4",
+            "8",
+            "--query-length",
+            "1",
+            "--context-length",
+            "4096",
+            "--decode",
+            "--device",
+            "TEST_DEVICE",
+            "--dump-op-bound-results",
+            "--html-file",
+            "latency-trend.html",
+            "--html-port",
+            "8771",
+        ]
+    )
+
+    assert command.splitlines() == [
+        "msmodeling inference text-generate MODEL \\",
+        "  --num-queries 1 2 4 8 \\",
+        "  --query-length 1 \\",
+        "  --context-length 4096 \\",
+        "  --decode \\",
+        "  --device TEST_DEVICE \\",
+        "  --dump-op-bound-results \\",
+        "  --html-file latency-trend.html \\",
+        "  --html-port 8771",
+    ]
+
+
+def test_output_paths_stay_unchanged_for_one_batch() -> None:
+    from cli.inference.text_generate import _scoped_output_path
+
+    assert _scoped_output_path("trace.json", 4, False) == "trace.json"
+    assert _scoped_output_path(None, 4, True) is None
+    assert _scoped_output_path("", 4, True) == ""
+    assert _scoped_output_path("trace.json", 4, True) == "trace.batch4.json"
+    assert _scoped_output_path("dir/metrics.json", 32, True) == "dir/metrics.batch32.json"
+
+
+def test_html_server_binds_localhost_and_serves_the_file(tmp_path) -> None:
+    import threading
+    import urllib.request
+
+    from cli.inference.text_generate import _html_server
+
+    page = tmp_path / "report.html"
+    page.write_text("latency-report", encoding="utf-8")
+    httpd = _html_server(tmp_path, "127.0.0.1", 0)
+    host, port = httpd.server_address[:2]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert host == "127.0.0.1"
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/report.html", timeout=5) as response:
+            assert response.read() == b"latency-report"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
 def test_aggregate_runtime_shapes_and_components():
     from types import SimpleNamespace
 
@@ -296,6 +435,24 @@ def test_aggregate_runtime_shapes_and_components():
     assert first.share == BoundShare.from_mapping({MEMORY_BOUND: 0.004})
     assert second.input_shapes == "2x[tokens, 4]"
     assert second.calls == 1
+
+
+def test_preview_reports_bound_port_and_closes_on_interrupt(monkeypatch, tmp_path, capsys):
+    from unittest.mock import Mock
+
+    from cli.inference import text_generate
+
+    server = Mock(server_address=("0.0.0.0", 8123))
+    server.serve_forever.side_effect = KeyboardInterrupt
+    factory = Mock(return_value=server)
+    monkeypatch.setattr(text_generate, "_html_server", factory)
+    text_generate._serve_html_directory(tmp_path, "0.0.0.0", 0, "report.html")
+    factory.assert_called_once_with(tmp_path, "0.0.0.0", 0)
+    server.serve_forever.assert_called_once_with()
+    server.server_close.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert "http://localhost:8123/report.html" in output
+    assert "Stopped HTML server" in output
 
 
 def test_network_summary_skips_oom_without_dropping_samples():

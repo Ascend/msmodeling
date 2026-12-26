@@ -111,6 +111,42 @@ def arg_parse(argv=None):
     return args
 
 
+def _scoped_output_path(path: str | None, batch_size: int, multiple: bool) -> str | None:
+    """Keep one output path for a single run, and split files when several batches run."""
+    if not path or not multiple:
+        return path
+    from pathlib import Path
+
+    file = Path(path)
+    return str(file.with_name(f"{file.stem}.batch{batch_size}{file.suffix}"))
+
+
+def _html_server(directory, host: str, port: int):
+    """Serve one report directory. The caller decides how long it stays up."""
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
+    try:
+        return ThreadingHTTPServer((host, int(port)), handler)
+    except OSError as exc:
+        raise SystemExit(f"Cannot listen on {host}:{port}: {exc}") from exc
+
+
+def _serve_html_directory(directory, host: str, port: int, filename: str) -> None:
+    """Serve ``directory`` until interrupted. The report URL uses ``filename``."""
+    httpd = _html_server(directory, host, port)
+    _bound_host, bound_port = httpd.server_address[:2]
+    shown_host = host if host != "0.0.0.0" else "localhost"
+    print(f"Serving {directory} at http://{shown_host}:{bound_port}/{filename}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("Stopped HTML server")
+    finally:
+        httpd.server_close()
+
+
 def align_decode_query_length(args, logger=None) -> None:
     """Align decode ``--query-length`` to ``n + 1`` for MTP / DFlash / DSpark.
 
@@ -165,6 +201,30 @@ def _run_with_op_efficiency(model_runner, generate_inputs_func, *, profile_path,
         except ValueError as exc:
             sys.exit(str(exc))
         logging.getLogger(__name__).info("Exported operator efficiency workbook to %s", export_path)
+
+
+def format_text_generate_command(arguments: list[str]) -> str:
+    """Render the public text-generate command, one flag group per line."""
+    import shlex
+
+    quoted = [shlex.quote(arg) for arg in arguments]
+    if not quoted:
+        return "msmodeling inference text-generate"
+    groups: list[list[str]] = []
+    current: list[str] = []
+    for token in quoted[1:]:
+        if token.startswith("--") and current:
+            groups.append(current)
+            current = [token]
+        else:
+            current.append(token)
+    if current:
+        groups.append(current)
+    lines = [f"msmodeling inference text-generate {quoted[0]}"]
+    for group in groups:
+        lines[-1] += " \\"
+        lines.append("  " + " ".join(group))
+    return "\n".join(lines)
 
 
 def main():

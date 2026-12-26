@@ -19,12 +19,14 @@
 from __future__ import annotations
 
 import html
+import json
 from dataclasses import asdict, dataclass, field
 from operator import attrgetter
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 import torch
 
+from cli.inference.reports.frontier import FRONTIER_PANEL, FRONTIER_SCRIPT, FRONTIER_STYLE
 from tensor_cast.performance_model.base import PerformanceModel
 from tensor_cast.performance_model.bound_analyzer import (
     COMMUNICATION_BOUND,
@@ -668,11 +670,197 @@ def report_payload(report: LatencyReport) -> dict[str, Any]:
     }
 
 
+def render_html(report: LatencyReport, *, download_name: Optional[str] = None) -> str:
+    top = report.top_operators()
+    short_labels = _operator_labels(top)
+    batches = [point.batch_size for point in report.points]
+    network_ms = [None if point.latency_s is None else point.latency_s * 1e3 for point in report.points]
+    network_bounds = [point.bound for point in report.points]
+    filename = download_name or _download_name(report)
+    display_model = _display_model_name(report.model_id)
+    phase_label = {"decode": "Decode", "prefill": "Prefill"}.get(report.phase, report.phase)
+    body = [
+        "<header class='page'>",
+        "<div class='page-top'>",
+        "<div>",
+        f"<h1>{html.escape(display_model)} · {html.escape(phase_label)} 时延趋势</h1>",
+        "<p class='header-kicker'>Batch sweep · 调度后的设备执行时间</p>",
+        "</div>",
+        "<p class='toolbar'><button type='button' id='download-report' data-name='"
+        + html.escape(filename, quote=True)
+        + "'>下载报告</button></p>",
+        "</div>",
+        _meta_badges(report),
+        _command_block(report.command),
+        "</header>",
+        FRONTIER_PANEL,
+        f"<section><h2>{html.escape(display_model)} · {html.escape(phase_label)} 整网执行时延</h2>",
+        "<p class='chart-intro'><strong>横轴</strong> Batch size <i>·</i> "
+        "<strong>纵轴</strong> 调度后的设备执行时间（ms）</p>",
+        "<div class='network-analysis'><div class='batch-plot'>",
+        _latency_chart(
+            "整网",
+            batches,
+            network_ms,
+            network_bounds,
+            width=960,
+            height=400,
+            oom=[point.oom for point in report.points],
+            available_gb=[point.memory_available_gb for point in report.points],
+        ),
+        "</div>",
+        _network_batch_panel(report),
+        "</div>",
+        "<div class='section-tools'><p id='network-readout' class='section-readout' aria-live='polite'>"
+        "点击圆点或 Batch 读数，查看时延、bound 和可用显存。</p>",
+        _legend(),
+        "</div>",
+        _oom_note(report),
+        _network_table(report),
+        "</section>",
+        f"<section><h2>{html.escape(display_model)} · {html.escape(phase_label)} 关键算子时延趋势</h2>",
+        "<div class='chart-head'><p class='chart-intro'><strong>横轴</strong> Batch size <i>·</i> "
+        "<strong>纵轴</strong> 算子 analytic avg（ms） <i>·</i> "
+        "同一条线表示同一算子和输入 shape。</p>",
+        "<div class='view-switch'><button type='button' id='toggle-all-names' aria-expanded='false'>展开全部名称</button>"
+        "<span class='view-mode' role='group' aria-label='显示方式'>"
+        "<button type='button' class='view-button on' data-view='chart'>曲线</button>"
+        "<button type='button' class='view-button' data-view='table'>表格</button></span></div>",
+        "</div>",
+        "<div class='op-analysis' id='op-chart-view'>",
+        _top_trend_chart(report),
+        _operator_tags(report, top),
+        "<div class='section-tools'><p id='point-readout' class='section-readout' aria-live='polite'>"
+        "点击圆点查看 Batch、平均时延、bound 和占整网比例。点击算子单独查看。</p>",
+        "</div>",
+        "</div>",
+        "<div id='op-table-view' hidden>",
+        _top_latency_table(report),
+        "</div>",
+        _operator_detail_panels(report, top, short_labels),
+        "</section>",
+    ]
+    payload = json.dumps(report_payload(report), ensure_ascii=False)
+    return (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<title>Latency bound trend</title><style>"
+        + _STYLE
+        + FRONTIER_STYLE
+        + "</style></head><body>"
+        + "".join(body)
+        + "<script>"
+        + _FILTER_SCRIPT
+        + "</script><script type='application/json' id='report-data'>"
+        + payload.replace("<", "\\u003c")
+        + "</script><script>"
+        + FRONTIER_SCRIPT
+        + "</script></body></html>\n"
+    )
+
+
+@dataclass
+class _OperatorView:
+    batch_size: int
+    latency_s: float
+    bound: str
+    network_share: Optional[float]
+    calls: int = 0
+
+
 def _network_share(operator_s: float, network_s: Optional[float]) -> Optional[float]:
     """Operator analytic time as a percent of the scheduled network latency."""
     if network_s is None or network_s <= 0:
         return None
     return operator_s / network_s * 100.0
+
+
+def _oom_note(report: LatencyReport) -> str:
+    entries = []
+    for point in report.points:
+        if not point.oom:
+            continue
+        memory = "可用显存 —" if point.memory_available_gb is None else f"可用显存 {point.memory_available_gb:.2f} GB"
+        aria = f"batch {point.batch_size} 显存不足 · {memory}"
+        entries.append(
+            f"<span aria-label='{html.escape(aria, quote=True)}'><b>batch {point.batch_size}</b>{html.escape(memory)}</span>"
+        )
+    if not entries:
+        return ""
+    return (
+        "<div class='oom-summary'><strong>显存不足</strong>"
+        + "".join(entries)
+        + "<small>图中红色背景区与圆点表示显存不足。</small></div>"
+    )
+
+
+def _network_batch_panel(report: LatencyReport) -> str:
+    rows = [
+        "<aside class='network-batch-panel'><div class='filter-head'><strong>Batch 读数</strong></div>",
+        "<div class='batch-cols'><span>Batch</span><span>时延 (ms)</span><span>可用 (GB)</span></div>",
+        "<div class='batch-list'>",
+    ]
+    for point in report.points:
+        latency = "—" if point.latency_s is None else f"{point.latency_s * 1e3:.3f}"
+        memory = "—" if point.memory_available_gb is None else f"{point.memory_available_gb:.2f}"
+        status = "OOM" if point.oom else BOUND_LABELS.get(point.bound, point.bound)
+        color = "#b42318" if point.oom else BOUND_COLORS.get(point.bound, BOUND_COLORS[UNKNOWN_BOUND])
+        rows.append(
+            f"<button type='button' class='network-batch-row{' oom-row' if point.oom else ''}' "
+            f"data-batch='{point.batch_size}' title='{html.escape(status, quote=True)}'>"
+            f"<span><i style='background:{color}'></i>{point.batch_size}</span>"
+            f"<span>{latency}</span><span>{memory}</span></button>"
+        )
+    oom_count = sum(bool(point.oom) for point in report.points)
+    summary = f"{len(report.points)} 个 Batch" + (f" · {oom_count} 个显存不足" if oom_count else "")
+    rows.append(f"</div><div class='batch-summary'>{summary}</div></aside>")
+    return "".join(rows)
+
+
+def _operator_series(points: Sequence[SweepPoint], name: str) -> list[_OperatorView]:
+    series = []
+    for point in points:
+        match = next((sample for sample in point.operators if sample.name == name), None)
+        if match is None:
+            continue
+        series.append(
+            _OperatorView(
+                point.batch_size,
+                match.latency_s,
+                match.bound,
+                _network_share(match.total_s, point.latency_s),
+                match.calls,
+            )
+        )
+    return series
+
+
+def _download_name(report: LatencyReport) -> str:
+    stem = report.model_id.replace("\\", "/").rstrip("/").split("/")[-1] or "latency-trend"
+    cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in stem).strip("-")
+    phase = report.phase if report.phase in {"decode", "prefill"} else "report"
+    return f"{cleaned or 'latency-trend'}-{phase}.html"
+
+
+def _display_model_name(model_id: str) -> str:
+    stem = model_id.replace("\\", "/").rstrip("/").split("/")[-1] or "Model"
+    parts = []
+    for part in stem.replace("-", "_").split("_"):
+        if not part:
+            continue
+        parts.append(part.upper() if part[:-1].isdigit() and part[-1:].lower() == "b" else part.capitalize())
+    return " ".join(parts)
+
+
+def _meta_badges(report: LatencyReport) -> str:
+    items = (
+        report.device,
+        f"Q {report.query_length} · Context {report.context_length}",
+        f"TP {report.tp_size}",
+        report.quantize_linear,
+        report.performance_model,
+    )
+    return "<div class='meta-badges'>" + "".join(f"<span>{html.escape(str(item))}</span>" for item in items) + "</div>"
 
 
 def _restore_share(data: Mapping[str, Any], key: str, scale: float) -> BoundShare:
@@ -743,6 +931,86 @@ def report_from_payload(payload: Mapping[str, Any]) -> LatencyReport:
         top_k=int(payload.get("top_k", len(payload.get("top_operators") or []) or 10)),
         command=str(payload.get("command") or ""),
     )
+
+
+def _command_block(command: str) -> str:
+    """Show the exact text-generate command at the top of the report."""
+    text = command.strip()
+    if not text:
+        return ""
+    return (
+        "<div class='command'><details><summary>生成命令</summary>"
+        "<pre id='command-text'>" + html.escape(text) + "</pre></details>"
+        "<button type='button' id='copy-command'>复制命令</button></div>"
+    )
+
+
+def _operator_tags(report: LatencyReport, names: Sequence[str]) -> str:
+    labels = _operator_labels(names)
+    buttons = [
+        "<div class='filter-head'><strong>算子筛选</strong>"
+        "<button type='button' class='filter-reset tag on' data-op='*'>全部恢复</button></div>",
+        "<p class='filter-help'><b>#</b> 按累计耗时排名，<b>shape N</b> 区分同名算子的输入形状。点选后纵轴自动缩放。</p>",
+    ]
+    for index, name in enumerate(names):
+        color = SERIES_COLORS[index % len(SERIES_COLORS)]
+        series = _operator_series(report.points, name)
+        bound = series[0].bound if series else UNKNOWN_BOUND
+        shape = name.split(" ", 1)[1] if " " in name else "无 shape 信息"
+        buttons.append(
+            "<div class='filter-row-wrap'>"
+            f"<button type='button' class='tag filter-row' data-op='{html.escape(name, quote=True)}' "
+            f"title='{html.escape(name, quote=True)}'>"
+            f"<i style='background:{color}'></i><span><b>{html.escape(labels[name])}</b>"
+            f"<small>覆盖 {len(series)} 个 Batch · {html.escape(BOUND_LABELS.get(bound, bound).split()[0])}</small>"
+            f"<em>{html.escape(shape)}</em>"
+            "</span></button>"
+            "<button type='button' class='full-name-toggle' aria-expanded='false'>完整名称</button>"
+            f"<div class='full-name-detail' hidden><code>{html.escape(name)}</code></div>"
+            "</div>"
+        )
+    return "<aside class='operator-filter' id='op-tags'>" + "".join(buttons) + "</aside>"
+
+
+def _operator_detail_panels(report: LatencyReport, names: Sequence[str], labels: Mapping[str, str]) -> str:
+    panels = [
+        "<section class='operator-details' id='op-details'>",
+        "<div class='detail-heading'><h3>算子详情</h3><span>选择算子可查看输入 shape、累计耗时和占整网比例</span></div>",
+        "<p class='detail-empty'>请选择一个算子；“全部恢复”用于回到完整对比。</p>",
+    ]
+    for name in names:
+        op_name, _, shape = name.partition(" ")
+        rows = []
+        total_calls = 0
+        for point in report.points:
+            sample = next((item for item in point.operators if item.name == name), None)
+            if sample is None:
+                continue
+            total_calls += sample.calls
+            total_ms = sample.total_s * 1e3
+            network_ms = None if point.latency_s is None else point.latency_s * 1e3
+            share = _network_share(sample.total_s, point.latency_s)
+            rows.append(
+                "<tr>"
+                f"<td>{point.batch_size}</td><td>{sample.latency_s * 1e3:.4f}</td>"
+                f"<td>{sample.calls}</td><td>{total_ms:.4f}</td>"
+                f"<td>{'—' if network_ms is None else f'{network_ms:.4f}'}</td>"
+                f"<td>{'—' if share is None else f'{share:.1f}%'}</td>"
+                f"<td>{html.escape(BOUND_LABELS.get(sample.bound, sample.bound))}</td>"
+                "</tr>"
+            )
+        panels.append(
+            f"<article class='op-detail-panel' data-op='{html.escape(name, quote=True)}' hidden>"
+            f"<div class='detail-title'><strong>{html.escape(labels[name])}</strong>"
+            f"<span>覆盖 {len(rows)} 个 batch · 该组共调用 {total_calls} 次</span></div>"
+            f"<dl><dt>算子名</dt><dd><code>{html.escape(op_name)}</code></dd>"
+            f"<dt>输入 shape</dt><dd><code>{html.escape(shape or '无 shape 信息')}</code></dd></dl>"
+            "<table class='detail-table'><thead><tr><th>batch</th><th>analytic avg ms</th>"
+            "<th>调用次数</th><th>analytic total ms</th><th>整网时间 ms</th>"
+            "<th>占整网</th><th>bound</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table></article>"
+        )
+    panels.append("</section>")
+    return "".join(panels)
 
 
 def _operator_base(name: str) -> str:
@@ -1123,3 +1391,282 @@ def _network_table(report: LatencyReport) -> str:
         + "".join(rows)
         + "</tbody></table></div></section>"
     )
+
+
+_STYLE = """
+body{margin:0;background:#f4f5f7;color:#1f2430;
+font:14px/1.5 ui-sans-serif,system-ui,"Segoe UI","PingFang SC","Noto Sans SC",sans-serif}
+body>*{max-width:1360px;box-sizing:border-box;font-variant-numeric:tabular-nums}
+header.page,p,section{margin-left:auto;margin-right:auto}
+header.page{background:#fff;border:1px solid #e6e8ee;border-radius:16px;
+margin:20px auto 0;padding:20px 22px 16px}
+.page-top{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}
+.page-top>div{min-width:0}
+h1{font-size:22px;font-weight:650;letter-spacing:-.02em;margin:0 0 4px}
+.toolbar{margin:0}
+button{border:1px solid #e6e8ee;background:#fff;color:#1f2430;border-radius:8px;
+padding:6px 10px;font:13px/1.3 ui-sans-serif,system-ui,sans-serif;cursor:pointer;white-space:nowrap}
+button:hover{border-color:#c5cad3}
+h2{font-size:17px;font-weight:650;margin:0;letter-spacing:-.2px}
+h3{font-size:13px;font-weight:650;margin:12px 0 4px;color:#4b5160}
+.meta,.note{color:#6b7280;margin:0}.note{margin:4px 0 0;padding-left:18px}.note li{margin:2px 0}
+.header-kicker{margin:1px 0 0;color:#6b7280;font-size:12px}
+.meta-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.meta-badges span{display:inline-flex;align-items:center;
+padding:3px 8px;border:1px solid #e3e6ec;background:#f7f8fa;border-radius:999px;color:#4b5563;font-size:11px}
+.command{position:relative;margin-top:14px;padding-top:10px;border-top:1px solid #eef0f4}
+.command summary{cursor:pointer;line-height:31px;font-weight:600;font-size:13px;width:fit-content}
+.command #copy-command{position:absolute;right:0;top:10px}
+#command-text{margin:8px 0 0;padding:12px 14px;background:#f7f8fa;color:#1f2430;border:1px solid #e6e8ee;
+border-radius:10px;overflow:auto;white-space:pre;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+section{background:white;border:1px solid #e1e5eb;border-radius:14px;margin:14px auto;padding:16px 18px}
+.section-tools{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;
+padding:10px 12px;background:#f3f8fa;border-radius:8px}.section-readout{margin:0;color:#23495c;font-size:13px;overflow-wrap:anywhere}
+.section-tools .legend{padding:0;flex:0 0 auto}
+.point:hover .dot,.point:focus .dot{stroke:#192d45;stroke-width:2.5}
+.point{cursor:pointer}
+.point .hit{fill:transparent}
+.point.on .dot{stroke:#111827;stroke-width:2.5}
+.share{color:#6b7280;font:11px/1.3 ui-sans-serif,system-ui,sans-serif}
+caption{caption-side:bottom;text-align:left;color:#6b7280;
+font:12px/1.4 ui-sans-serif,system-ui,sans-serif;padding-top:.3rem}
+.legend{display:flex;flex-wrap:wrap;gap:8px 14px;padding:4px 2px 0}
+.view-switch{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:8px 0 10px}.view-mode{display:flex}
+.view-switch .view-button{border-radius:0;margin-left:-1px}.view-switch .view-button:first-child{border-radius:8px 0 0 8px}
+.view-switch .view-button:last-child{border-radius:0 8px 8px 0}.view-button.on{background:#111827;color:#fff}
+.op-analysis,.network-analysis{display:grid;grid-template-columns:minmax(0,1fr) 258px;gap:12px 16px;align-items:start}
+.network-analysis{margin-bottom:12px}
+.chart-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.chart-intro{margin:10px 0;color:#59667a;font-size:13px}
+.chart-intro strong{color:#374151}.chart-intro i{padding:0 6px;color:#b0b5bf;font-style:normal}
+#op-compare,.batch-plot{min-width:0;overflow-x:auto;background:#fff}
+#op-compare svg,.batch-plot svg{min-width:710px}
+.operator-filter,.network-batch-panel{border:1px solid #e3e9ef;border-radius:11px;background:#f7f9fb;padding:12px}
+.operator-filter{max-height:clamp(300px,28vw,396px);overflow:auto}
+.filter-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:2px}
+#toggle-all-names{padding:4px 7px;border:1px solid #d4d9e2;border-radius:6px;background:#fff;color:#4b5563;font-size:11px}
+#toggle-all-names:hover{border-color:#9ca3af;color:#111827}
+.filter-reset{font-size:11px!important;padding:4px 7px!important;width:auto!important}.filter-help{margin:0 0 8px;color:#6b7280;font-size:11px}
+.filter-row-wrap{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;border-radius:8px}
+.filter-row-wrap:hover{background:#eef1f5}.filter-row-wrap .tag.filter-row:hover{background:transparent}
+.full-name-toggle{grid-area:1/2;align-self:end;z-index:1;margin:0 5px 10px 0;padding:3px 6px;border:1px solid #d4d9e2;border-radius:6px;background:#fff;color:#4b5563;font-size:10px;white-space:nowrap}
+.full-name-toggle:hover{border-color:#9ca3af;color:#111827}.full-name-detail{grid-column:1/-1;margin:0 6px 7px;padding:7px 8px;border-radius:7px;background:#fff;border:1px solid #e1e5eb}
+.full-name-detail code{display:block;overflow-wrap:anywhere;color:#374151;font:10px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.tag.filter-row{display:grid;grid-area:1/1/2/-1;grid-template-columns:10px minmax(0,1fr);width:100%;align-items:center;gap:2px 7px;text-align:left;border:0;border-radius:8px;background:transparent;
+padding:7px 6px;color:#374151}.tag.filter-row:hover{background:#eef1f5}.tag.filter-row.on{background:#e5e7eb;color:#111827}
+.tag.filter-row i{width:10px;height:10px;flex:0 0 10px;border-radius:50%}.tag.filter-row span{display:contents}
+.tag.filter-row b{grid-column:2;white-space:normal;overflow-wrap:anywhere;text-wrap:balance;font-size:12px;letter-spacing:-.25px}.tag.filter-row small{grid-column:2;margin-right:54px;color:#627287;font-size:10px;white-space:normal}
+.tag.filter-row em{grid-column:2;margin-right:54px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+color:#4b5563;font:10px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.series-label{cursor:pointer}.series-label text,.latency-badge text,.first-oom-label{font:650 12px system-ui,sans-serif;fill:white}
+.series-label:hover rect{stroke:#172337;stroke-width:1.5}
+.latency-badge,.series-leader{pointer-events:none}
+.operator-details{max-width:none!important;margin:14px 0 0!important;padding:0!important;border:1px solid #dfe3ea!important;
+border-radius:12px!important;overflow:hidden;background:#fff!important}
+.detail-heading{display:flex;align-items:baseline;gap:10px;padding:10px 14px;background:#f6f7f9;border-bottom:1px solid #e5e7eb}
+.detail-heading h3{margin:0;color:#111827;font-size:14px}.detail-heading span{color:#6b7280;font-size:11px}
+.detail-empty{margin:0!important;padding:18px 14px;color:#6b7280}.op-detail-panel{padding:14px}
+.detail-title{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}.detail-title strong{font-size:16px}
+.detail-title span{color:#6b7280;font-size:12px}.op-detail-panel dl{display:grid;grid-template-columns:70px minmax(0,1fr);gap:6px 10px;margin:0 0 12px}
+.op-detail-panel dt{color:#6b7280;font-size:12px}.op-detail-panel dd{margin:0;min-width:0}.op-detail-panel dd code{display:block;
+padding:6px 8px;background:#f5f6f8;border-radius:6px;overflow-wrap:anywhere;font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.detail-table th,.detail-table td{text-align:right!important;white-space:nowrap}.detail-table th:first-child,.detail-table td:first-child{text-align:left!important}
+.network-table-wrap{padding:0 14px 12px;overflow-x:auto}.network-result-table{margin-top:10px}
+.network-result-table th{white-space:normal;line-height:1.25}
+.network-result-table .status{font-weight:650}.network-result-table .oom-cell{color:#b42318}
+.grid.solo{grid-template-columns:1fr}
+[hidden]{display:none !important}
+table.ops td.op,table.ops th:first-child{text-align:left}
+.legend span{display:inline-flex;align-items:center;gap:6px;color:#4b5160;font-size:12px}
+.legend i{width:8px;height:8px;border-radius:99px;display:inline-block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.card{background:#fafbfc;border:1px solid #e6e8ee;border-radius:12px;padding:8px 10px 2px}
+.card h3{font-size:15px;color:#1f2430}.coverage{margin:4px 0;color:#6b7280;font-size:12px}
+details{margin:3px 0;color:#6b7280;font-size:12px}summary{cursor:pointer;white-space:nowrap}
+details code{display:block;margin-top:5px;padding:7px 8px;background:#f1f3f6;border-radius:7px;
+overflow-wrap:anywhere;color:#374151;font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+svg{width:100%;height:auto;display:block}
+.tick,.axis{font:12px system-ui,sans-serif;fill:#58677b}
+.oom-summary{max-height:96px;overflow:auto;display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin:8px 0 12px;padding:8px 10px;
+border:1px solid #f0c7c3;background:#fff8f7;border-radius:9px;color:#8f2d24;font-size:11px}
+.oom-summary>strong{font-size:12px}.oom-summary span{display:inline-flex;gap:5px;padding:3px 7px;background:#fff;border:1px solid #f1d6d3;border-radius:999px}
+.oom-summary small{color:#9a5b55}
+.batch-list{max-height:308px;overflow:auto}
+.network-batch-row,.batch-cols{display:grid;width:100%;grid-template-columns:1fr 1.15fr 1.2fr;gap:4px;
+text-align:right;padding:8px 4px;box-sizing:border-box}
+.network-batch-row{border:0;background:transparent;font-size:13px;font-variant-numeric:tabular-nums}
+.batch-cols{font-size:12px;color:#627287;margin-top:4px}
+.network-batch-row span:first-child,.batch-cols span:first-child{text-align:left}
+.network-batch-row i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
+.network-batch-row:hover,.network-batch-row.on,.tag.filter-row.on{background:#e5edf3;color:#172337}
+.network-batch-row.oom-row span:last-child{color:#b42318}
+.batch-summary{margin-top:6px;border-top:1px solid #dfe7ee;padding:10px 4px 0;color:#59667a;font-size:12px}
+table{border-collapse:collapse;width:100%;background:#fff;margin:8px 0 4px;font-size:13px}
+th,td{text-align:right;padding:8px 10px;border-bottom:1px solid #eef0f4;font-variant-numeric:tabular-nums}
+th:nth-child(3),td:nth-child(3),th:last-child,td:last-child{text-align:left}
+th{font-size:12px;color:#6b7280;font-weight:650}
+tr:hover td{background:#fafbfc}
+@media(max-width:1000px){
+.op-analysis,.network-analysis{grid-template-columns:minmax(0,1fr)}.operator-filter{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+gap:2px 10px;max-height:300px}.filter-head,.filter-help{grid-column:1/-1}.tag.filter-row{min-width:0}
+.batch-list{max-height:165px}
+}
+@media(max-width:720px){
+body>*{max-width:calc(100% - 16px)}header.page{margin-top:8px;padding:14px}
+section{padding:12px;margin-top:8px}.page-top{align-items:center}.meta{font-size:12px}
+h1{font-size:18px}.toolbar{flex:0 0 auto}
+#command-text{font-size:11px}.operator-filter{grid-template-columns:1fr;max-height:320px}
+.chart-head{gap:0}
+.view-switch{margin:8px 0}.grid{grid-template-columns:1fr}table{display:block;overflow-x:auto;white-space:nowrap}
+.section-tools{align-items:flex-start;flex-direction:column}.section-tools .legend{width:100%;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto}
+}
+"""
+
+_FILTER_SCRIPT = """
+const tags=document.querySelectorAll('#op-tags .tag');
+function selectOp(name){
+  const all=name==='*';
+  document.querySelectorAll('.op-series,.op-row').forEach(el=>{
+    el.toggleAttribute('hidden', !all && el.dataset.op!==name);
+  });
+  document.querySelectorAll('.op-detail-panel').forEach(el=>{
+    el.toggleAttribute('hidden', all || el.dataset.op!==name);
+  });
+  document.querySelector('.detail-empty')?.toggleAttribute('hidden',!all);
+  const compare=document.getElementById('op-compare');
+  if(compare) compare.hidden=false;
+  const readout=document.getElementById('point-readout');
+  if(readout) readout.textContent=all ? '已显示全部算子，点击圆点查看详情。' : name;
+  tags.forEach(btn=>btn.classList.toggle('on', btn.dataset.op===name));
+  rescaleCompare(name);
+}
+function rescaleCompare(name){
+  const svg=document.querySelector('#op-compare svg');
+  if(!svg) return;
+  const top=Number(svg.dataset.plotTop), height=Number(svg.dataset.plotHeight);
+  const baseMax=Number(svg.dataset.yMax);
+  const chosen=name==='*' ? [...svg.querySelectorAll('.op-series')] :
+    [...svg.querySelectorAll('.op-series')].filter(el=>el.dataset.op===name);
+  const values=chosen.flatMap(series=>[...series.querySelectorAll('.point')]
+    .map(point=>Number(point.dataset.value)).filter(Number.isFinite));
+  const max=(values.length ? Math.max(...values)*1.12 : baseMax) || 1;
+  svg.querySelectorAll('.op-series').forEach(series=>{
+    const pointCoords=[];
+    series.querySelectorAll('.point').forEach(point=>{
+      const value=Number(point.dataset.value);
+      const baseY=Number(point.dataset.baseY);
+      const nextY=top+height*(1-value/max);
+      point.setAttribute('transform',`translate(0 ${nextY-baseY})`);
+      pointCoords.push(`${Number(point.dataset.x)},${nextY}`);
+    });
+    series.querySelectorAll('.series-label').forEach(label=>{
+      const overflow=label.dataset.overflow==='1';
+      series.querySelector('.series-leader')?.toggleAttribute('hidden',name!=='*' || overflow);
+      label.toggleAttribute('hidden',name==='*' && overflow);
+      if(name==='*'){label.removeAttribute('transform');return;}
+      const value=Number(label.dataset.value);
+      const baseY=Number(label.dataset.baseY);
+      const nextY=top+height*(1-value/max);
+      label.setAttribute('transform',`translate(0 ${nextY-baseY})`);
+    });
+    series.querySelectorAll('polyline').forEach((line,index)=>{
+      line.toggleAttribute('hidden',index>0 || pointCoords.length<2);
+      if(index===0) line.setAttribute('points',pointCoords.join(' '));
+    });
+  });
+  svg.querySelectorAll('.y-tick').forEach(tick=>{
+    tick.textContent=Number((max*Number(tick.dataset.step)/5).toPrecision(4)).toString();
+  });
+}
+document.querySelectorAll('.series-label').forEach(label=>{
+  const text=label.querySelector('text');
+  if(text.getComputedTextLength?.()>158){
+    text.setAttribute('lengthAdjust','spacingAndGlyphs');
+    text.setAttribute('textLength','158');
+  }
+  label.addEventListener('click',()=>selectOp(label.parentElement.dataset.op));
+});
+tags.forEach(btn=>btn.addEventListener('click',()=>selectOp(btn.dataset.op)));
+document.querySelectorAll('.full-name-toggle').forEach(btn=>btn.addEventListener('click',()=>{
+  const detail=btn.parentElement?.querySelector('.full-name-detail');
+  if(!detail) return;
+  const expanded=detail.hasAttribute('hidden');
+  detail.toggleAttribute('hidden',!expanded);
+  btn.setAttribute('aria-expanded',String(expanded));
+  btn.textContent=expanded?'收起名称':'完整名称';
+}));
+const toggleAllNames=document.getElementById('toggle-all-names');
+if(toggleAllNames) toggleAllNames.addEventListener('click',()=>{
+  const expand=toggleAllNames.getAttribute('aria-expanded')!=='true';
+  document.querySelectorAll('.full-name-detail').forEach(detail=>detail.toggleAttribute('hidden',!expand));
+  document.querySelectorAll('#op-table-view details').forEach(detail=>detail.open=expand);
+  document.querySelectorAll('.full-name-toggle').forEach(btn=>{
+    btn.setAttribute('aria-expanded',String(expand));
+    btn.textContent=expand?'收起名称':'完整名称';
+  });
+  toggleAllNames.setAttribute('aria-expanded',String(expand));
+  toggleAllNames.textContent=expand?'收起全部名称':'展开全部名称';
+});
+const viewButtons=document.querySelectorAll('.view-button');
+viewButtons.forEach(btn=>btn.addEventListener('click',()=>{
+  const table=btn.dataset.view==='table';
+  document.getElementById('op-chart-view')?.toggleAttribute('hidden',table);
+  document.getElementById('op-table-view')?.toggleAttribute('hidden',!table);
+  viewButtons.forEach(item=>item.classList.toggle('on',item===btn));
+}));
+const readout=document.getElementById('point-readout');
+const networkReadout=document.getElementById('network-readout');
+function showPoint(el){
+  document.querySelectorAll('.point.on').forEach(node=>node.classList.remove('on'));
+  el.classList.add('on');
+  const target=el.classList.contains('network-point') ? networkReadout : readout;
+  if(target) target.textContent=el.dataset.tip || '';
+  if(el.dataset.batch){
+    document.querySelectorAll('.network-batch-row').forEach(row=>
+      row.classList.toggle('on',row.dataset.batch===el.dataset.batch));
+  }
+}
+document.querySelectorAll('.point').forEach(el=>{
+  el.addEventListener('click',event=>{event.stopPropagation(); showPoint(el);});
+  el.addEventListener('keydown',event=>{
+    if(event.key==='Enter' || event.key===' '){event.preventDefault(); showPoint(el);}
+  });
+});
+document.querySelectorAll('.network-batch-row').forEach(row=>{
+  row.addEventListener('click',()=>{
+    const point=document.querySelector(`.network-point[data-batch="${row.dataset.batch}"]`);
+    if(point) showPoint(point);
+  });
+});
+const download=document.getElementById('download-report');
+if(download) download.addEventListener('click',()=>{
+  const name=download.dataset.name || 'latency-trend.html';
+  const html='<!doctype html>'+document.documentElement.outerHTML;
+  const blob=new Blob([html],{type:'text/html;charset=utf-8'});
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement('a');
+  link.href=url;
+  link.download=name;
+  link.click();
+  URL.revokeObjectURL(url);
+});
+const copyCommand=document.getElementById('copy-command');
+const commandText=document.getElementById('command-text');
+if(copyCommand && commandText) copyCommand.addEventListener('click',()=>{
+  const text=commandText.textContent || '';
+  const done=()=>{ copyCommand.textContent='已复制'; };
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done).catch(()=>copyWithSelection(text, done));
+  } else {
+    copyWithSelection(text, done);
+  }
+});
+function copyWithSelection(text, done){
+  const area=document.createElement('textarea');
+  area.value=text;
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand('copy');
+  area.remove();
+  done();
+}
+"""
