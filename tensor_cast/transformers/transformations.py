@@ -1138,7 +1138,7 @@ def shard_model_by_tp(
                     linear_value_head_dim,
                 ):
                     raise ValueError(f"{model_name} linear attention TP plan requires linear attention config fields.")
-                if linear_key_head_dim != linear_value_head_dim:
+                if model_profile.model_family == "qwen3_next" and linear_key_head_dim != linear_value_head_dim:
                     raise ValueError(
                         f"{model_name} linear attention TP plan requires linear_key_head_dim to equal "
                         f"linear_value_head_dim, but got {linear_key_head_dim} and {linear_value_head_dim}."
@@ -1158,7 +1158,9 @@ def shard_model_by_tp(
                     "tp_group": tp_group,
                     "global_tp_group": tp_group,
                 }
-                qkv_head_num = 2 * linear_num_key_heads + linear_num_value_heads
+                key_width = linear_num_key_heads * linear_key_head_dim
+                value_width = linear_num_value_heads * linear_value_head_dim
+                qkv_section_heads = (linear_num_key_heads, linear_num_key_heads, linear_num_value_heads)
                 for prefix in layer_prefixes:
                     if model_profile.model_family == "qwen3_next":
                         tp_plan.update(
@@ -1190,7 +1192,11 @@ def shard_model_by_tp(
                             {
                                 tp_plan_module_path(prefix, "linear_attn.in_proj_qkv"): (
                                     COLWISE_LINEAR,
-                                    {**linear_attn_col_params, "head_num": qkv_head_num},
+                                    {
+                                        **linear_attn_col_params,
+                                        "section_heads": qkv_section_heads,
+                                        "section_widths": (key_width, key_width, value_width),
+                                    },
                                 ),
                                 tp_plan_module_path(prefix, "linear_attn.in_proj_z"): (
                                     COLWISE_LINEAR,
@@ -1232,9 +1238,10 @@ def shard_model_by_tp(
                     # Dense GLM-4V fuses gate/up into one 2F projection. The
                     # paired down projection is row-sharded, so gate_up_proj
                     # must be column-sharded by the same MLP TP group.
+                    width = config_info.intermediate_size
                     tp_plan[tp_plan_module_path(prefix, "mlp.gate_up_proj")] = (
                         COLWISE_LINEAR,
-                        params,
+                        {**params, "section_heads": (width, width)},
                     )
             visual_layers_path = get_visual_layers_path(self.hf_config.model_type)
             if visual_layers_path is not None and vision_tp_group.world_size > 1:

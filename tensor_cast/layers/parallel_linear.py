@@ -414,6 +414,8 @@ class ColumnParallelLinear(ParallelLinearBase):
         dim: int = 0,
         gather_slice_data: Optional[bool] = None,
         disable_tp: bool = False,
+        section_heads: Optional[tuple[int, ...]] = None,
+        section_widths: Optional[tuple[int, ...]] = None,
     ):
         super().__init__(linear_layer)
         self.tp_group = tp_group
@@ -421,7 +423,24 @@ class ColumnParallelLinear(ParallelLinearBase):
         self.tp_size = 1 if disable_tp else self.tp_group.world_size
         self.tp_rank = 0 if disable_tp else self.tp_group.rank_in_group
         self.in_features_per_partition = self.in_features
-        if head_num is None:
+        self.section_heads = section_heads
+        if section_widths is not None and section_heads is None:
+            raise ValueError("section_widths requires section_heads")
+        if section_heads is not None:
+            if head_num is not None or not section_heads or any(n <= 0 for n in section_heads):
+                raise ValueError("section_heads requires positive counts and cannot be combined with head_num")
+            if any(n % self.tp_size for n in section_heads):
+                raise InvalidHeadParallelismError("Each projection section must divide evenly across TP ranks")
+            head_num = sum(section_heads)
+            if section_widths is None:
+                unit = exact_division(self.out_features, head_num)
+                section_widths = tuple(count * unit for count in section_heads)
+            if len(section_widths) != len(section_heads) or sum(section_widths) != self.out_features:
+                raise ValueError("section_widths must cover the output and match section_heads")
+            if any(width <= 0 or width % count for width, count in zip(section_widths, section_heads)):
+                raise ValueError("Each projection section must contain whole heads")
+            self.out_features_per_partition = self.out_features // self.tp_size
+        elif head_num is None:
             self.out_features_per_partition = math.ceil(self.out_features / self.tp_size)
         else:
             head_size = exact_division(self.out_features, head_num)
@@ -443,6 +462,7 @@ class ColumnParallelLinear(ParallelLinearBase):
                     raise InvalidHeadParallelismError(message)
                 self.out_features_per_partition = self.out_features // self.tp_size
 
+        self.section_widths = section_widths
         self.head_num = head_num
         self.create_weights(dim=dim)
         self.tp_group = tp_group
@@ -459,7 +479,46 @@ class ColumnParallelLinear(ParallelLinearBase):
             f"gather_slice_data={self.gather_slice_data}"
         )
 
+    def _shard_output_rows(self, dim: int):
+        """Keep local rows of each projection and their per-row quantization parameters together."""
+        counts = self.section_heads or (self.head_num,)
+        widths = self.section_widths or (self.out_features,)
+        names = [self.inner_weight_name, self.inner_bias_name]
+        if self.is_quant:
+            names.extend(("weight_scale", "weight_offset"))
+        for name in names:
+            tensor = getattr(self._inner, name, None)
+            if tensor is None or tensor.ndim == 0:
+                continue
+            if name in ("weight_scale", "weight_offset") and tensor.numel() == 1:
+                continue
+            axis = get_qparam_shard_dim(tensor, dim) if name in ("weight_scale", "weight_offset") else dim
+            parts = tensor.split(widths, dim=axis)
+            local = [
+                get_partial_sharded(part, self.tp_size, self.tp_rank, axis, count) for part, count in zip(parts, counts)
+            ]
+            value = torch.cat(local, dim=axis) if len(local) > 1 else local[0].contiguous()
+            if isinstance(tensor, nn.Parameter):
+                value = nn.Parameter(value, requires_grad=tensor.requires_grad)
+            setattr(self._inner, name, value)
+        self._inner.out_features = self.out_features_per_partition
+
     def create_weights(self, dim: int = 0):
+        replicated = self.head_num is not None and self.head_num < self.tp_size
+        if self.section_heads or (replicated and self.is_quant):
+            # Validate before replacing any tensors. A plain TP slice cannot
+            # represent replicated KV rows or non-interleaved packed sections.
+            if self.is_quant:
+                for name in ("weight_scale", "weight_offset"):
+                    param = getattr(self._inner, name)
+                    if param is not None and param.numel() != 1 and param.shape[0] != self.out_features:
+                        raise ValueError(
+                            f"Replicated or packed projection requires scalar or per-output-row {name}, "
+                            f"got shape {tuple(param.shape)} for {self.out_features} output rows"
+                        )
+            self._shard_output_rows(dim)
+            return
+
         replace_with_sharded_tensor(
             self._inner,
             self.inner_weight_name,

@@ -48,12 +48,6 @@ def _set_qwen3_5_linear_attn_tp_size(model):
                     f"num_v_heads exactly, but got num_v_heads={module.num_v_heads} "
                     f"and tp_size={tp_size}."
                 )
-            if module.head_k_dim != module.head_v_dim:
-                raise ValueError(
-                    "Qwen3.5 linear attention TP sharding requires head_k_dim to equal "
-                    f"head_v_dim, but got head_k_dim={module.head_k_dim} and "
-                    f"head_v_dim={module.head_v_dim}."
-                )
             module.tensor_cast_tp_size = tp_size
 
 
