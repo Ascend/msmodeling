@@ -23,6 +23,7 @@ Return None on success, str (error message) on failure.
 import json
 import logging
 import math
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -1104,3 +1105,48 @@ def validate_pp_layer_partitions(params: dict[str, Any], provided: set[str] | No
     except ValueError as exc:
         return f"--pp-layer-partitions: {exc}"
     return None
+
+
+def parse_latency_batches(raw: str) -> list[int]:
+    """Parse the original comma-separated --batch-sizes option."""
+    if not isinstance(raw, str):
+        raise ValueError("batch sizes must be a comma-separated string")
+    try:
+        sizes = [int(part) for part in raw.split(",") if part.strip()]
+    except ValueError as exc:
+        raise ValueError(f"invalid batch size in {raw!r}") from exc
+    if not sizes:
+        raise ValueError("at least one batch size is required")
+    if any(size <= 0 for size in sizes):
+        raise ValueError("batch sizes must be positive")
+    return sizes
+
+
+def strategy_report(params: dict[str, Any]) -> str | None:
+    """Validate the legacy batch option and cross-field constraints of fixed-strategy reports."""
+    if not (params.get("strategy") or params.get("strategy-file")):
+        return "Expected --strategy or --strategy-file"
+    if params.get("num-queries") is None:
+        try:
+            params["num-queries"] = parse_latency_batches(params.get("batch-sizes", ""))
+        except ValueError as exc:
+            return str(exc)
+    return html_output_path(params.get("html-file"))
+
+
+def html_output_path(output: str | None) -> str | None:
+    if output is not None and Path(output).suffix.lower() != ".html":
+        return f"HTML report path must end with .html: {output}"
+    return None
+
+
+def text_generate_batch_report(params: dict[str, Any]) -> str | None:
+    """Validate the relationship between a batch sweep and its HTML output."""
+    sizes = params.get("num-queries")
+    sizes = sizes if isinstance(sizes, list) else [sizes] if sizes is not None else []
+    html_file = params.get("html-file")
+    if len(sizes) > 1 and not html_file:
+        return "--num-queries has more than one batch; pass --html-file FILE"
+    if params.get("html-port") and not html_file:
+        return "--html-port requires --html-file"
+    return html_output_path(html_file)
