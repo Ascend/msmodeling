@@ -141,7 +141,13 @@ def _(
     state_read_passes: int,
     state_write_passes: int,
     initial_state: Optional[torch.Tensor] = None,
+    separate_qk_norm: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The cost model reads separate_qk_norm from the op schema to count Q/K heads.
+
+    This shape-only implementation returns the same metadata for both modes.
+    """
+    del separate_qk_norm
     del chunk_size, state_read_passes, state_write_passes
     _validate_delta_rule_heads(query, key, value, beta, g)
     output = torch.empty(value.shape, dtype=query.dtype, device=query.device)
@@ -164,12 +170,16 @@ def _(
     state_write_passes: int,
     query_lens: Optional[List[int]] = None,
     save_intermediate_states: bool = False,
+    separate_qk_norm: bool = False,
 ) -> torch.Tensor:
     """Request boundaries do not imply speculative checkpoint retention.
 
     save_intermediate_states explicitly requests acceptance/rollback states;
     ordinary multi-token requests retain only the final state.
+    The cost model reads separate_qk_norm from the recorded invocation to
+    count Q/K heads. It does not change the output shape or dtype.
     """
+    del separate_qk_norm
     if query_lens is not None and (
         not query_lens or any(n < 1 for n in query_lens) or sum(query_lens) != query.shape[0] * query.shape[1]
     ):

@@ -99,12 +99,13 @@ def chunk_gated_delta_rule_ops(
     head_k_dim: int,
     head_v_dim: int,
     chunk_size: int = 64,
+    qk_norm_heads: int | None = None,
 ) -> tuple[int, int, int]:
     """Return MMA, activation-dtype GP, and FP32 GP costs for chunk KDA."""
     padded_seq_len = ((seq_len + chunk_size - 1) // chunk_size) * chunk_size
     num_chunks = padded_seq_len // chunk_size
     batch_heads = batch_size * num_v_heads
-    valid_positions = batch_heads * seq_len
+    norm_heads = num_v_heads if qk_norm_heads is None else qk_norm_heads
     total_positions = batch_heads * padded_seq_len
     total_chunk_pairs = batch_heads * num_chunks * chunk_size * chunk_size
 
@@ -112,7 +113,7 @@ def chunk_gated_delta_rule_ops(
     inter_chunk_mma_ops = (
         total_chunk_pairs * (head_k_dim + head_v_dim) * 2 + total_positions * head_k_dim * head_v_dim * 6
     )
-    qk_l2norm_gp_ops = l2norm_ops(valid_positions, head_k_dim) * 2
+    qk_l2norm_gp_ops = l2norm_ops(batch_size * seq_len * norm_heads, head_k_dim) * 2
     prefix_correction_gp_ops = batch_heads * num_chunks * (chunk_size - 1) * chunk_size * (2 * chunk_size - 1) // 3
 
     # After the explicit FP32 cast, KDA recurrence, exponentials, cumsums,
@@ -136,12 +137,14 @@ def recurrent_gated_delta_rule_ops(
     num_v_heads: int,
     head_k_dim: int,
     head_v_dim: int,
+    qk_norm_heads: int | None = None,
 ) -> tuple[int, int, int]:
     """Return MMA, activation-dtype GP, and FP32 GP costs for recurrent KDA."""
     num_tokens = batch_size * seq_len
     total_positions = num_tokens * num_v_heads
     recurrent_mma_ops = num_tokens * num_v_heads * head_k_dim * head_v_dim * 4
-    qk_l2norm_gp_ops = l2norm_ops(total_positions, head_k_dim) * 2
+    norm_heads = num_v_heads if qk_norm_heads is None else qk_norm_heads
+    qk_l2norm_gp_ops = l2norm_ops(num_tokens * norm_heads, head_k_dim) * 2
     recurrent_fp32_gp_ops = (
         total_positions * head_k_dim
         + total_positions * (head_v_dim * 2 + 2)
@@ -355,6 +358,7 @@ def _chunk_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpInvoke
         head_k_dim,
         head_v_dim,
         chunk_size,
+        qk_norm_heads=query.size(2) if get_named_args(op_invoke_info).get("separate_qk_norm") else None,
     )
     accumulate_compute_ops(properties, query.dtype, gp_ops=hidden_gp_ops)
     accumulate_compute_ops(properties, torch.float32, mma_ops=attn_mma_ops, gp_ops=fp32_gp_ops)
@@ -374,7 +378,8 @@ def _recurrent_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpIn
     head_k_dim = query.size(3)
     head_v_dim = value.size(3)
 
-    query_lens = op_invoke_info.args[7] if len(op_invoke_info.args) > 7 else op_invoke_info.kwargs.get("query_lens")
+    options = get_named_args(op_invoke_info, min_args=7)
+    query_lens = options.get("query_lens")
     properties = op_invoke_info.get_memory_access_properties()
     _add_state_memory(
         properties,
@@ -385,7 +390,7 @@ def _recurrent_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpIn
         state_read_passes,
         state_write_passes,
     )
-    if query_lens is not None and get_named_args(op_invoke_info).get("save_intermediate_states", False):
+    if query_lens is not None and options.get("save_intermediate_states", False):
         # Speculation keeps a checkpoint for each verification token; the
         # initial history is loaded only once for each independent request.
         extra_states = sum(query_lens) - len(query_lens)
@@ -398,6 +403,7 @@ def _recurrent_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpIn
         num_v_heads,
         head_k_dim,
         head_v_dim,
+        qk_norm_heads=query.size(2) if options.get("separate_qk_norm") else None,
     )
     accumulate_compute_ops(properties, query.dtype, gp_ops=hidden_gp_ops)
     accumulate_compute_ops(properties, torch.float32, mma_ops=recurrent_mma_ops, gp_ops=fp32_gp_ops)

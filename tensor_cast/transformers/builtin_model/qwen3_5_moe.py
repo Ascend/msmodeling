@@ -170,7 +170,10 @@ def patch_method_for_qwen3_5(model):
             cache_position,
             self.layer_idx,
         )
-        use_recurrent = has_previous_state and is_recurrent_linear_attention_decode_batch(seq_len, cache_position)
+        num_tokens = batch_size * seq_len
+        use_recurrent = has_previous_state and (
+            seq_len == 1 or is_recurrent_linear_attention_decode_batch(num_tokens, cache_position)
+        )
         flatten_decode_batch = use_recurrent and seq_len != 1
 
         if attention_mask is not None:
@@ -191,16 +194,22 @@ def patch_method_for_qwen3_5(model):
             b = b.reshape(core_batch_size, core_seq_len, -1)
             a = a.reshape(core_batch_size, core_seq_len, -1)
 
-        conv_op = (
-            torch.ops.tensor_cast.linear_attn_causal_conv_update
-            if use_recurrent
-            else torch.ops.tensor_cast.linear_attn_causal_conv
-        )
         mixed_qkv = mixed_qkv.transpose(1, 2)
-        mixed_qkv = conv_op(
-            mixed_qkv,
-            self.conv_kernel_size,
-        )
+        if use_recurrent:
+            if seq_len == 1:
+                # A stale verification window can have the same token count as this draft step.
+                query_lens = [1] * batch_size
+                save_states = False
+            else:
+                lengths = getattr(cache_position, "tensor_cast_query_lens", None)
+                query_lens = list(lengths) if lengths and sum(lengths) == num_tokens and min(lengths) > 0 else None
+                drafts = getattr(cache_position, "tensor_cast_num_mtp_tokens", 0) or 0
+                save_states = drafts > 0 and any(n > 1 for n in (query_lens or ()))
+            mixed_qkv = torch.ops.tensor_cast.linear_attn_causal_conv_update(
+                mixed_qkv, self.conv_kernel_size, query_lens, save_states
+            )
+        else:
+            mixed_qkv = torch.ops.tensor_cast.linear_attn_causal_conv(mixed_qkv, self.conv_kernel_size)
         mixed_qkv = mixed_qkv.transpose(1, 2)
 
         key_dim = local_num_k_heads * self.head_k_dim
@@ -220,9 +229,10 @@ def patch_method_for_qwen3_5(model):
             local_num_v_heads,
         )
 
+        # Model the Ascend path that normalizes Q/K before the delta rule.
         if use_recurrent:
             core_attn_out = torch.ops.tensor_cast.linear_attn_recurrent_gated_delta_rule(
-                query, key, value, beta, g, 1, 1
+                query, key, value, beta, g, 1, 1, query_lens, save_states, separate_qk_norm=True
             )
         else:
             chunk_size = kwargs.get("chunk_size", 64)
@@ -237,6 +247,7 @@ def patch_method_for_qwen3_5(model):
                 chunk_size,
                 state_read_passes,
                 state_write_passes,
+                separate_qk_norm=True,
             )
 
         norm_weight = getattr(self.norm, "weight", None)

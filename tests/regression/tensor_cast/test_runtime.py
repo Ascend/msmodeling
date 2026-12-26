@@ -37,7 +37,7 @@ from tensor_cast.performance_model.base import PerformanceModel
 from tensor_cast.performance_model.bound_analyzer import BoundAnalyzer, StatsKey
 from tensor_cast.performance_model.empirical import EmpiricalPerformanceModel
 from tensor_cast.performance_model.memory_tracker import MemoryTracker
-from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo, Region
+from tensor_cast.performance_model.op_invoke_info import get_named_args, OpInvokeInfo, Region
 from tensor_cast.performance_model.profiling_database.data_source import (
     DataSourcePerformanceModel,
     QueryResult,
@@ -438,6 +438,27 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
 
         _assert_close(actual_execution_time, 5.99e-6)
 
+    @parameterized.expand([(4, 16, 32), (65, 8, 16), (1, 8, 8)])
+    def test_gdn_separate_qk_norm(self, tokens, q_heads, v_heads):
+        query = torch.empty(1, tokens, q_heads, 128, device="meta", dtype=torch.float16)
+        key = torch.empty_like(query)
+        value = torch.empty(1, tokens, v_heads, 128, device="meta", dtype=torch.float16)
+        beta = torch.empty(1, tokens, v_heads, device="meta", dtype=torch.float16)
+        g = torch.empty_like(beta, dtype=torch.float32)
+        for op, args in (
+            (torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule, (64, 0, 1)),
+            (torch.ops.tensor_cast.linear_attn_recurrent_gated_delta_rule, (1, 1)),
+        ):
+            with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime, torch.no_grad():
+                op(query, key, value, beta, g, *args)
+                op(query, key, value, beta, g, *args, separate_qk_norm=True)
+            default, separate = [event.op_invoke_info.get_perf_properties() for event in runtime.event_list]
+            self.assertEqual(default.compute_ops[query.dtype].gp_ops, 2 * tokens * v_heads * 128 * 4)
+            self.assertEqual(separate.compute_ops[query.dtype].gp_ops, 2 * tokens * q_heads * 128 * 4)
+            self.assertEqual(default.compute_ops[torch.float32], separate.compute_ops[torch.float32])
+            self.assertEqual(default.memory_read_bytes, separate.memory_read_bytes)
+            self.assertEqual(default.memory_write_bytes, separate.memory_write_bytes)
+
     def test_linear_attn_chunk_rule_includes_scratch_memory_and_extra_static(self):
         batch_size, seq_len, num_heads, head_dim = 1, 65, 32, 128
         query = torch.randn(batch_size, seq_len, num_heads // 2, head_dim, device="meta", dtype=torch.float16)
@@ -635,6 +656,60 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
         op_names = {str(event.op_invoke_info.func) for event in runtime.event_list}
         self.assertIn("tensor_cast.linear_attn_apply_padding_mask.default", op_names)
         self.assertIn("tensor_cast.linear_attn_chunk_gated_delta_rule.default", op_names)
+
+    @parameterized.expand(
+        [
+            (1, 2, 1, (1, 1), 0),
+            (2, 2, 4, (4, 4), 3),
+            (1, 1, 5, (1, 4), 3),
+            (2, 2, 1, (4, 4), 3),
+            (1, 2, 1, (2,), 1),
+        ]
+    )
+    def test_qwen_gdn_state_traffic(self, tp, batch, seq, lengths, drafts):
+        model = build_model(
+            UserInputConfig(
+                model_id=vendored_model_config_path("Qwen/Qwen3.5-397B-A17B"),
+                tp_size=tp,
+                world_size=tp,
+                ep_size=tp,
+                do_compile=False,
+                num_hidden_layers_override=1,
+                quantize_linear_action=QuantizeLinearAction.DISABLED,
+            )
+        )
+        layer = model.unwrap().language_model.layers[0].linear_attn
+        hidden = torch.randn(batch, seq, model.hidden_size, device="meta")
+        position = torch.arange(8, 8 + batch * seq)
+        position.tensor_cast_query_lens = lengths
+        position.tensor_cast_is_decode = (True, True)
+        position.tensor_cast_has_previous_state = True
+        position.tensor_cast_num_mtp_tokens = drafts
+        with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime, torch.no_grad():
+            out = layer(hidden, cache_position=position)
+        self.assertEqual(out.shape, hidden.shape)
+        ops = {event.op_invoke_info.func: event.op_invoke_info for event in runtime.event_list}
+        recurrent = ops[torch.ops.tensor_cast.linear_attn_recurrent_gated_delta_rule.default]
+        conv = ops[torch.ops.tensor_cast.linear_attn_causal_conv_update.default]
+        query, _, value = recurrent.args[:3]
+        state = 4 * value.size(2) * query.size(3) * value.size(3)
+        base = recurrent.get_memory_access_properties()
+        cost = recurrent.get_perf_properties()
+        self.assertEqual(cost.memory_read_bytes - base.memory_read_bytes, 2 * state)
+        self.assertEqual(cost.memory_write_bytes - base.memory_write_bytes, batch * seq * state)
+        if seq == 1:
+            for op in (conv, recurrent):
+                options = get_named_args(op)
+                self.assertEqual(options["query_lens"], [1] * batch)
+                self.assertFalse(options.get("save_intermediate_states", False))
+        data, kernel = conv.args[:2]
+        width = data.size(1) * data.element_size()
+        base = conv.get_memory_access_properties()
+        cost = conv.get_perf_properties()
+        self.assertEqual(cost.memory_read_bytes - base.memory_read_bytes, (kernel + 2 * (kernel - 1)) * width)
+        self.assertEqual(
+            cost.memory_write_bytes - base.memory_write_bytes, (2 * (kernel - 1) + batch * seq - 2) * width
+        )
 
     def test_qwen3_5_linear_attention_uses_local_tp_heads(self):
         user_config = UserInputConfig(
