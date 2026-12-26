@@ -1166,6 +1166,12 @@ class TestPcpMoEPaths:
 
         return Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE)
 
+    @staticmethod
+    def _route_tensors(tokens):
+        with torch.device("meta"):
+            logits = torch.zeros(tokens, 3, dtype=torch.float32)
+            return logits, torch.zeros(tokens, 2, dtype=torch.long), torch.zeros(tokens, 2)
+
     def test_route_returns_raw_logits_for_the_pcp_gather(self):
         from types import SimpleNamespace
 
@@ -1173,10 +1179,7 @@ class TestPcpMoEPaths:
 
         class _Gate(torch.nn.Module):
             def forward(self, hidden):
-                tokens = hidden.shape[0]
-                logits = torch.zeros(tokens, 3, device="meta", dtype=torch.float32)
-                weights = torch.zeros(tokens, 2, device="meta")
-                indices = torch.zeros(tokens, 2, device="meta", dtype=torch.long)
+                logits, indices, weights = TestPcpMoEPaths._route_tensors(hidden.shape[0])
                 return logits, weights, indices
 
         layer = MoELayer.__new__(MoELayer)  # pylint: disable=no-value-for-parameter
@@ -1190,69 +1193,24 @@ class TestPcpMoEPaths:
         assert indices.shape == (4, 2)
         assert weights.shape == (4, 2)
 
-    def test_forward_pcp_gathers_hidden_and_router_logits(self):
+    @pytest.mark.parametrize("bf16", [False, True])
+    @pytest.mark.parametrize("rows,gather_shapes", [(4, [(1, 4, 32), (1, 4, 3)]), (8, [])])
+    def test_forward_pcp_gathers_only_rank_local_rows(self, rows, gather_shapes, bf16):
         from types import SimpleNamespace
 
         from tensor_cast.layers.moe_layer import ParallelMoELayer
 
-        pcp_group = self._pcp_group()
-
         class _Fused:
             shared_experts = None
-            external = None
 
             def __call__(self, x, indices, weights, *, skip_shared_experts=False, pcp_replicated=False):
                 assert pcp_replicated
-                return torch.zeros(x.shape[0], x.shape[-1], device="meta")
+                return x
 
-        def _route(x, input_ids=None, return_logits=False):
+        def _route(x, input_ids=None, return_logits=False, **kwargs):
             assert return_logits
-            tokens = x.shape[0]
-            logits = torch.zeros(tokens, 3, device="meta", dtype=torch.float32)
-            indices = torch.zeros(tokens, 2, device="meta", dtype=torch.long)
-            weights = torch.zeros(tokens, 2, device="meta")
-            return logits, indices, weights
-
-        layer = ParallelMoELayer.__new__(ParallelMoELayer)  # pylint: disable=no-value-for-parameter
-        torch.nn.Module.__init__(layer)  # pylint: disable=no-value-for-parameter
-        layer.pcp_group = pcp_group
-        layer.num_external_shared_experts = 0
-        layer._inner = SimpleNamespace(route=_route, fused_moe=_Fused())
-        meta = SimpleNamespace(
-            pcp_restore_idx=torch.zeros(8, dtype=torch.long),
-            pcp_global_query_lens=torch.tensor([8]),
-        )
-        hidden = torch.zeros(1, 4, 32, device="meta")
-        with self._runtime() as runtime:
-            output = layer._forward_pcp(hidden, None, meta)
-        assert output.shape == (1, 4, 32)
-        events = [e.op_invoke_info for e in runtime.event_list]
-        gathers = [i for i in events if i.func == torch.ops.tensor_cast.all_gather.default]
-        # The single post-attention hidden gather comes first, then the router
-        # gather, so the trace has one hidden + one router before routing.
-        assert [tuple(i.args[0].shape) for i in gathers] == [(1, 4, 32), (1, 4, 3)]
-        scatter = next(i for i in events if i.func == torch.ops.tensor_cast.reduce_scatter.default)
-        assert scatter.args[0].shape == (1, 8, 32)
-        assert scatter.args[1] == 1
-
-    def test_forward_pcp_skips_the_gather_for_already_global_rows(self):
-        from types import SimpleNamespace
-
-        from tensor_cast.layers.moe_layer import ParallelMoELayer
-
-        class _Fused:
-            shared_experts = None
-
-            def __call__(self, x, indices, weights, *, skip_shared_experts=False, pcp_replicated=False):
-                return torch.zeros(x.shape[0], x.shape[-1], device="meta")
-
-        def _route(x, input_ids=None, return_logits=False):
-            tokens = x.shape[0]
-            return (
-                torch.zeros(tokens, 3, device="meta", dtype=torch.float32),
-                torch.zeros(tokens, 2, device="meta", dtype=torch.long),
-                torch.zeros(tokens, 2, device="meta"),
-            )
+            assert kwargs == ({"use_bf16_router": True} if bf16 else {})
+            return self._route_tensors(x.shape[0])
 
         layer = ParallelMoELayer.__new__(ParallelMoELayer)  # pylint: disable=no-value-for-parameter
         torch.nn.Module.__init__(layer)  # pylint: disable=no-value-for-parameter
@@ -1263,14 +1221,16 @@ class TestPcpMoEPaths:
             pcp_restore_idx=torch.zeros(8, dtype=torch.long),
             pcp_global_query_lens=torch.tensor([8]),
         )
-        hidden = torch.zeros(1, 8, 32, device="meta")
+        hidden = torch.zeros(1, rows, 32, device="meta")
         with self._runtime() as runtime:
-            output = layer._forward_pcp(hidden, None, meta)
-        assert output.shape == (1, 8, 32)
+            output = layer(hidden, attention_meta=meta, use_bf16_router=bf16)
+        assert output.shape == hidden.shape
         events = [e.op_invoke_info for e in runtime.event_list]
-        assert not any(i.func == torch.ops.tensor_cast.all_gather.default for i in events)
+        gathers = [tuple(i.args[0].shape) for i in events if i.func == torch.ops.tensor_cast.all_gather.default]
+        assert gathers == gather_shapes
         scatter = next(i for i in events if i.func == torch.ops.tensor_cast.reduce_scatter.default)
         assert scatter.args[0].shape == (1, 8, 32)
+        assert scatter.args[1] == 1
 
     def test_replicated_experts_run_without_a_dispatch_collective(self):
         from tensor_cast.layers.moe_layer import FusedMoETensorCast

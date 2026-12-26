@@ -156,6 +156,7 @@ def _soft_critical_load(
     z: Optional[float] = None,
     *,
     top_k: int = 1,
+    capacity_weight: int = MoEConfig._expert_capacity_weight,
 ) -> int:
     """Return the explicit critical-rank load or estimate it automatically.
 
@@ -194,7 +195,7 @@ def _soft_critical_load(
 
     expected_max_load = _expected_max_load(total, parts, z)
     capacity_load = _expert_capacity_load(total, num_global_experts, num_local_experts)
-    capacity_weighted_load = math.ceil((expected_max_load + 2 * capacity_load) / 3)
+    capacity_weighted_load = math.ceil((expected_max_load + capacity_weight * capacity_load) / (capacity_weight + 1))
     return min(total, max(expected_max_load, capacity_weighted_load))
 
 
@@ -300,6 +301,15 @@ If the field name for top_k is non-standard, you may need to adjust the model pr
         raise NotImplementedError("FusedMoEBase is an abstract class and should not be instantiated directly")
 
 
+def _bf16_router_kwargs(enabled: bool) -> dict[str, bool]:
+    # Model adapters may implement route/forward without this opt-in keyword.
+    return {"use_bf16_router": True} if enabled else {}
+
+
+def _ep_router_kwargs(tp_group: ParallelGroup) -> dict[str, int]:
+    return {"tp_size": tp_group.world_size, "tp_rank": tp_group.rank_in_group}
+
+
 class MoELayer(torch.nn.Module):
     def __init__(
         self,
@@ -334,6 +344,8 @@ class MoELayer(torch.nn.Module):
         tp_rank: int = 0,
         input_ids: Optional[torch.Tensor] = None,
         return_logits: bool = False,
+        *,
+        use_bf16_router: bool = False,
     ):
         """Compute top-k expert indices and routing weights.
 
@@ -348,7 +360,11 @@ class MoELayer(torch.nn.Module):
             return_logits: Also return the raw router logits. PCP MoE gathers
                 these over the context-parallel group before the global top-k,
                 which is why the wrapper needs the pre-top-k tensor.
+            use_bf16_router: Use BF16 operands and FP32 logits for a standard
+                linear gate in the raw-logits path without a custom router.
         """
+        if use_bf16_router and (not self.moe_config.gate_returns_raw_logits or self.moe_config.gate_router is not None):
+            raise ValueError("use_bf16_router requires raw logits without a custom router")
         router_logits = None
         if self.moe_config.gate_router is not None:
             if return_logits:
@@ -370,11 +386,7 @@ class MoELayer(torch.nn.Module):
             # with the hidden_states slice done by _dp_transform_enter().
             if self.top_k is None:
                 raise ValueError("top_k must be specified if gate_returns_raw_logits is True")
-            gate_output = self.gate(hidden_states)
-            if isinstance(gate_output, tuple):
-                router_logits = gate_output[0]
-            else:
-                router_logits = gate_output
+            router_logits = self.project_router_logits(hidden_states, use_bf16_router=use_bf16_router)
             if tp_size > 1:
                 # Pad to tp_size multiple then slice, matching vllm-ascend prepare() logic
                 num_tokens = router_logits.shape[0]
@@ -417,12 +429,29 @@ class MoELayer(torch.nn.Module):
             return router_logits, topk_indices, topk_weights
         return topk_indices, topk_weights
 
+    def project_router_logits(self, hidden_states, *, use_bf16_router=False):
+        if use_bf16_router:
+            gate = self.gate
+            if (
+                not isinstance(gate, torch.nn.Linear)
+                or getattr(gate.forward, "__func__", None) is not torch.nn.Linear.forward
+            ):
+                raise ValueError("use_bf16_router requires a standard torch.nn.Linear gate")
+            logits = torch.ops.tensor_cast.moe_router_linear(
+                hidden_states.reshape(-1, hidden_states.shape[-1]).to(torch.bfloat16),
+                gate.weight.to(torch.bfloat16),
+            )
+            return logits if gate.bias is None else logits + gate.bias.to(logits.dtype)
+        output = self.gate(hidden_states)
+        return output[0] if isinstance(output, tuple) else output
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         input_ids: Optional[torch.Tensor] = None,
         *,
         skip_shared_experts: bool = False,
+        use_bf16_router: bool = False,
     ):
         """Forward pass through the MoE layer.
 
@@ -436,7 +465,9 @@ class MoELayer(torch.nn.Module):
                 [batch, seq_len] matching the batch dimension of
                 ``hidden_states``.
         """
-        topk_indices, topk_weights = self.route(hidden_states, input_ids=input_ids)
+        topk_indices, topk_weights = self.route(
+            hidden_states, input_ids=input_ids, **_bf16_router_kwargs(use_bf16_router)
+        )
         return self.fused_moe(hidden_states, topk_indices, topk_weights, skip_shared_experts=skip_shared_experts)
 
     def get_attr(self, module: torch.nn.Module, name: str, default: Any) -> Any:
@@ -522,12 +553,13 @@ class ParallelMoELayer(ModelWrapperBase):
         hidden_states: torch.Tensor,
         input_ids: Optional[torch.Tensor],
         skip_shared_experts: bool = False,
+        *,
+        use_bf16_router: bool = False,
     ) -> tuple[torch.Tensor, int]:
         """Route full tokens before slicing to the routed EP input layout."""
-        tp_size = self.global_tp_group.world_size
-        tp_rank = self.global_tp_group.rank_in_group
+        tp_kwargs = _ep_router_kwargs(self.global_tp_group)
         topk_indices, topk_weights = self._inner.route(
-            hidden_states, tp_size=tp_size, tp_rank=tp_rank, input_ids=input_ids
+            hidden_states, **tp_kwargs, input_ids=input_ids, **_bf16_router_kwargs(use_bf16_router)
         )
         hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
         hidden_states = self._inner.fused_moe(
@@ -624,7 +656,7 @@ class ParallelMoELayer(ModelWrapperBase):
         )
 
     def _forward_pcp(
-        self, hidden_states: torch.Tensor, input_ids: Optional[torch.Tensor], attention_meta
+        self, hidden_states: torch.Tensor, input_ids: Optional[torch.Tensor], attention_meta, *, use_bf16_router=False
     ) -> torch.Tensor:
         """MoE for the PCP prefill domain: gather tokens, run experts, scatter back.
 
@@ -638,7 +670,9 @@ class ParallelMoELayer(ModelWrapperBase):
         pcp_group = self.pcp_group
         shape = hidden_states.shape
         x = hidden_states.reshape(-1, shape[-1])
-        router_logits, topk_indices, topk_weights = self._inner.route(x, input_ids=input_ids, return_logits=True)
+        router_logits, topk_indices, topk_weights = self._inner.route(
+            x, input_ids=input_ids, return_logits=True, **_bf16_router_kwargs(use_bf16_router)
+        )
         fused = self._inner.fused_moe
         global_lens = getattr(attention_meta, "pcp_global_query_lens", None) if attention_meta is not None else None
         already_global = global_lens is not None and x.shape[0] == int(global_lens.sum())
@@ -677,6 +711,8 @@ class ParallelMoELayer(ModelWrapperBase):
         input_ids: Optional[torch.Tensor] = None,
         attention_meta=None,
         pcp_mode=None,
+        *,
+        use_bf16_router: bool = False,
     ):
         pcp_group = getattr(self, "pcp_group", None)
         if (
@@ -687,14 +723,17 @@ class ParallelMoELayer(ModelWrapperBase):
                 or (attention_meta is not None and getattr(attention_meta, "pcp_restore_idx", None) is not None)
             )
         ):
-            return self._forward_pcp(hidden_states, input_ids, attention_meta)
+            return self._forward_pcp(hidden_states, input_ids, attention_meta, use_bf16_router=use_bf16_router)
         if getattr(self, "sequence_parallel_input", False):
-            return self._forward_sequence_parallel(hidden_states, input_ids)
+            return self._forward_sequence_parallel(hidden_states, input_ids, use_bf16_router=use_bf16_router)
         if self.shared_expert_local_tp and self.shared_expert_tp_enabled:
-            routed = self._forward_default(hidden_states, input_ids, skip_shared_experts=True)
+            routed = self._forward_default(
+                hidden_states, input_ids, skip_shared_experts=True, use_bf16_router=use_bf16_router
+            )
             shared = self._run_shared_experts(hidden_states.flatten(0, -2))
             return routed + shared.reshape_as(routed)
         if self.shared_expert_tp_enabled:
+            router_kwargs = _bf16_router_kwargs(use_bf16_router)
             origin_shape = hidden_states.shape
             if len(origin_shape) == 3:
                 hidden_states = hidden_states.view(-1, *origin_shape[2:])
@@ -704,48 +743,32 @@ class ParallelMoELayer(ModelWrapperBase):
             skip_shared_experts = (
                 self._inner.fused_moe.shared_experts is not None and self.num_external_shared_experts == 0
             )
-            if not self.has_ep and self.transform_dp_group:
+            ep_transform = self.transform_dp_group and self.has_ep
+            tp_kwargs = _ep_router_kwargs(self.global_tp_group) if ep_transform else {}
+            route_after_dp = ep_transform and self._inner.moe_config.route_after_dp_transform
+            if route_after_dp:
+                hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
+            elif self.transform_dp_group and not ep_transform:
                 num_tokens = hidden_states.shape[0]
                 hidden_states, _ = self._dp_transform_enter(hidden_states)
                 input_ids = self._dp_transform_routing_tensor(input_ids, num_tokens)
-                topk_indices, topk_weights = self._inner.route(hidden_states, input_ids=input_ids)
-                hidden_states = self._inner.fused_moe(
-                    hidden_states, topk_indices, topk_weights, skip_shared_experts=True
-                )
-                hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
-            elif self.transform_dp_group:
-                tp_size = self.global_tp_group.world_size
-                tp_rank = self.global_tp_group.rank_in_group
-                route_after_dp = self._inner.moe_config.route_after_dp_transform
-                if route_after_dp:
-                    hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
-                    topk_indices, topk_weights = self._inner.route(
-                        hidden_states, tp_size=tp_size, tp_rank=tp_rank, input_ids=input_ids
-                    )
-                else:
-                    topk_indices, topk_weights = self._inner.route(
-                        hidden_states, tp_size=tp_size, tp_rank=tp_rank, input_ids=input_ids
-                    )
-                    hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
-                    topk_indices, topk_weights = self._align_routing_to_tp_slice(
-                        topk_indices, topk_weights, num_tokens, hidden_states.shape[0]
-                    )
-                hidden_states = self._inner.fused_moe(
-                    hidden_states,
-                    topk_indices,
-                    topk_weights,
-                    skip_shared_experts=skip_shared_experts,
-                )
-                hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
-            else:
-                topk_indices, topk_weights = self._inner.route(hidden_states, input_ids=input_ids)
-                hidden_states = self._inner.fused_moe(
-                    hidden_states,
-                    topk_indices,
-                    topk_weights,
-                    skip_shared_experts=skip_shared_experts,
+            topk_indices, topk_weights = self._inner.route(
+                hidden_states, **tp_kwargs, input_ids=input_ids, **router_kwargs
+            )
+            if ep_transform and not route_after_dp:
+                hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
+                topk_indices, topk_weights = self._align_routing_to_tp_slice(
+                    topk_indices, topk_weights, num_tokens, hidden_states.shape[0]
                 )
 
+            hidden_states = self._inner.fused_moe(
+                hidden_states,
+                topk_indices,
+                topk_weights,
+                skip_shared_experts=skip_shared_experts or (self.transform_dp_group and not self.has_ep),
+            )
+            if self.transform_dp_group:
+                hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
             if skip_shared_experts:
                 hidden_states = hidden_states + self._run_shared_experts(residuals)
 
@@ -753,44 +776,40 @@ class ParallelMoELayer(ModelWrapperBase):
                 hidden_states = hidden_states.view(*origin_shape[:2], *hidden_states.shape[1:])
             return hidden_states
 
-        return self._forward_default(hidden_states, input_ids)
+        return self._forward_default(hidden_states, input_ids, use_bf16_router=use_bf16_router)
 
-    def _forward_default(self, hidden_states, input_ids, *, skip_shared_experts=False):
-        if self.has_ep and self._inner.moe_config.gate_returns_raw_logits:
-            origin_shape = hidden_states.shape
-            if len(origin_shape) == 3:
-                hidden_states = hidden_states.view(-1, *origin_shape[2:])
+    def _forward_default(self, hidden_states, input_ids, *, skip_shared_experts=False, use_bf16_router=False):
+        router_kwargs = _bf16_router_kwargs(use_bf16_router)
+        raw_logits_ep = self.has_ep and self._inner.moe_config.gate_returns_raw_logits
+        origin_shape = hidden_states.shape if raw_logits_ep or self.transform_dp_group else None
+        if origin_shape is not None and len(origin_shape) == 3:
+            hidden_states = hidden_states.view(-1, *origin_shape[2:])
+
+        if raw_logits_ep and self.transform_dp_group:
+            hidden_states, num_tokens = self._forward_ep_raw_logits(
+                hidden_states, input_ids, skip_shared_experts, use_bf16_router=use_bf16_router
+            )
+        else:
             if self.transform_dp_group:
-                hidden_states, num_tokens = self._forward_ep_raw_logits(hidden_states, input_ids, skip_shared_experts)
-                hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
-            else:
-                hidden_states = self._inner(hidden_states, input_ids=input_ids, skip_shared_experts=skip_shared_experts)
-            if len(origin_shape) == 3:
-                hidden_states = hidden_states.view(*origin_shape[:2], *hidden_states.shape[1:])
-            return hidden_states
-
-        if self.transform_dp_group:
-            origin_shape = hidden_states.shape
-            if len(origin_shape) == 3:
-                hidden_states = hidden_states.view(-1, *origin_shape[2:])
-            original_num_tokens = hidden_states.shape[0]
-            hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
-            input_ids = self._dp_transform_routing_tensor(input_ids, original_num_tokens)
-
-        hidden_states = self._inner(hidden_states, input_ids=input_ids, skip_shared_experts=skip_shared_experts)
+                original_num_tokens = hidden_states.shape[0]
+                hidden_states, num_tokens = self._dp_transform_enter(hidden_states)
+                input_ids = self._dp_transform_routing_tensor(input_ids, original_num_tokens)
+            hidden_states = self._inner(
+                hidden_states, input_ids=input_ids, skip_shared_experts=skip_shared_experts, **router_kwargs
+            )
 
         if self.transform_dp_group:
             hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
-            if len(origin_shape) == 3:
-                hidden_states = hidden_states.view(*origin_shape[:2], *hidden_states.shape[1:])
+        if origin_shape is not None and len(origin_shape) == 3:
+            hidden_states = hidden_states.view(*origin_shape[:2], *hidden_states.shape[1:])
 
         return hidden_states
 
-    def _forward_sequence_parallel(self, hidden_states, input_ids):
+    def _forward_sequence_parallel(self, hidden_states, input_ids, *, use_bf16_router=False):
         """Consume an already-local token shard without a second DP transform."""
         shape = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, shape[-1])
-        ids, weights = self._inner.route(hidden_states, input_ids=input_ids)
+        ids, weights = self._inner.route(hidden_states, input_ids=input_ids, **_bf16_router_kwargs(use_bf16_router))
         fused = self._inner.fused_moe
         shared = fused.shared_experts is not None and self.num_external_shared_experts == 0
         out = fused(hidden_states, ids, weights, skip_shared_experts=shared)
@@ -945,6 +964,9 @@ class FusedMoETensorCast(FusedMoEBase):
                 expert_assignments[critical_rank][1],
                 expected_max_z,
                 top_k=top_k,
+                capacity_weight=getattr(
+                    getattr(self, "moe_config", None), "_expert_capacity_weight", MoEConfig._expert_capacity_weight
+                ),
             )
             routed_tokens_by_rank[critical_rank] = critical_load
 

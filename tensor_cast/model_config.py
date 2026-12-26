@@ -547,6 +547,8 @@ class MoEConfig:
     """Ascend V4 W8A8 EP sends per-token scales and INT8 activations separately."""
     swiglu_limit: Optional[float] = None
     """Checkpoint clamp scalar for the fused expert activation, when specified."""
+    _expert_capacity_weight: int = 2
+    """Weight of the expert capacity estimate relative to the expected maximum."""
 
 
 @dataclasses.dataclass(frozen=True)

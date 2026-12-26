@@ -858,6 +858,57 @@ def test_parallel_moe_shared_expert_global_tp_uses_all_reduce_on_full_tokens():
 # ---------------------------------------------------------------------------
 
 
+def _make_router_test_layer(gate, *, raw_logits=True, gate_router=None):
+    config = MoEConfig(module_name="FakeMoE", gate_returns_raw_logits=raw_logits, gate_router=gate_router)
+    return MoELayer(config, SimpleNamespace(gate=gate, top_k=1))
+
+
+@pytest.mark.parametrize(
+    "kwargs,bias,expected",
+    [
+        pytest.param({}, None, [257.5, 2.0], id="default-fp32"),
+        pytest.param({"use_bf16_router": False}, None, [257.5, 2.0], id="explicit-fp32"),
+        pytest.param({"use_bf16_router": True}, None, [257.0, 2.0], id="opt-in-bf16"),
+        pytest.param({"use_bf16_router": True}, [-1.0, 2.0], [256.0, 4.0], id="bf16-with-bias"),
+    ],
+)
+def test_router_linear_logits(kwargs, bias, expected):
+    gate = torch.nn.Linear(3, 2, bias=bias is not None)
+    with torch.no_grad():
+        gate.weight.copy_(torch.tensor([[256.5, 1.0, 0.0], [1.0, -1.0, 2.0]]))
+        if bias is not None:
+            gate.bias.copy_(torch.tensor(bias))
+    layer = _make_router_test_layer(gate)
+    logits, _, _ = layer.route(torch.ones(1, 3), return_logits=True, **kwargs)
+    torch.testing.assert_close(logits, torch.tensor([expected]))
+
+
+@pytest.mark.parametrize("raw_logits,custom_router", [(False, False), (True, True)])
+def test_bf16_router_rejects_routing_that_bypasses_projection(raw_logits, custom_router):
+    def gate_router(*args, **kwargs):
+        pytest.fail("BF16 routing must reject the custom router before calling it")
+
+    layer = _make_router_test_layer(
+        torch.nn.Linear(2, 2), raw_logits=raw_logits, gate_router=gate_router if custom_router else None
+    )
+    with pytest.raises(ValueError, match="raw logits without a custom router"):
+        layer.route(torch.ones(1, 2), use_bf16_router=True)
+
+
+def test_bf16_router_rejects_a_nonlinear_gate_instead_of_bypassing_its_forward():
+    class NonlinearGate(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x).square(), None
+
+    gate = NonlinearGate(2, 2)
+    layer = _make_router_test_layer(gate)
+    x = torch.ones(1, 2)
+    logits, _, _ = layer.route(x, return_logits=True)
+    torch.testing.assert_close(logits, gate(x)[0])
+    with pytest.raises(ValueError, match="standard torch.nn.Linear"):
+        layer.route(x, use_bf16_router=True)
+
+
 def test_raw_logits_non_shared_ep_gate_sees_full_tokens():
     """Gate must receive pre-TP-slice token count (27), not post-slice (7)."""
     top_k = 2

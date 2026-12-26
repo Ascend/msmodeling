@@ -28,6 +28,7 @@ from .. import config as tensor_cast_config  # noqa: F401
 from .. import ops  # noqa: F401
 from ..core.quantization.datatypes import MXFP8_GROUP_SIZE
 from ..device import DeviceProfile, require_hif8_support
+from ..ops.fused_moe import estimate_general_mega_moe
 from ..ops.mla import local_mla_phase_token_counts
 from ..utils import HIF8_STORAGE_DTYPE, is_fp8_dtype, performance_dtype, SimFormat
 from .bound_analyzer import StatsKey
@@ -44,6 +45,10 @@ from .op_estimator_registry import register_op_estimator
 from .op_invoke_info import OpInvokeInfo, get_named_args
 from .utils import bytes_of_elements, bytes_of_tensor, is_noop_self_copy_op, is_view_op
 
+
+register_op_estimator(torch.ops.tensor_cast.mega_moe.general, None, supports_op_efficiency=True)(
+    estimate_general_mega_moe
+)
 
 logger = logging.getLogger(__name__)
 # Deduplication: Each (dtype, category) combination is warned only once to avoid hundreds of duplicate logs
@@ -176,6 +181,12 @@ def _mm_properties_helper(op_invoke_info: OpInvokeInfo, mat1, mat2, bias) -> OpI
         properties.compute_ops[bias.dtype] = compute_ops
 
     return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.moe_router_linear.default)
+def _moe_router_linear_properties(info):
+    x, weight = info.args
+    return _mm_properties_helper(info, x, weight.t(), None)
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.aten.mm.default)
