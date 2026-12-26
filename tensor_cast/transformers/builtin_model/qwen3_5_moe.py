@@ -65,17 +65,25 @@ def _fuse_qwen3_5_rmsnorm_modules(model) -> int:
     charges every elementwise step, which inflated prefill elementwise time by
     ~2x versus the fused AddRmsNormBias / GemmaRmsNorm kernels in production.
     """
-    replaced = 0
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
+
+    targets = []
     for module in model._inner.modules():
         # Never descend into an already-wrapped norm: its `_inner` child is the
         # original Qwen3_5RMSNorm and would be wrapped again in an endless nest.
         if isinstance(module, GemmaRMSNormFusedWrapper):
             continue
-        for child_name, child in list(module.named_children()):
-            if type(child).__name__ == "Qwen3_5RMSNorm":
-                setattr(module, child_name, GemmaRMSNormFusedWrapper(child))
-                replaced += 1
-    return replaced
+        for child_name, child in module.named_children():
+            # Match by class, not by class name: a transformers rename would
+            # otherwise disable the fusion silently.
+            if isinstance(child, Qwen3_5RMSNorm):
+                targets.append((module, child_name, child))
+
+    # Collect first, then swap: never mutate the module tree while the
+    # ``modules()`` generator is still walking it.
+    for module, child_name, child in targets:
+        setattr(module, child_name, GemmaRMSNormFusedWrapper(child))
+    return len(targets)
 
 
 def _get_qwen3_5_layer_type(layer) -> str:

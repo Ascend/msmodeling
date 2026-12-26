@@ -3387,7 +3387,7 @@ def _estimate_collective_comm(
             )
         )
     ):
-        latency_floor_s = getattr(device_profile.static_cost, "comm_fixed_latency_s", 0.0)
+        latency_floor_s = device_profile.static_cost.comm_fixed_latency_s
         if latency_floor_s > 0.0:
             # Measured eager-dispatch floor: a collective cannot finish faster
             # than the calibrated per-collective latency, whatever the payload
