@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import html
 from dataclasses import asdict, dataclass, field
 from operator import attrgetter
 from typing import Any, Iterable, Mapping, Optional, Sequence
@@ -169,12 +170,13 @@ class SweepPoint:
     oom: bool = False
 
     @property
+    def bound_breakdown(self) -> BoundShare:
+        """Prefer runtime component times, falling back to classified buckets for older reports."""
+        return self.components if self.components.total_s() > 0 else self.classified
+
+    @property
     def bound(self) -> str:
-        # Raw component sums support compute_time_s > memory_access_time_s.
-        # Classified OpBound buckets are a different grouping and stay on the mix chart.
-        if self.components.total_s() > 0:
-            return self.components.dominant()
-        return self.classified.dominant()
+        return self.bound_breakdown.dominant()
 
 
 @dataclass(frozen=True)
@@ -740,4 +742,384 @@ def report_from_payload(payload: Mapping[str, Any]) -> LatencyReport:
         points=points,
         top_k=int(payload.get("top_k", len(payload.get("top_operators") or []) or 10)),
         command=str(payload.get("command") or ""),
+    )
+
+
+def _operator_base(name: str) -> str:
+    """Leaf name without the overload suffix. ``default`` is not an operator."""
+    parts = name.split(" ", 1)[0].split(".")
+    if parts and parts[-1] in {"default", "Tensor"} and len(parts) > 1:
+        parts.pop()
+    return parts[-1] if parts else name
+
+
+def _operator_labels(names: Sequence[str]) -> dict[str, str]:
+    """Ranked, unique labels; full shape stays in details/readout."""
+    bases = [_operator_base(name) for name in names]
+    counts: dict[str, int] = {}
+    labels: dict[str, str] = {}
+    for rank, (name, base) in enumerate(zip(names, bases), start=1):
+        counts[base] = counts.get(base, 0) + 1
+        suffix = f" · shape {counts[base]}" if bases.count(base) > 1 else ""
+        labels[name] = f"#{rank:02d} {base}{suffix}"
+    return labels
+
+
+def _point_mark(x: float, y: float, radius: float, fill: str, tip: str, stroke: str = "") -> str:
+    """Clickable chart point. The value is stored for the readout, not only a hover title."""
+    stroke_attr = f" stroke='{stroke}' stroke-width='1.5'" if stroke else ""
+    return (
+        f"<g class='point' tabindex='0' data-tip='{html.escape(tip, quote=True)}'>"
+        f"<circle class='hit' cx='{x:.1f}' cy='{y:.1f}' r='12'/>"
+        f"<circle class='dot' cx='{x:.1f}' cy='{y:.1f}' r='{radius}' fill='{fill}'{stroke_attr}>"
+        f"<title>{html.escape(tip)}</title></circle></g>"
+    )
+
+
+def _legend() -> str:
+    items = "".join(
+        f"<span><i style='background:{BOUND_COLORS[key]}'></i>{html.escape(BOUND_LABELS[key])}</span>"
+        for key in BOUND_ORDER
+        if key != UNKNOWN_BOUND
+    )
+    return f"<div class='legend'>{items}</div>"
+
+
+def _batch_axes(
+    batches: Sequence[int], width: int, height: int, right: int, y_max: float, title: str
+) -> tuple[list[float], int, int, list[str]]:
+    """Share the same grid geometry for both batch charts and the rescaled operator view."""
+    left, top, bottom = 68, 26, height - 51
+    plot_width = width - left - right
+    plot_height = bottom - top
+    positions = [left + plot_width * (i / (len(batches) - 1) if len(batches) > 1 else 0.5) for i in range(len(batches))]
+    parts = [
+        f"<text x='{left}' y='15' class='axis'>{title} (ms)</text>",
+        f"<text x='{left + plot_width / 2}' y='{height - 6}' text-anchor='middle' class='axis'>Batch size</text>",
+    ]
+    for step in range(6):
+        y = bottom - plot_height * step / 5
+        parts.append(
+            f"<line x1='{left}' y1='{y:.1f}' x2='{width - right}' y2='{y:.1f}' stroke='#e2e8ee'/>"
+            f"<text x='{left - 8}' y='{y + 4:.1f}' text-anchor='end' class='tick y-tick' "
+            f"data-step='{step}'>{y_max * step / 5:.4g}</text>"
+        )
+    # Thin tick labels only. Every measurement stays in the chart and readout.
+    gap = max(40, 8 * max(len(str(batch)) for batch in batches) + 10)
+    last = -gap
+    for batch, x in zip(batches, positions):
+        if x != positions[-1] and (x - last < gap or positions[-1] - x < gap):
+            continue
+        parts.append(
+            f"<line x1='{x:.1f}' y1='{top}' x2='{x:.1f}' y2='{bottom}' stroke='#e2e8ee'/>"
+            f"<text x='{x:.1f}' y='{bottom + 20}' text-anchor='middle' class='tick'>{batch}</text>"
+        )
+        last = x
+    return positions, top, plot_height, parts
+
+
+def _latency_chart(
+    title: str,
+    batches: Sequence[int],
+    values_ms: Sequence[Optional[float]],
+    bounds: Sequence[str],
+    *,
+    width: int,
+    height: int,
+    shares: Optional[Sequence[Optional[float]]] = None,
+    oom: Optional[Sequence[bool]] = None,
+    available_gb: Optional[Sequence[Optional[float]]] = None,
+    metric: str = "",
+) -> str:
+    if not batches:
+        return "<p class='note'>没有数据。</p>"
+    finite = [value for value in values_ms if value is not None]
+    y_max = max(finite, default=0.0)
+    y_max = y_max * 1.12 if y_max > 0 else 1.0
+    pad_r = 40
+    positions, pad_t, plot_h, grid = _batch_axes(batches, width, height, pad_r, y_max, "整网时延")
+    oom_layer: list[str] = []
+    oom_indexes = [index for index, is_oom in enumerate(oom or ()) if is_oom and index < len(batches)]
+    if oom_indexes:
+        first_oom = oom_indexes[0]
+        boundary_x = positions[first_oom]
+        # Keep a visible red strip when only the very last batch is out of memory.
+        end_x = max(width - pad_r, boundary_x + 10)
+        oom_layer.extend(
+            [
+                f"<rect class='oom-region' x='{boundary_x:.1f}' y='{pad_t}' width='{end_x - boundary_x:.1f}' "
+                f"height='{plot_h}' fill='#b42318' fill-opacity='0.075'/>",
+                f"<line class='oom-boundary' x1='{boundary_x:.1f}' y1='{pad_t}' x2='{boundary_x:.1f}' y2='{pad_t + plot_h}' "
+                "stroke='#b42318' stroke-width='1.5' stroke-dasharray='5 4'/>",
+                f"<g transform='translate({boundary_x:.1f} {pad_t + 3})'>"
+                "<rect x='-23' width='46' height='21' rx='5' fill='#b42318'/>"
+                "<text y='15' text-anchor='middle' class='oom first-oom-label'>OOM</text></g>",
+            ]
+        )
+    coords = []
+    dots = []
+    for index, (batch, value, bound) in enumerate(zip(batches, values_ms, bounds)):
+        is_oom = bool(oom and index < len(oom) and oom[index])
+        if value is None:
+            continue
+        x = positions[index]
+        y = pad_t + plot_h * (1 - value / y_max)
+        coords.append(f"{x:.1f},{y:.1f}")
+        share = None if shares is None or index >= len(shares) else shares[index]
+        share_text = "" if share is None else f" · 占整网 {share:.1f}%"
+        available = None if available_gb is None or index >= len(available_gb) else available_gb[index]
+        oom_text = " · OOM" if is_oom else ""
+        if available is not None:
+            oom_text += f" · 可用显存 {available:.2f} GB"
+        label = (
+            f"{title} · batch {batch} · {metric + ' ' if metric else ''}{value:.3f} ms · "
+            f"{BOUND_LABELS.get(bound, bound)}{share_text}{oom_text}"
+        )
+        dots.append(
+            _point_mark(
+                x,
+                y,
+                5,
+                "#b42318" if is_oom else BOUND_COLORS.get(bound, BOUND_COLORS[UNKNOWN_BOUND]),
+                label,
+                stroke="white",
+            )
+        )
+        dots[-1] = dots[-1].replace(
+            "class='point'",
+            f"class='point network-point{' oom-point' if is_oom else ''}' data-batch='{batch}'",
+            1,
+        )
+        if not is_oom and len(batches) <= 9:
+            # Leave the y-axis tick labels clear on the leftmost data point.
+            badge_x = max(positions[0] + 32, x) if len(batches) > 1 else x
+            dots.append(
+                f"<g class='latency-badge' transform='translate({badge_x:.1f} {y - 31:.1f})'>"
+                "<rect x='-31' width='62' height='21' rx='5' fill='#087e83'/>"
+                f"<text y='15' text-anchor='middle'>{value:.4g}</text></g>"
+            )
+    return (
+        f"<svg viewBox='0 0 {width} {height}' role='img' aria-label='{html.escape(title)} latency'>"
+        + "".join(grid)
+        + "".join(oom_layer)
+        + (f"<polyline fill='none' stroke='#087e83' stroke-width='2.3' points='{' '.join(coords)}'/>" if coords else "")
+        + "".join(dots)
+        + "</svg>"
+    )
+
+
+def _series_values(
+    report: LatencyReport,
+    name: str,
+) -> tuple[list[Optional[float]], list[str], list[Optional[float]]]:
+    values: list[Optional[float]] = []
+    bounds: list[str] = []
+    shares: list[Optional[float]] = []
+    for point in report.points:
+        match = next((sample for sample in point.operators if sample.name == name), None)
+        if match is None:
+            values.append(None)
+            bounds.append(UNKNOWN_BOUND)
+            shares.append(None)
+        else:
+            values.append(match.latency_s * 1e3)
+            bounds.append(match.bound)
+            shares.append(_network_share(match.total_s, point.latency_s))
+    return values, bounds, shares
+
+
+def _top_trend_chart(report: LatencyReport) -> str:
+    """One shared-axis chart of the top operators' latency versus batch size."""
+    names = report.top_operators()
+    batches = [point.batch_size for point in report.points]
+    if not names or not batches:
+        return "<p class='note'>没有算子数据。</p>"
+    width, height = 960, 400
+    pad_r = 205
+    prepared = [(name, *_series_values(report, name)) for name in names]
+    labels = _operator_labels(names)
+    finite = [value for _name, values, _bounds, _shares in prepared for value in values if value is not None]
+    y_max = max(finite) * 1.12 if finite else 1.0
+    if y_max <= 0:
+        y_max = 1.0
+
+    positions, pad_t, plot_h, parts = _batch_axes(batches, width, height, pad_r, y_max, "单次平均时延")
+    # Pack labels by last sample height into an independent lane outside the grid.
+    # Extra series remain selectable from the sidebar.
+    endpoints: dict[str, tuple[int, float]] = {}
+    for name, values, _, _ in prepared:
+        for index in reversed(range(len(values))):
+            value = values[index]
+            if value is not None:
+                endpoints[name] = (index, value)
+                break
+    visible = sorted(list(endpoints)[: plot_h // 25], key=lambda key: -endpoints[key][1])
+    label_y = {}
+    last = pad_t - 13
+    for rank, name in enumerate(visible):
+        target = pad_t + plot_h * (1 - endpoints[name][1] / y_max)
+        limit = pad_t + plot_h - 11 - (len(visible) - rank - 1) * 25
+        last = min(limit, max(last + 25, target))
+        label_y[name] = last
+    for series_index, (name, values, bounds, shares) in enumerate(prepared):
+        color = SERIES_COLORS[series_index % len(SERIES_COLORS)]
+        all_coords: list[str] = []
+        dots: list[str] = []
+        previous = None
+        for index, value in enumerate(values):
+            if value is None:
+                previous = None
+                continue
+            x = positions[index]
+            y = pad_t + plot_h * (1 - value / y_max)
+            all_coords.append(f"{x:.1f},{y:.1f}")
+            bound = bounds[index]
+            change = ""
+            if previous is not None and previous != bound:
+                change = f" · {BOUND_LABELS.get(previous, previous)} → {BOUND_LABELS.get(bound, bound)}"
+            previous = bound
+            share = shares[index]
+            share_text = "" if share is None else f" · 占整网 {share:.1f}%"
+            label = (
+                f"{name} · batch {batches[index]} · analytic avg {value:.3f} ms · "
+                f"{BOUND_LABELS.get(bound, bound)}{change}{share_text}"
+            )
+            radius = 6 if change else 4.6
+            dots.append(
+                _point_mark(
+                    x,
+                    y,
+                    radius,
+                    color,
+                    label,
+                    stroke="white",
+                )
+            )
+            dots[-1] = dots[-1].replace(
+                "class='point'",
+                f"class='point' data-x='{x:.1f}' data-value='{value:.12g}' data-base-y='{y:.1f}'",
+                1,
+            )
+        if len(all_coords) > 1:
+            dots.insert(
+                0, f"<polyline fill='none' stroke='{color}' stroke-width='2.3' points='{' '.join(all_coords)}'/>"
+            )
+        if name in endpoints:
+            index, value = endpoints[name]
+            y = pad_t + plot_h * (1 - value / y_max)
+            anchor = label_y.get(name, y)
+            x = width - pad_r + 28
+            short = labels[name].split(" · shape ")[0]
+            short = short if len(short) <= 32 else short[:31] + "…"
+            hidden = "" if name in label_y else " hidden"
+            if index == len(batches) - 1 and len(batches) > 1:
+                dots.append(
+                    f"<line class='series-leader' x1='{positions[index] + 6:.1f}' y1='{y:.1f}' "
+                    f"x2='{x}' y2='{anchor:.1f}' stroke='{color}' stroke-opacity='.65'{hidden}/>"
+                )
+            dots.append(
+                f"<g class='series-label' data-value='{value:.12g}' data-base-y='{anchor:.1f}' "
+                f"data-overflow='{int(name not in label_y)}'{hidden}>"
+                f"<title>{html.escape(name)}</title>"
+                f"<rect x='{x}' y='{anchor - 10.5:.1f}' width='174' height='21' rx='5' fill='{color}'/>"
+                f"<text x='{x + 8}' y='{anchor + 4:.1f}'>{html.escape(short)}</text></g>"
+            )
+        parts.append(
+            f"<g class='op-series' data-op='{html.escape(name, quote=True)}' "
+            f"data-label='{html.escape(labels[name], quote=True)}'>" + "".join(dots) + "</g>"
+        )
+    return (
+        "<div id='op-compare'><svg viewBox='0 0 "
+        + f"{width} {height}' role='img' data-plot-top='{pad_t}' data-plot-height='{plot_h}' "
+        + f"data-y-max='{y_max:.12g}' aria-label='top operator latency trends'>"
+        + "".join(parts)
+        + "</svg></div>"
+    )
+
+
+def _top_latency_table(report: LatencyReport) -> str:
+    names = report.top_operators()
+    labels = _operator_labels(names)
+    batches = [point.batch_size for point in report.points]
+    header = "<th>算子</th>" + "".join(f"<th>{batch}</th>" for batch in batches) + "<th>bound 变化</th>"
+    rows = []
+    for name in names:
+        values, bounds, shares = _series_values(report, name)
+        cells = []
+        for value, share in zip(values, shares):
+            if value is None:
+                cells.append("<td>—</td>")
+                continue
+            share_text = "—" if share is None else f"{share:.1f}%"
+            cells.append(f"<td>{value:.3f}<div class='share'>{share_text}</div></td>")
+        changes = bound_transitions(
+            [item for item in zip(batches, bounds, values) if item[2] is not None],
+            lambda item: item[1],
+            lambda item: item[0],
+        )
+        change_text = "；".join(
+            f"batch {change.batch_size}: {BOUND_LABELS.get(change.previous, change.previous)} → "
+            f"{BOUND_LABELS.get(change.current, change.current)}"
+            for change in changes
+        )
+        rows.append(
+            "<tr class='op-row' data-op='"
+            + html.escape(name, quote=True)
+            + "'><td class='op'>"
+            + "<strong>"
+            + html.escape(labels[name])
+            + "</strong>"
+            + "<details><summary>完整名称</summary><code>"
+            + html.escape(name)
+            + "</code></details>"
+            + "</td>"
+            + "".join(cells)
+            + "<td>"
+            + html.escape(change_text)
+            + "</td></tr>"
+        )
+    return (
+        "<table class='ops'><caption>上面是同一 shape 的 analytic avg（毫秒），"
+        "下面是这一组 analytic total 占整网调度时间的比例。</caption><thead><tr>"
+        + header
+        + "</tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table>"
+    )
+
+
+def _network_table(report: LatencyReport) -> str:
+    rows = []
+    transitions = {change.batch_size for change in report.network_transitions()}
+    for point in report.points:
+        percents = point.bound_breakdown.percent()
+        changed = "切换" if not point.oom and point.batch_size in transitions else ""
+        latency_cell = "—" if point.latency_s is None else f"{point.latency_s * 1e3:.4f}"
+        bound_text = BOUND_LABELS.get(point.bound, point.bound)
+        status = "OOM" if point.oom else "正常"
+        memory = "—" if point.memory_available_gb is None else f"{point.memory_available_gb:.2f}"
+        rows.append(
+            "<tr>"
+            f"<td>{point.batch_size}</td>"
+            f"<td>{latency_cell}</td>"
+            f"<td>{html.escape(bound_text)}</td>"
+            f"<td>{percents[MEMORY_BOUND]:.1f}%</td>"
+            f"<td>{percents[COMMUNICATION_BOUND]:.1f}%</td>"
+            f"<td>{percents[COMPUTE_BOUND_MMA]:.1f}%</td>"
+            f"<td>{percents[COMPUTE_BOUND_GP]:.1f}%</td>"
+            f"<td>{memory}</td><td class='status {'oom-cell' if point.oom else ''}'>{status}</td>"
+            f"<td>{changed or '—'}</td>"
+            "</tr>"
+        )
+    return (
+        "<section class='operator-details network-details'>"
+        "<div class='detail-heading'><h3>整网详情</h3>"
+        "<span>访存、通信、Cube 矩阵计算、Vec 向量计算</span></div>"
+        "<div class='network-table-wrap'><table class='detail-table network-result-table'>"
+        "<thead><tr><th>batch</th><th>整网时间 ms</th><th>主导 bound</th>"
+        "<th>访存</th><th>通信</th>"
+        "<th>Cube 矩阵计算</th><th>Vec 向量计算</th>"
+        "<th>可用显存 GB</th><th>状态</th><th>bound 变化</th></tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table></div></section>"
     )
