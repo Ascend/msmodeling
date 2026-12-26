@@ -266,6 +266,15 @@ def _sorted_rows(rows: list[dict], metric: str) -> list[dict]:
     return sorted(rows, key=lambda row: row.get(metric, 0.0), reverse=True)
 
 
+def latency_sla_masks(frame: pd.DataFrame, ttft_limit: float, tpot_limit: float) -> tuple[pd.Series, pd.Series]:
+    """Use the worst request for adaptive verification, keeping average TPOT for plots."""
+    tpot_column = "max_request_tpot_ms" if "max_request_tpot_ms" in frame.columns else "tpot"
+    return (
+        pd.to_numeric(frame["ttft"], errors="coerce").fillna(float("inf")) <= ttft_limit,
+        pd.to_numeric(frame[tpot_column], errors="coerce").fillna(float("inf")) <= tpot_limit,
+    )
+
+
 class OptimizerSummary:
     def __init__(self, data_config):
         self._early_stop_flag = None
@@ -434,10 +443,8 @@ class OptimizerSummary:
         tpot_limit = self.data_config.tpot_limits or float("inf")
         ttft_limit = self.data_config.ttft_limits or float("inf")
 
-        tpot_column = "max_request_tpot_ms" if "max_request_tpot_ms" in self._summary_df.columns else "tpot"
-        mask = (pd.to_numeric(self._summary_df[tpot_column], errors="coerce").fillna(float("inf")) <= tpot_limit) & (
-            pd.to_numeric(self._summary_df["ttft"], errors="coerce").fillna(float("inf")) <= ttft_limit
-        )
+        ttft_ok, tpot_ok = latency_sla_masks(self._summary_df, ttft_limit, tpot_limit)
+        mask = tpot_ok & ttft_ok
 
         representatives = select_parallel_result_rows(self._summary_df[mask], self.data_config)
         return self._rank_agg_disagg_rows(representatives).reset_index(drop=True)

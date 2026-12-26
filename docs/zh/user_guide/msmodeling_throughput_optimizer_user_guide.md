@@ -753,6 +753,28 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
 
 对于 PD 分离与 PD 配比模式，跨硬件汇总表包含对应阶段或 QPS 相关列。
 
+#### 多设备 HTML 散点图
+
+在同一条命令的 `--device` 后列出设备型号，用 `--html-file` 指定输出文件。优化器会生成可离线打开的 HTML 和同名 JSON。设备用颜色区分，并行策略用点的形状区分。可切换横轴、筛选系列、点击散点或表格行查看读数。默认按当前横轴从小到大连接同一设备、同一并行策略的有效点。取消勾选“显示连线”即可只看散点。
+
+```bash
+msmodeling inference throughput-optimizer tests/assets/model_config/qwen3_dense_0_6b \
+  --device ATLAS_800_A2_280T_64G ATLAS_950_486T_96G \
+  --num-devices 2 \
+  --tp-sizes 1 2 \
+  --pp-sizes 1 \
+  --input-length 1024 \
+  --output-length 128 \
+  --disagg \
+  --ttft-limit 200 \
+  --tpot-limit 12 \
+  --batch-range 1 32 \
+  --jobs 1 \
+  --html-file multi-device.html
+```
+
+散点图复用优化器返回的采样结果，排除显存不足的点。优化器可能跳过或提前停止部分候选，未返回的并发不补点。Prefill 使用输入吞吐与 TTFT，Decode 使用输出吞吐与 TPOT。`--target-qps` 容量规划模式不生成散点图。
+
 #### 终端扫描曲线（单设备）
 
 仅评估一个设备配置时，扫描结束后优化器可渲染**终端 ASCII 散点图**，用于查看吞吐量与并发度、延迟在各并行配置下的关系。
@@ -768,7 +790,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
 
 说明：
 
-- 使用多个 `--device` 时**不会**打印终端曲线；请改用跨硬件汇总表。
+- 使用多个 `--device` 时**不会**打印终端曲线；可使用跨硬件汇总表或 HTML 散点图。
 - 曲线数据点会排除 OOM / 内存不足的配置。曲线**不受** TTFT/TPOT SLO 限制过滤，因此展示完整有效扫描结果，而表格仍报告满足 SLO 约束的最优结果。
 - 渲染依赖可选的 `plotext`。若未安装 `plotext` 或绘图失败，仍会打印优化结果并记录警告。
 

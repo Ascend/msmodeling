@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>多设备性能对比</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172d44;--dim:#586d82;--line:#dde5eb;--teal:#066e71;--bg:#f3f6f9}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1530px;margin:auto;padding:28px 3% 60px}
+h1,h2,h3,p{margin:0} h1{font-size:clamp(17px,1.6vw,20px);font-weight:600;line-height:1.35;overflow-wrap:anywhere}h2{font-size:17px}h3{font-size:13px}
+header,.bar,.tabs,.actions,.legend,.options,.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+header{margin-bottom:18px}p,small,#count{color:var(--dim);font-size:13px}
+button,select,summary{font:inherit;color:inherit;cursor:pointer}
+button,select{background:white;border:1px solid #d6e0e7;padding:7px 13px;border-radius:8px;white-space:nowrap;font-size:13px;font-weight:550}
+button:hover,summary:hover{color:var(--teal);border-color:var(--teal)}
+button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid #108ea0;outline-offset:2px}
+article,details{background:white;border:1px solid var(--line);border-radius:14px;margin-top:14px;overflow:hidden}
+details{padding:12px 18px}summary{font-size:14px;font-weight:600}pre{margin:10px 0 0;padding:12px;background:#f7f9fb;white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:12px;line-height:1.55;color:#233950;tab-size:2;border-radius:9px}
+.connect{cursor:pointer;font-size:13px;white-space:nowrap}
+.connect input{accent-color:var(--teal);vertical-align:middle}
+.head{padding:16px 20px;border-bottom:1px solid var(--line)}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 272px}
+.plot{min-width:0;padding:18px 20px 16px}.plot p{margin:3px 0 8px}
+aside{border-left:1px solid var(--line);padding:17px;background:#fbfcfe;min-width:0}
+aside .bar{margin-bottom:12px}
+.options{display:grid;grid-template-columns:1fr;gap:5px;max-height:220px;overflow:auto;margin:7px 0 18px}
+.options button{display:flex;align-items:center;gap:8px;text-align:left;min-width:0;white-space:normal;overflow-wrap:anywhere;padding:9px;font-size:12px;background:transparent;border-color:transparent;color:#8593a0}
+.options button[aria-pressed=true]{color:var(--ink);background:#edf3f7;border-color:#dae5ed}
+.options button:after{content:"+";margin-left:auto;color:#7a8da0}.options button[aria-pressed=true]:after{content:"✓";color:var(--teal)}
+.options button:hover{border-color:#94a8b9}
+i{display:inline-block;flex:none;width:10px;height:10px;border-radius:50%}
+svg{display:block;width:100%;overflow:visible}
+#chart{height:clamp(320px,35vw,485px)}
+svg text{font:12px system-ui,sans-serif;fill:var(--dim)}
+.point{cursor:pointer}.point:hover,.point:focus{stroke:#142943;stroke-width:2.5}
+#readout{padding:12px 14px;border:1px solid #dae6ea;border-radius:9px;background:#f5fafb;display:flex;flex-wrap:wrap;gap:5px 18px;align-items:center;font-size:13px;overflow-wrap:anywhere}
+#readout b{color:var(--teal)}.link{padding:3px 6px;border:0;background:transparent;color:var(--teal)}
+.scroll{position:relative;overflow:auto;max-height:448px}table{border-collapse:collapse;text-align:right;white-space:nowrap;width:100%;font-size:13px}
+td,th{padding:11px 17px;border-bottom:1px solid #ebeff3}
+td:nth-child(-n+2),th:nth-child(-n+2){text-align:left}
+th{position:sticky;top:0;background:#f7f9fb;color:var(--dim);font-weight:550}
+tbody tr{cursor:pointer}tbody tr:hover,tr.selected{background:#eff8fa}
+.bad{color:#b3432f}.ok{color:var(--teal)}.foot{padding:9px 18px}
+[hidden]{display:none!important}
+@media(max-width:850px){.layout{grid-template-columns:1fr}aside{border:none;border-top:1px solid var(--line)}.options{display:flex;max-height:145px}.head,.plot,aside{padding:13px}main{padding-top:14px}#chart{height:340px}.options button{max-width:100%}button{padding:6px 9px}}
+</style>
+<main>
+<header><div><h1 id="title"></h1><p id="meta"></p></div>
+<div class="actions"><button id="copy">复制命令</button><button id="save">下载 HTML</button></div></header>
+<details id="commands" open><summary>生成命令</summary><pre id="cmd"></pre></details>
+<article>
+<div class="head bar"><div id="phases" class="tabs"></div><div class="tabs"><div class="tabs" id="modes"></div>
+<label class="connect" hidden><input type="checkbox" id="connect" checked> 显示连线</label></div></div>
+<div class="layout"><section class="plot">
+<h2 id="heading"></h2><p id="guide"></p>
+<svg id="chart" role="group"></svg>
+<div id="readout" aria-live="polite"></div></section>
+<aside><div class="bar"><h2>图例与筛选</h2><button id="reset" class="link">全部恢复</button></div>
+<h3>设备 · 颜色</h3><div id="devices" class="options"></div>
+<h3>并行策略 · 形状</h3><div id="strategies" class="options"></div>
+<p id="note"></p></aside></div></article>
+<article><div class="head bar"><h2>数据明细</h2><span id="count"></span></div>
+<div class="scroll"><table><thead id="thead"></thead><tbody id="rows"></tbody></table></div>
+<div class="bar foot"><small id="pager"></small><div class="actions"><button id="prev">上一页</button><button id="next">下一页</button></div></div>
+</article></main>
+<script type="application/json" id="report-data">__REPORT__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const data=JSON.parse($("report-data").textContent), opt=data.kind==="optimizer";
+const connect=$("connect");
+connect.parentElement.hidden=!opt;
+connect.onchange=draw;
+const usable=p=>!p.oom&&Number.isFinite(p.latency)&&(!opt||Number.isFinite(p.throughput));
+const unique=a=>Array.from(new Set(a)), all=data.points;
+const labels={mixed:"PD 混部",ratio:"PD 配比 · Decode",prefill:"Prefill · TTFT",decode:opt?"Decode · TPOT":"Decode · ITL"};
+const phases=data.phases?.length?data.phases:unique(all.map(p=>p.phase)),devices=data.devices,strategies=unique(all.map(p=>p.strategy));
+const colors=["#007e83","#c15a21","#6956c5","#2362b9","#ae3668","#558016"];
+const markers=["M-5 0a5 5 0 1 0 10 0a5 5 0 1 0 -10 0","M0 -6L6 0L0 6L-6 0Z","M-5 -5H5V5H-5Z","M0 -6L6 5H-6Z","M-6 -2H-2V-6H2V-2H6V2H2V6H-2V2H-6Z"];
+const color=d=>colors[devices.indexOf(d)]||"hsl("+devices.indexOf(d)*137+" 65% 38%)";
+const marker=s=>markers[strategies.indexOf(s)%markers.length];
+const fmt=(v,d=3)=>v==null?"—":v.toLocaleString("en-US",{maximumFractionDigits:d});
+const show=new Set(devices),active=new Set(strategies);
+let phase=phases.includes("prefill")?"prefill":phases[0]||"decode",mode=0,selected=null,page=0,visible=[],valid=[];
+const size=80, metric=()=>phase==="prefill"?"ttft":opt?"tpot":"itl";
+function limit(){
+ const value=data.limits?.[metric()];
+ return Number.isFinite(value)&&value>0?value:null;
+}
+const unit=()=>phase==="prefill"?"ms":"ms/token", short=()=>metric().toUpperCase();
+const model=data.model.split(/[\\/]/).filter(Boolean).pop();
+$("title").textContent=model.replace(/^qwen(\d+)/i,"Qwen$1").replace(/(\d)_(\d+)b$/,"$1.$2B").replaceAll("_"," ")+" · 多设备"+(opt?"吞吐对比":"时延对比");
+document.title=$("title").textContent;
+$("meta").textContent=devices.length+" 种设备  /  "+strategies.length+" 种策略  /  "+(opt?"优化器扫描":"输入长度 "+data.reports[0].input_length+" tokens");
+$("cmd").textContent=data.command;
+$("note").textContent="点击切换显示，再点最后一项可恢复全部。"+(opt?"连线只连接同一设备和策略的有效采样点，未采样的并发不补点。":"显存不足、无效批次和失败记录仅列在表中。");
+function node(tag,parent,text,cls){
+ const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n
+}
+function btn(parent,text,on,click){
+ const b=node("button",parent,text);b.setAttribute("aria-pressed",on);b.onclick=click;return b
+}
+function dot(parent,d){
+ const n=node("i",parent);n.style.background=color(d);return n
+}
+function filters(id,keys,set){
+ const el=$(id),scroll=el.scrollTop;el.replaceChildren();
+ keys.forEach(k=>{
+  const b=btn(el,null,set.has(k),()=>{
+   if(set.has(k)){if(set.size===1)keys.forEach(x=>set.add(x));else set.delete(k)}else set.add(k);
+   update();
+  });
+  if(id==="devices")dot(b,k);else node("strong",b,["●","◆","■","▲","✚"][keys.indexOf(k)%5]);
+  node("span",b,k+(id==="devices"&&!all.some(p=>p.phase===phase&&p.device===k)?" · 无采样点":""));
+ });el.scrollTop=scroll;
+}
+function status(p){
+ if(p.oom)return "显存不足";
+ if(!Number.isFinite(p.latency))return p.error||"无有效数据";
+ if(Array.isArray(p.sla_failures))return p.sla_failures.length?p.sla_failures.join("、")+" 超时":"达标";
+ const sla=limit();
+ if(sla===null)return "正常";
+ return p.latency>sla?short()+" 超时":"达标";
+}
+function read(p){
+ const el=$("readout");el.replaceChildren();
+ if(!p){el.textContent="点击图中任一点或表格行，查看对应设备、策略和读数。";return}
+ dot(el,p.device);node("strong",el,p.device);node("span",el,p.strategy);
+ node("span",el,(opt?"并发 ":"Batch ")+fmt(p.batch));
+ node("b",el,short()+" "+fmt(p.latency)+" "+unit());
+ if(opt)node("b",el,fmt(p.throughput)+" token/s");
+ if(p.memory!=null)node("span",el,"可用显存 "+fmt(p.memory,2)+" GB");
+ node("span",el,status(p));
+}
+function pick(p){
+ selected=p;page=Math.floor(visible.indexOf(p)/size);read(p);table();draw();
+ const scroll=document.querySelector(".scroll"),row=scroll.querySelector(".selected");
+ if(row&&(row.offsetTop<scroll.scrollTop+40||row.offsetTop+row.offsetHeight>scroll.scrollTop+scroll.clientHeight))scroll.scrollTop=row.offsetTop-50;
+}
+function table(){
+ const cols=["设备","并行策略",opt?"并发":"Global Batch"];
+ if(!opt)cols.push("Per-DP Batch");
+ cols.push(short()+" ("+unit()+")");
+ const mtp=!opt&&visible.some(p=>p.tokens>1);
+ if(mtp)cols.push("Decode Step (ms)","Token/step");
+ cols.push(opt?"吞吐 (token/s)":"可用显存 (GB)","状态");
+ $("thead").replaceChildren();const tr=node("tr",$("thead"));cols.forEach(c=>node("th",tr,c));
+ $("rows").replaceChildren();
+ visible.slice(page*size,(page+1)*size).forEach(p=>{
+  const row=node("tr",$("rows"));row.classList.toggle("selected",p===selected);
+  row.onclick=()=>pick(p);row.tabIndex=0;row.onkeydown=e=>{if(e.key==="Enter")pick(p)};
+  const cell=node("td",row);dot(cell,p.device);node("span",cell,"  "+p.device);
+  node("td",row,p.strategy);node("td",row,fmt(p.batch));
+  if(!opt)node("td",row,fmt(p.rank_batch));
+  node("td",row,fmt(p.latency));if(mtp){node("td",row,fmt(p.step));node("td",row,fmt(p.tokens))}
+  node("td",row,fmt(opt?p.throughput:p.memory,2));
+  const state=status(p);node("td",row,state,["正常","达标"].includes(state)?"ok":"bad");
+ });
+ $("count").textContent=valid.length+" 个有效点 / "+visible.length+" 条记录";
+ $("prev").disabled=page===0;$("next").disabled=(page+1)*size>=visible.length;
+ $("pager").textContent=visible.length?"第 "+(page+1)+" / "+Math.ceil(visible.length/size)+" 页":"当前筛选没有记录";
+}
+
+
+function draw(){
+ const chart=$("chart"), w=chart.clientWidth, h=chart.clientHeight;
+ chart.replaceChildren();
+ function svg(tag,attrs,text){
+  const n=document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for(const [key,v] of Object.entries(attrs))n.setAttribute(key,v);
+  if(text!=null)n.textContent=text;
+  chart.append(n);return n
+ }
+ const label=(x,y,t,anchor="middle")=>svg("text",{x,y,"text-anchor":anchor},t);
+ if(!valid.length){label(w/2,h/2,"当前筛选没有可绘制的数据");return}
+ const byTime=opt&&mode===1, sla=limit();
+ const xval=p=>byTime?p.latency:p.batch,yval=p=>opt?p.throughput:p.latency;
+ const batches=unique(visible.map(p=>p.batch)).sort((a,b)=>a-b);
+ const x0=w<480?52:75,x1=w-22,y0=32,y1=h-53;
+ const max=f=>valid.reduce((m,p)=>Math.max(m,f(p)),0)||1;
+ const withLimit=v=>sla!==null&&sla<=v*1.25?Math.max(v,sla):v;
+ const count=Math.max(2,Math.floor((x1-x0)/73));
+ const maxX=byTime?withLimit(max(xval)):max(xval);
+ const xstep=byTime?maxX/count:2**Math.max(0,Math.ceil(Math.log2(maxX/count)));
+ const intervals=byTime?count:Math.ceil(maxX/xstep);
+ const xmax=xstep*intervals*1.025;
+ const top=(opt?max(yval):withLimit(max(yval)))*1.045;
+ const scale=10**Math.floor(Math.log10(top/5));
+ const step=scale*[1,1.2,1.5,2,2.5,3,4,5,6,8,10].find(s=>s>=top/(5*scale));
+ const ymax=5*step;
+ const x=v=>x0+(x1-x0)*(opt?v/xmax:batches.length===1 ? .5 : batches.indexOf(v)/(batches.length-1));
+ const y=v=>y1-(y1-y0)*v/ymax;
+ const tick=v=>v>=1e6?fmt(v/1e6,2)+"M":v>=1000?fmt(v/1000,2)+"k":fmt(+v.toPrecision(4),4);
+ const time=short()+" ("+unit()+")";
+ label(x0,15,opt?(phase==="prefill"?"输入吞吐":"输出吞吐")+" (token/s)":time,"start");
+ label((x0+x1)/2,h-7,byTime?time:opt?"并发请求数":"Global Batch");
+ const line=(a,b,c,d)=>svg("line",{x1:a,y1:b,x2:c,y2:d,stroke:"#e0e8ed"});
+ for(let i=0;i<=5;i++){
+  const v=i*ymax/5;line(x0,y(v),x1,y(v));label(x0-9,y(v)+4,tick(v),"end")
+ }
+ const ticks=opt?Array.from({length:intervals+1},(_,i)=>xstep*i):batches;
+ const stride=Math.ceil(ticks.length/(count+1));
+ ticks.forEach((v,i)=>{
+  if(i!==ticks.length-1&&(i%stride||i+stride>ticks.length-1))return;
+  line(x(v),y0,x(v),y1);label(x(v),y1+21,opt?tick(v):fmt(v))
+ });
+ if(sla!==null&&((byTime&&sla<xmax)||(!opt&&sla<ymax))){
+  const a=byTime?x(sla):x0,b=byTime?y1:y(sla);
+  svg("rect",{x:a,y:y0,width:x1-a,height:b-y0,fill:"#e65342","fill-opacity":.08});
+  svg("line",{x1:a,y1:byTime?y0:b,x2:byTime?a:x1,y2:b,stroke:"#c44437","stroke-dasharray":"5 4"});
+ }
+ if(opt?connect.checked:!mode){
+  const groups=new Map();
+  for(const p of visible){
+   const key=JSON.stringify([p.device,p.strategy]);
+   if(!groups.has(key))groups.set(key,[]);
+   groups.get(key).push(p)
+  }
+  for(const group of groups.values()){
+   let d="",start=true;
+   for(const p of group.sort((a,b)=>xval(a)-xval(b)||a.batch-b.batch)){
+    if(!usable(p)){start=true;continue}
+    d+=(start?"M":"L")+x(xval(p))+" "+y(yval(p));start=false
+   }
+   if(d.includes("L"))svg("path",{d,"pointer-events":"none",fill:"none",stroke:color(group[0].device),"stroke-width":2,
+    "stroke-dasharray":["none","7 4","3 3","10 3 2 3"][strategies.indexOf(group[0].strategy)%4]})
+  }
+ }
+ for(const p of valid){
+  const px=x(xval(p)),py=y(yval(p)),chosen=p===selected;
+  const title=[p.device,p.strategy,"Batch "+fmt(p.batch),short()+" "+fmt(p.latency)+" "+unit()];
+  if(opt)title.push(fmt(p.throughput)+" token/s");
+  const desc=title.join(" · ");
+  const point=svg("path",{class:"point",tabindex:0,role:"button","aria-label":desc,
+   transform:"translate("+px+" "+py+")",d:marker(p.strategy),fill:color(p.device),
+   stroke:status(p).endsWith("超时")?"#cb4638":"white","stroke-width":1.5});
+  const info=document.createElementNS(chart.namespaceURI,"title");info.textContent=desc;point.append(info);
+  point.onmouseenter=point.onfocus=()=>read(p);
+  point.onmouseleave=point.onblur=()=>read(selected);
+  point.onclick=()=>pick(p);
+  point.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();pick(p)}};
+ }
+ if(selected&&valid.includes(selected))svg("circle",{cx:x(xval(selected)),cy:y(yval(selected)),r:9,
+   fill:"none",stroke:"#142943","stroke-width":2,"pointer-events":"none"})
+}
+function update(){
+ page=0;selected=null;
+ visible=all.filter(p=>p.phase===phase&&show.has(p.device)&&active.has(p.strategy));
+ valid=visible.filter(usable);
+ $("phases").replaceChildren();$("modes").replaceChildren();
+ phases.forEach(k=>btn($("phases"),labels[k],phase===k,()=>{phase=k;update()}));
+ const modes=opt?["并发与吞吐","时延与吞吐"]:["趋势曲线","散点图"];
+ modes.forEach((t,i)=>btn($("modes"),t,mode===i,()=>{mode=i;update()}));
+ document.querySelector(".scroll").scrollTop=0;
+ const name=opt?(mode?short():"并发")+" 与吞吐量":"Batch 与 "+short();
+ $("heading").textContent=name;
+ $("chart").setAttribute("aria-label",name);
+ $("guide").textContent=(opt?(mode?"越靠左上，时延越低、吞吐越高。":"同一并发下，点越高，吞吐越大。"):
+  "同一批次下，点越低，"+(phase==="prefill"?"首 Token 时延":"平均每 Token 时延")+"越短。")+
+  (limit()!==null?"  SLA ≤ "+fmt(limit())+" "+unit():"");
+ filters("devices",devices,show);filters("strategies",strategies,active);
+ table();read(null);draw()
+}
+$("reset").onclick=()=>{devices.forEach(k=>show.add(k));strategies.forEach(k=>active.add(k));update()};
+$("prev").onclick=()=>{page--;table();document.querySelector(".scroll").scrollTop=0};
+$("next").onclick=()=>{page++;table();document.querySelector(".scroll").scrollTop=0};
+$("copy").onclick=async()=>{
+ let ok=true;
+ try{await navigator.clipboard.writeText(data.command)}
+ catch{
+  const n=node("textarea",document.body,data.command);n.select();ok=document.execCommand("copy");n.remove()
+ }
+ if(!ok)$("commands").open=true;
+ $("copy").textContent=ok?"已复制":"请手动复制";
+ setTimeout(()=>$("copy").textContent="复制命令",1600)
+};
+const source="<!doctype html>\n"+document.documentElement.outerHTML;
+$("save").onclick=()=>{
+ const a=document.createElement("a");a.download=model+"-"+data.kind+".html";
+ a.href=URL.createObjectURL(new Blob([source],{type:"text/html;charset=utf-8"}));
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+update();
+new ResizeObserver(draw).observe($("chart"));
+</script>
+</html>

@@ -42,6 +42,15 @@ DEVICES = Param(
     cli_help="Device profile(s) to evaluate. Multiple values enable cross-hardware summaries.",
 )
 
+HTML_FILE = Param(
+    name="html-file",
+    data_type="string",
+    default=None,
+    group="Debug",
+    cli_metavar="<FILE>",
+    cli_help="Write an offline throughput scatter plot and adjacent JSON for all devices and strategies.",
+)
+
 # Request (2 params)
 INPUT_LENGTH = Param(
     name="input-length",
@@ -703,6 +712,7 @@ SPEC = ModuleSpec(
         S.ANALYTIC_CALIBRATION_PROFILE,
         S.ANALYTIC_CALIBRATION_STACK,
         # Debug Options
+        HTML_FILE,
         DUMP_INPUT_SHAPES,
         S.CHROME_TRACE,
         S.TEMPLATE_GRAPH_OPTIMIZATION,

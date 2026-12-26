@@ -188,6 +188,28 @@ For environment dependencies and installation instructions, see the [msModeling 
 
 For detailed usage instructions for each tool, refer to the `README` file in its source code repository, or jump directly via the links in the function introduction table above.
 
+### Offline HTML reports
+
+Run these examples from the repository root. Open the HTML file in a browser to explore the results offline. The matching JSON file contains the report data.
+
+**Device throughput**  Switch between points and lines to compare sampled configurations across devices.
+
+```bash
+msmodeling inference throughput-optimizer tests/assets/model_config/qwen3_dense_0_6b \
+  --device ATLAS_800_A2_280T_64G ATLAS_950_486T_96G \
+  --num-devices 2 \
+  --tp-sizes 1 2 \
+  --pp-sizes 1 \
+  --input-length 1024 \
+  --output-length 128 \
+  --disagg \
+  --ttft-limit 200 \
+  --tpot-limit 12 \
+  --batch-range 1 32 \
+  --jobs 1 \
+  --html-file multi-device.html
+```
+
 ## 🌐 Live Demo
 
 msModeling provides a Web UI hosted on GitCode that lets you run visual simulations and throughput optimization directly in your browser, with no local installation required. Click [Live Demo](https://gitcode.com/ascend-model-ecosystem/msModeling) to get started.

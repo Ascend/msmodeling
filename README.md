@@ -188,6 +188,28 @@ msModeling 提供模型推理性能仿真、服务化性能仿真和服务化实
 
 各工具的详细使用说明请参阅其源码仓库中的 README 文件，也可通过上方功能介绍表格中的链接直接跳转。
 
+### 离线 HTML 报告
+
+在仓库根目录运行以下命令。用浏览器打开生成的 HTML 即可交互查看结果，同名 JSON 文件保留原始报告数据。
+
+**多设备吞吐对比**  在散点和连线之间切换，比较不同设备和并行策略的有效采样点。
+
+```bash
+msmodeling inference throughput-optimizer tests/assets/model_config/qwen3_dense_0_6b \
+  --device ATLAS_800_A2_280T_64G ATLAS_950_486T_96G \
+  --num-devices 2 \
+  --tp-sizes 1 2 \
+  --pp-sizes 1 \
+  --input-length 1024 \
+  --output-length 128 \
+  --disagg \
+  --ttft-limit 200 \
+  --tpot-limit 12 \
+  --batch-range 1 32 \
+  --jobs 1 \
+  --html-file multi-device.html
+```
+
 ## 🌐 在线体验
 
 msModeling 在 GitCode 上提供 Web UI 在线体验环境，可直接在浏览器中进行可视化仿真与吞吐寻优，无需本地安装，点击 [在线体验](https://gitcode.com/ascend-model-ecosystem/msModeling) 即可开始体验。

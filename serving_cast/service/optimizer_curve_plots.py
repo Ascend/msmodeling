@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from serving_cast.service.optimizer_summary import (
+    latency_sla_masks,
     render_cross_device_comparison,
     render_cross_hardware_disagg_decode,
     render_cross_hardware_disagg_prefill,
@@ -618,6 +619,71 @@ class MultiDeviceComparisonRows:
     pd_ratio: list[dict] = field(default_factory=list)
     disagg_prefill: list[dict] = field(default_factory=list)
     disagg_decode: list[dict] = field(default_factory=list)
+    scatter: list[dict] = field(default_factory=list)
+
+
+def _scatter_sla(frame, args, phase):
+    """Evaluate enabled limits only, without removing any plotted rows."""
+    ttft = getattr(args, "ttft_limits", None) if phase in ("mixed", "prefill") else None
+    tpot = getattr(args, "tpot_limits", None) if phase in ("mixed", "decode") else None
+    if not (ttft and ttft > 0 or tpot and tpot > 0):
+        return frame
+    values = frame.reindex(columns=frame.columns.union(["ttft", "tpot"], sort=False))
+    ttft_ok, tpot_ok = latency_sla_masks(
+        values,
+        ttft if ttft and ttft > 0 else math.inf,
+        tpot if tpot and tpot > 0 else math.inf,
+    )
+    return frame.assign(
+        sla_failures=[
+            [name for name, ok in (("TTFT", first), ("TPOT", other)) if not ok]
+            for first, other in zip(ttft_ok, tpot_ok)
+        ]
+    )
+
+
+def _scatter_rows(results, args, device):
+    """Reuse the terminal plot's memory filter without applying additional SLO cutoffs."""
+    for result in results:
+        try:
+            frame = result.get_summary_df()
+            if frame is None or frame.empty:
+                continue
+            phase = "mixed"
+            if args.enable_optimize_prefill_decode_ratio:
+                frame = _pd_tps_curve_df(frame)
+                phase = "ratio"
+            elif args.disagg:
+                config = getattr(result, "data_config", None)
+                prefill = getattr(config, "ttft_limits", None) is not None
+                decode = getattr(config, "tpot_limits", None) is not None
+                if prefill == decode:
+                    continue
+                phase = "prefill" if prefill else "decode"
+            latency = "ttft" if phase == "prefill" else "tpot"
+            frame = _prepare_latency_curve_df(frame, latency_col=latency, missing_message="Missing scatter data")
+        except ValueError as exc:
+            logger.warning("Skipping scatter data for %s: %s", device, exc)
+            continue
+        for row in _scatter_sla(frame, args, phase).to_dict("records"):
+            try:
+                x, y, ms = map(float, (row["concurrency"], row["token/s"], row[latency]))
+            except (TypeError, ValueError) as exc:
+                logger.warning("Skipping invalid scatter point for %s: %s", device, exc)
+                continue
+            if not all(map(math.isfinite, (x, y, ms))):
+                continue
+            yield {
+                "device": device,
+                "phase": phase,
+                "strategy": str(row["parallel"]),
+                "batch": x,
+                "throughput": y,
+                "latency": ms,
+                **({"sla_failures": row["sla_failures"]} if "sla_failures" in row else {}),
+            }
+        if phase == "ratio":
+            break
 
 
 def _first_non_empty_summary_df(results: list):
@@ -716,6 +782,9 @@ def run_multi_device_loop(
                 res.report_final_result(run_args, silent=False)
                 if multi_hw:
                     _collect_cross_hardware_row(rows, res, profile_name, run_args)
+
+            if getattr(args, "html_file", None):
+                rows.scatter.extend(_scatter_rows(results, run_args, profile_name))
 
             if plot_curves_allowed:
                 _plot_single_device_optimizer_curves(

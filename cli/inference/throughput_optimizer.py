@@ -439,6 +439,11 @@ def main():
     # Terminal ASCII curves (plotext) run automatically when structurally allowed.
     plot_curves_allowed = len(device_targets) == 1 and not isinstance(args.input_length, str)
 
+    output = getattr(args, "html_file", None)
+    if output and (not output.lower().endswith(".html") or getattr(args, "target_qps", None) is not None):
+        logger.error("--html-file requires an .html path and a sweep without --target-qps.")
+        return 1
+
     # Capacity planning mode: --target-qps present
     if getattr(args, "target_qps", None) is not None:
         return run_capacity_planning(args, start_time, logger)
@@ -451,6 +456,34 @@ def main():
         logger=logger,
     )
     render_cross_hardware_summary(args, device_targets, hw_rows, logger=logger)
+    if output:
+        from serving_cast.service.device_comparison import write_comparison
+
+        phases = ["mixed"]
+        if args.enable_optimize_prefill_decode_ratio:
+            phases = ["ratio"]
+        elif args.disagg:
+            phases = []
+            if args.ttft_limits is not None:
+                phases.append("prefill")
+            if args.tpot_limits is not None:
+                phases.append("decode")
+        try:
+            write_comparison(
+                output,
+                {
+                    "phases": phases,
+                    "kind": "optimizer",
+                    "model": args.model_id,
+                    "devices": device_targets,
+                    "command": ["msmodeling", "inference", "throughput-optimizer", *sys.argv[1:]],
+                    "points": hw_rows.scatter,
+                    "limits": {"ttft": args.ttft_limits or None, "tpot": args.tpot_limits or None},
+                },
+            )
+        except (OSError, ValueError) as exc:
+            logger.error("Failed to write HTML comparison report to %s: %s", output, exc)
+            return 1
 
     end_time = time.time()
     elapsed_time = end_time - start_time
