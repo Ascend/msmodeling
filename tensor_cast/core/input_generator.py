@@ -1744,7 +1744,10 @@ def _get_kv_cache_info(
                 kv_heads = _shard_kv_heads(draft_kv_heads, parallel_config.tensor_parallel_size)
                 kv_cache_by_layers[i] = torch.empty(
                     [2, layer_num_blocks, block_size, kv_heads, draft_head_dim],
-                    dtype=kvcache_dtype,
+                    # Generic draft attention is excluded from target attention
+                    # quantization. PipelineModel has no _inner to expose that
+                    # exclusion to the target-quantization lookup above.
+                    dtype=model_config.dtype,
                     device="meta",
                 )
         elif model_config.mla_config is not None:

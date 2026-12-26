@@ -20,7 +20,7 @@ Only trusted registration code supplies implementation paths. Config files
 select registered family keys and never supply Python import paths.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib import import_module
 
 _CONFIG_PARSERS: dict[str, Callable[[dict], dict]] = {}
@@ -52,6 +52,18 @@ def register_dspark_family(family: str, draft_type: str, wrapper_type: str) -> N
 
 
 def normalize_draft_config(source: dict) -> dict:
+    # Speculators checkpoints wrap the transformer geometry separately from
+    # DSpark's heads/window metadata. Keep flat profiles authoritative when
+    # both representations are present, without modifying the caller's dict.
+    is_nested = "transformer_layer_config" in source
+    if is_nested:
+        transformer = source["transformer_layer_config"]
+        if not isinstance(transformer, Mapping):
+            raise ValueError("Draft transformer_layer_config must be an object")
+        source = {**transformer, **source}
+        source.pop("transformer_layer_config")
+    if not source.get("target_layer_ids") and source.get("aux_hidden_state_layer_ids"):
+        source = {**source, "target_layer_ids": list(source["aux_hidden_state_layer_ids"])}
     parsers = [_CONFIG_PARSERS[name] for name in source.get("architectures", []) if name in _CONFIG_PARSERS]
     if not parsers:
         mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
@@ -69,7 +81,12 @@ def normalize_draft_config(source: dict) -> dict:
         return source
     if any(parser is not parsers[0] for parser in parsers[1:]):
         raise ValueError("Draft config matches multiple architecture parsers")
-    return parsers[0](source)
+    normalized = parsers[0](source)
+    if is_nested and "DSparkDraftModel" in source.get("architectures", []):
+        # Nested checkpoints require exact target taps. Legacy flat profiles
+        # can still adapt their taps to the visible pipeline stage depth.
+        normalized["tensor_cast_strict_target_layers"] = True
+    return normalized
 
 
 def _resolve_type(path: str) -> type:

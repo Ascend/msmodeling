@@ -147,7 +147,29 @@ MiniMax 的配置转换与注册位于轻量模块 `minimax_m31_draft_config.py`
 该模块不导入主模型、Draft 基类或 transformations。具体实现仍位于 `minimax_m31_dspark.py`。
 新增家族应遵循相同分层，避免在配置加载或基础 Draft 层硬编码模型类型分支。
 
-## 8 Optimizer 的 Decode 历史上下文
+## 8 嵌套 GQA 草稿配置
+
+Kimi K3.1 的 DSpark GQA 草稿配置随仓库提供。运行仿真时可传入
+
+```text
+--draft-model-config-path tensor_cast/runtime_configs/draft_configs/gqa-draft-config.json
+```
+
+支持 Speculators 格式的 GQA 草稿 JSON：`transformer_layer_config` 内的 Transformer
+结构字段会在加载时展开到顶层，原文件不变。若同一字段在顶层也存在，保留顶层值，兼容原有平铺配置。
+`transformer_layer_config` 必须是 JSON 对象。
+
+辅助层列表的读取优先级为：`dflash_config.target_layer_ids`、顶层 `target_layer_ids`、
+顶层 `aux_hidden_state_layer_ids`。已有配置及 CLI 覆盖规则保持不变。
+`DSparkDraftModel` 嵌套配置中的 Markov 和 confidence head 参数同时用于 DSpark 头部建模；
+显式 CLI 头部覆盖仍优先。该格式使用通用 GQA 草稿实现，不会因为 target 是 MLA 模型而改用 MLA 草稿。
+
+`DSparkDraftModel` 的辅助层编号按全局 target 层号解释。当前 PP 构建尚未将这些全局层号
+转换为最后一个 stage 的局部层号。`gqa-draft-config.json` 请用于 PP=1。若层号超出
+构建时可见的目标模型深度，加载会报错，且不会自动重采样。
+GQA 草稿 KV cache 使用模型工作 dtype，与主模型的 FP8 KV 量化隔离。
+
+## 9 Optimizer 的 Decode 历史上下文
 
 PD 分离的 DSpark Decode 搜索在构建模型前传入代表性历史长度：完整输入长度加输出长度的一半。
 Prefix cache 命中率不减少 Decode 的可见历史；该设置作用于公共 DSpark 入口，不以 Kimi 模型名为条件。

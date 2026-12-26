@@ -1807,3 +1807,16 @@ def test_image_groups_follow_per_rank_requests_under_data_parallelism():
             assert len(kwargs["image_grid_thw"]) == expected_rows
     finally:
         model.model_config.parallel_config.data_parallel_size = 1
+
+
+@pytest.mark.parametrize("working_dtype", [torch.bfloat16, torch.float16])
+def test_pp_fp8_target_preserves_generic_gqa_draft_cache_dtype(working_dtype):
+    draft_cfg = SimpleNamespace(num_key_value_heads=1, num_attention_heads=2, hidden_size=8, head_dim=3)
+    model = TestPPDraftKvCacheLayout._make_pp_model(draft_cfg)
+    model.model_config.dtype = working_dtype
+    fp8_config = SimpleNamespace(get_quant_dtype=lambda: torch.float8_e4m3fn, is_mxfp_kv=False)
+    with patch("tensor_cast.core.input_generator.get_attention_quant_config", return_value=fp8_config):
+        caches, per_token = get_kv_cache_info(model, num_blocks=4, block_size=16)
+    assert all(caches[i].dtype == torch.float8_e4m3fn for i in range(5))
+    assert all(caches[i].dtype == working_dtype for i in (5, 6))
+    assert per_token == sum(t.numel() * t.element_size() for t in caches.values()) / (4 * 16)

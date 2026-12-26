@@ -89,8 +89,19 @@ def normalize_k3_dspark(source: dict) -> dict:
     return normalize_mla_draft({"disable_mlapo": True, "sample_from_anchor": True, **source})
 
 
+def normalize_dspark_gqa(source: dict) -> dict:
+    """Use checkpoint head settings for Speculators' GQA draft format."""
+    if source.get("attention_type") not in (None, "gqa") or any(
+        source.get(key) is not None
+        for key in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
+    ):
+        raise ValueError("DSparkDraftModel requires GQA attention geometry")
+    return {**source, "tensor_cast_dspark_head_config": True}
+
+
 register_draft_attention_parser("mla", normalize_mla_draft)
 register_draft_config_parser("K3DSparkModel", normalize_k3_dspark)
+register_draft_config_parser("DSparkDraftModel", normalize_dspark_gqa)
 register_dspark_family(
     "mla",
     "tensor_cast.layers.dspark_mla:DsparkMLADraft",
