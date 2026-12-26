@@ -67,7 +67,9 @@ export ASCEND_BASE_PORT=<%= current_node.ascend_base_port :-20000 %>
 
 <%= vllm.pso.env_targets %>
 
-ASCEND_RT_VISIBLE_DEVICES=<%= current_node.gpu_ids %> vllm serve <%= vllm.command.model %> \
+echo $$ > <%= service_pid_file %>
+export ASCEND_RT_VISIBLE_DEVICES=<%= current_node.gpu_ids %>
+exec vllm serve <%= vllm.command.model %> \
     --host 0.0.0.0 \
     --port <%= current_node.service_port %> \
     --served-model-name <%= vllm.command.served_model_name %> \

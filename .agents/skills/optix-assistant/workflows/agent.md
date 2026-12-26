@@ -175,7 +175,7 @@ Round 0 必须在 `summary.md` 顶部写下任务起始墙钟与总预算，把 
 | 步骤 | 必做内容 | 产物 / 进入条件 | 详情 |
 |---|---|---|---|
 | A | 读取 `context.json`、历史 `results`、`summary` 和配置文件 | 数据输入就绪 | `./data-analysis.md`「输入」 |
-| B | 判断瓶颈；证据不足时执行 diagnosis；按 `goals → method-index → relationships → methods` 路由并读取命中方法卡；建立或更新 context.search_space（`config.toml` 已冻结，新增字段规则见 `../references/parameter-rules.md`「运行中新增字段」）并在 directions 中说明变更；生成候选并校验 | `candidates.round-N.json`（含三个分析字段与顶层 routing_review） | `./data-analysis.md`「本轮分析记录」「流程」 |
+| B | 判断瓶颈，`observability/round-(N-1)/*/bench-*` 存在时表示存在 metrics 数据，采用 `extract_metrics.py` 提取目标数据，辅助瓶颈分析；证据不足时执行 diagnosis；按 `goals → method-index → relationships → methods` 路由并读取命中方法卡；建立或更新 context.search_space（`config.toml` 已冻结，新增字段规则见 `../references/parameter-rules.md`「运行中新增字段」）并在 directions 中说明变更；生成候选并校验 | `candidates.round-N.json`（含三个分析字段与顶层 routing_review） | `./data-analysis.md`「本轮分析记录」「流程」 |
 | C | 校验候选，执行 trial，监控并实时汇报；进程退出后归档本轮 context | `progress.round-N.json`、`results.round-N.json`、`context.round-N.json` | `./execution-validation.md` |
 | D | 汇总本轮指标、失败和下轮方向 | `summary.md` | `./data-analysis.md`「流程」 |
 | E | 执行收敛检测；未收敛则返回下一轮 A | 收敛报告或 Round N+1 | `./data-analysis.md`「收敛检测」 |

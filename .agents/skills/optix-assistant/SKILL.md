@@ -56,6 +56,7 @@ agent PD 分离先读 [PD 部署搜索约定](references/pd.md)，使用原 `vll
 - Round 0 先收集环境、用户约束与 `knowledge/case-knowledge` 案例，按方法卡核对后集中写入 TOML 基础配置，再采集 context 并复检。案例不受已有参数名单限制；优先级与冲突裁决见 `workflows/data-analysis.md`「知识参考优先级」。
 - Agent 模式跳过 vendor preset 注入，官方案例只走 case-knowledge；不把 presets JSON 中的值自动装配为搜索参数。
 - **失败恢复时**：按 `workflows/execution-validation.md`「失败分类」与 `workflows/agent.md`「失败恢复」的升级契约进入 `knowledge/modeling-diagnosis/`。
+- **指标解析时**：读取 bench 的 `manifest.json`，按 `knowledge/service-observability/metrics-target-extract/SKILL.md` 生成或复用提取脚本；禁止直接读取原始 `.prom` 文件。
 
 **硬规则**：
 

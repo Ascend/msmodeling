@@ -372,6 +372,16 @@ class VllmBenchMark(BenchmarkInterface):
         super().__init__(*args, subprocess_role=SubprocessRole.BENCHMARK, **kwargs)
         self.update_command()
 
+    @property
+    def metrics_url(self) -> str | None:
+        host = (self.config.command.host or "127.0.0.1").strip()
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        port = (self.config.command.port or "").strip()
+        if not port.isdigit():
+            return None
+        return f"http://{host}:{port}/metrics"
+
     def update_command(self):
         self.command = VllmBenchmarkCommand(self.config.command).command
         self.command = materialize_command(self.command, self.env, self._runtime_ctx, cwd=self.work_path)

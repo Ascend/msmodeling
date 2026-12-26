@@ -13,12 +13,14 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
-import time
 import os
+from collections.abc import MutableMapping
 from contextlib import contextmanager
 from math import isclose
+import time
 from pathlib import Path
 from typing import Optional, TypedDict
+from uuid import uuid4
 
 import numpy as np
 from loguru import logger
@@ -74,6 +76,7 @@ from ..optimizer.early_exit import (
     VllmMetricsClient,
 )
 from ..optimizer.outcome import RunOutcome, RunStatus
+from ..optimizer.observability import ObservationManager
 from .early_exit_context import SUPPORTED_ENGINES, metrics_endpoint, reference_scope, safe_metrics_url
 from ..optimizer.evaluation_timing import (
     RUNTIME_BASELINE_WARN_RATIO,
@@ -160,6 +163,11 @@ class Scheduler:
         self.current_case_id: Optional[str] = None
         self.benchmark_pass = 1
         self._case_sequence = 0
+        self.observability_root: Optional[Path] = None
+        self.observability_round_index = 1
+        self.observability_run_id: Optional[str] = None
+        self._observation: Optional[ObservationManager] = None
+        self._observation_disabled = False
         self.service_checks = ServiceHealthCheckHook()
         self.benchmark_checks = BenchmarkHealthCheckHook()
         self._register_default_checks()
@@ -195,6 +203,125 @@ class Scheduler:
             self.service_checks.register(name, func, priority=priority)
         for name, func, priority in benchmark_health_checks_hooks:
             self.benchmark_checks.register(name, func, priority=priority)
+
+    def _ensure_observation(self) -> Optional[ObservationManager]:
+        if self._observation is not None or self._observation_disabled:
+            return self._observation
+        if self.engine not in {"vllm", "vllm_pd"}:
+            self._observation_disabled = True
+            logger.info("[observability] benchmark metrics are skipped for engine={}", self.engine)
+            return None
+        env = getattr(self.simulator, "env", None)
+        if not isinstance(env, MutableMapping):
+            self._observation_disabled = True
+            logger.warning("[observability] benchmark metrics are skipped because simulator.env is unavailable")
+            return None
+        metrics_url = self._metrics_url()
+        if not metrics_url:
+            self._observation_disabled = True
+            logger.warning("[observability] benchmark metrics are skipped because the metrics URL is unknown")
+            return None
+        root = self.observability_root
+        if root is None:
+            root = Path(get_settings().output) / "observability"
+            self.observability_root = root
+        self._observation = ObservationManager(
+            root=root,
+            env=env,
+            run_id=self._resolve_observation_run_id(),
+            round_index=self.observability_round_index,
+        )
+        logger.info("[observability] benchmark metrics enabled: root={}", root)
+        return self._observation
+
+    def _resolve_observation_run_id(self) -> str:
+        storage_run_id = getattr(self.data_storage, "optimization_run_id", None)
+        if isinstance(storage_run_id, str) and storage_run_id.strip():
+            return storage_run_id.strip()
+        if self.observability_run_id is None:
+            self.observability_run_id = uuid4().hex[:8]
+        return self.observability_run_id
+
+    def _remote_observation_targets(self):
+        provider = getattr(self.simulator, "observation_targets", None)
+        if not callable(provider):
+            return []
+        try:
+            return list(provider())
+        except (AttributeError, TypeError, ValueError) as error:
+            logger.warning("[observability] failed to discover remote targets: {}", error)
+            return []
+
+    def _metrics_url(self) -> Optional[str]:
+        benchmark_url = getattr(self.benchmark, "metrics_url", None)
+        if isinstance(benchmark_url, str) and benchmark_url.strip():
+            return benchmark_url
+        command = getattr(getattr(get_settings(), "vllm", None), "command", None)
+        if command is None:
+            return None
+        host = getattr(command, "host", None)
+        port = getattr(command, "port", None)
+        if not isinstance(port, str):
+            return None
+        host = host.strip() if isinstance(host, str) and host.strip() else "127.0.0.1"
+        port = port.strip()
+        if not port.isdigit():
+            return None
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        return f"http://{host}:{port}/metrics"
+
+    def _prepare_observation_for_trial(self, *, new_service: bool = True) -> None:
+        manager = self._ensure_observation()
+        if manager is None:
+            return
+        manager.round_index = self.observability_round_index
+        try:
+            manager.prepare_trial(self.current_case_id or "trial", new_service=new_service)
+            if new_service:
+                apply_environment = getattr(self.simulator, "set_observation_environment", None)
+                if callable(apply_environment):
+                    apply_environment(manager.service_environment())
+        except (OSError, TypeError, ValueError) as error:
+            self._observation_disabled = True
+            self._observation = None
+            logger.warning("[observability] failed to prepare benchmark metrics: {}", error)
+
+    @contextmanager
+    def _observe_benchmark(self):
+        manager = self._observation
+        session = None
+        if manager is not None:
+            manager.set_remote_targets(self._remote_observation_targets())
+            session = manager.begin_bench(
+                metrics_url=self._metrics_url() or "",
+                phase=self.current_phase.value,
+                command=getattr(self.benchmark, "command", None),
+            )
+        error = None
+        try:
+            yield
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            if session is not None and manager is not None:
+                process = getattr(self.benchmark, "process", None)
+                return_code = process.poll() if process is not None else None
+                if error is not None:
+                    status = "failed"
+                elif return_code is None:
+                    status = "unknown"
+                else:
+                    status = "completed" if return_code == 0 else "failed"
+                manager.finish_bench(session, return_code=return_code, status=status)
+
+    def _run_benchmark_pass(self, monitor_service: bool = True, sleep_before_monitor: float = 1.0) -> None:
+        with self._observe_benchmark():
+            self.benchmark.run(tuple(self.simulate_run_info))
+            if sleep_before_monitor > 0:
+                time.sleep(sleep_before_monitor)
+            self.monitoring_status(monitor_service=monitor_service)
 
     def _create_check_context(self, elapsed: float) -> HealthCheckContext:
         """Create check context"""
@@ -861,6 +988,7 @@ class Scheduler:
         last_error: Exception | None = None
         for attempt in range(self.retry_number):
             try:
+                self._prepare_observation_for_trial()
                 self.run_simulate(params, params_field)
                 # Deployment can resolve topology/endpoints and create the PD
                 # Proxy control token. Refresh before collecting benchmark data.
@@ -869,10 +997,7 @@ class Scheduler:
                 self._check_workflow_time()
                 logger.debug("starting benchmark subprocess")
                 self._reset_early_exit_window()
-                self.benchmark.run(tuple(self.simulate_run_info))
-                logger.debug("benchmark subprocess started")
-                time.sleep(1)
-                self.monitoring_status()
+                self._run_benchmark_pass()
                 return
             except EarlyExitTriggered as e:
                 logger.warning(f"Early exit in run_target_server: {e}")
@@ -1075,8 +1200,7 @@ class Scheduler:
         self.benchmark.update_command()
         if isinstance(self.benchmark, SupportsPrepare):
             self.benchmark.prepare()
-        self.benchmark.run(tuple(self.simulate_run_info))
-        self.monitoring_status(monitor_service=monitor_service)
+        self._run_benchmark_pass(monitor_service=monitor_service, sleep_before_monitor=0.0)
         time.sleep(1)
         performance_index = self._attach_metrics_window_reference(self.benchmark.get_performance_index())
         self.performance_index = self._merge_report_only_early_exit(performance_index)
@@ -1110,8 +1234,7 @@ class Scheduler:
                 self.benchmark_run_count,
                 "measured" if is_final_pass else "warmup",
             )
-            self.benchmark.run(tuple(self.simulate_run_info))
-            self.monitoring_status(monitor_service=monitor_service)
+            self._run_benchmark_pass(monitor_service=monitor_service, sleep_before_monitor=0.0)
             time.sleep(1)
             if is_final_pass:
                 performance_index = self._attach_metrics_window_reference(self.benchmark.get_performance_index())
@@ -1396,8 +1519,7 @@ class Scheduler:
                         if isinstance(self.benchmark, SupportsPrepare):
                             self.benchmark.prepare()
                         logger.info("concurrency sweep level {}/{} concurrency={}", index + 1, len(levels), level)
-                        self.benchmark.run(tuple(self.simulate_run_info))
-                        self.monitoring_status(monitor_service=monitor_service)
+                        self._run_benchmark_pass(monitor_service=monitor_service)
                         time.sleep(1)
                     if self.benchmark_run_count > 1:
                         self._apply_repeated_benchmark_runs(monitor_service=monitor_service)
@@ -1485,6 +1607,7 @@ class Scheduler:
             self.del_log = True
             self.performance_index = PerformanceIndex(case_id=self.current_case_id)
             self.early_exit_info = None
+            self._prepare_observation_for_trial(new_service=False)
             self._configure_early_exit_controller(fine_tune=True)
             try:
                 self._assert_service_reusable()
@@ -1503,9 +1626,7 @@ class Scheduler:
                 else:
                     self.current_phase = EarlyExitPhase.EVALUATION
                 self._reset_early_exit_window()
-                self.benchmark.run(tuple(self.simulate_run_info))
-                time.sleep(1)
-                self.monitoring_status(monitor_service=monitor_service)
+                self._run_benchmark_pass(monitor_service=monitor_service)
                 time.sleep(1)
                 if self.benchmark_run_count > 1:
                     self._apply_repeated_benchmark_runs(monitor_service=monitor_service)
@@ -1565,6 +1686,7 @@ class Scheduler:
             self.del_log = True
             self.performance_index = PerformanceIndex(case_id=self.current_case_id)
             self.early_exit_info = None
+            self._prepare_observation_for_trial(new_service=False)
             self._configure_early_exit_controller()
             try:
                 # Stop any lingering benchmark process, then re-run it against the live simulator.
@@ -1585,11 +1707,8 @@ class Scheduler:
                 else:
                     self.current_phase = EarlyExitPhase.EVALUATION
                 self._reset_early_exit_window()
-                self.benchmark.run(tuple(self.simulate_run_info))
                 self._log_evaluation_paths()
-                time.sleep(1)
-                # monitoring_status runs health-check hooks on both the live simulator and benchmark.
-                self.monitoring_status(monitor_service=monitor_service)
+                self._run_benchmark_pass(monitor_service=monitor_service)
                 time.sleep(1)
                 if with_request_rate:
                     performance_index = self._attach_metrics_window_reference(self.benchmark.get_performance_index())

@@ -64,11 +64,20 @@ benchmark 执行、候选校验、失败分类、进程清理全部由 optix 完
    - **两者都无**（平台工具列表里既没有受跟踪的后台任务 API，也没有
      cron/提醒类定时唤醒）：**禁止释放控制权**——此时结束回复等于没人再收
      trial 结果（一次性 headless 会话如 `opencode run` 就是这种情况，回复结束
-     进程即退出）。用 `setsid` 启动后在当前回复内阻塞等待：
-     按平台允许的有界等待方式检查——本轮控制进程或受跟踪任务是否存活、`progress.round-N.json`
-     的 `status`/`stage` 是否推进——循环直到本轮 `completed/round_done` 或
-     **optix 进程消失**（未 round_done 而进程不在 = 异常退出，立即按第 3 条
-     诊断，不等停滞阈值）。
+     进程即退出）。**用 `setsid` 启动后，在当前回复内进入有界的主动监控循环**：
+     循环持续到本轮 `completed/round_done` 或控制进程消失（未 round_done 而进程
+     不在 = 异常退出，立即按第 3 条诊断，不等停滞阈值）。循环内不得只睡眠或只
+     输出而不作为，须按当前环境映射执行以下探针：
+     - **进程探针**：本轮预期的管理进程与工作进程是否齐全、是否发生重启或错位；
+     - **进度探针**：`progress.round-N.json` 的阶段或计数是否推进，须与进程集合
+       完整性/是否重启、就绪信号、关键日志特征综合判断；
+     - **就绪与错误探针**：服务就绪信号是否上升，关键日志是否出现失败、终止或
+       资源不足等致命特征。
+     进程集合完整且进度或就绪在推进时允许继续等待；“正常但慢”须有正向证据支撑，
+     日志看似编译或初始化不能单独作为免罪理由。出现进程缺失或重启、就绪长期不
+     上升、日志命中致命特征等结构性异常时，立即判为异常并转入第 3 条诊断与
+     失败恢复，不得睡到全局超时。循环间隔与观察窗口取足够的有界值，超过窗口
+     仍无任何正向推进即转入诊断。
 3. **事件响应（三个分支通用）**：
    - **收到 trial 完成事件 / 巡检发现 completed 计数变化 → 立即汇报该 trial**
      （模板见 `./agent.md` C3）；
@@ -83,9 +92,10 @@ benchmark 执行、候选校验、失败分类、进程清理全部由 optix 完
         诊断（`./agent.md` C4 模板）；
    - 疑似卡住 → 先查 optix 进程是否存活：进程不在且本轮未 `round_done` =
      异常退出，立即诊断；进程在但无进展才适用停滞判据（见第 4 条）。
-4. **监控细节**：以 `progress.round-N.json` 的 `status`/`stage` 为准（optix 写入，
-   本流程不改写）；不要依赖 benchmark 的 tqdm 输出（stderr/缓冲不可靠），
-   需要更细粒度时读服务日志的 `Running: N reqs` /
+4. **监控细节**：以 `progress.round-N.json` 的 `status`/`stage` 为主指标之一，
+   并结合进程集合的完整性与重启情况、服务就绪信号、关键日志的致命特征综合判断
+   （optix 写入 progress，本流程不改写）；不要依赖 benchmark 的 tqdm 输出
+   （stderr/缓冲不可靠），需要更细粒度时读服务日志的 `Running: N reqs` /
    `Engine 000: Avg generation throughput` 行。
    本阶段在 subagent 中执行时，trial 级实时汇报简化为轮次完成后向主 agent
    返回汇总，由主 agent 向用户汇报：
@@ -100,16 +110,22 @@ benchmark 执行、候选校验、失败分类、进程清理全部由 optix 完
      明显长于普通候选，监控时按此预期，不得误判卡死；
    - `running/trial_completed`：一个 trial 完成；
    - `completed/round_done`：本轮全部完成。
-   **停滞判据**：进程存活的前提下，连续 30 分钟无任何阶段/状态变化才告警
-   疑似卡死（进程已消失是异常退出，不适用本条）。
-5. **轮次时序（实测结论）**：optix 在 round-N 执行完时立即查找
+   **停滞判据**：进程存活的前提下，连续一个有界的观察窗口内所有正向信号
+   （进度推进、就绪上升、进程集合稳定）均无变化，才告警疑似卡死；一旦出现
+   结构性异常证据（预期进程缺失或重启、就绪不升），不受该窗口限制，立即处置。
+   进程已消失属异常退出，不适用本条。
+5. **观测产物核对**：每个 bench 结束后，optix 在 `observability/round-N/<case_id>/bench-*/` 下生成 metrics 数据。
+   确认 `manifest.json` 的 `window.start_ns < window.end_ns`，并按[metrics 指标证据读取](./data-analysis.md#metrics-指标证据读取强制)
+   生成或复用 `observability/tools/extract_metrics.py` 完成提取。**核对失败即本轮分析未完成**：
+   存在 metrics 数据但缺少提取脚本或提取结果时，不得生成 `candidates.round-N+1.json`，不得进入下一轮。
+6. **轮次时序（实测结论）**：optix 在 round-N 执行完时立即查找
    `candidates.round-N+1.json`，文件不存在即退出（日志
    "Candidate file not found ... Stopping at round N"），不等分析侧生成下一轮
    候选。因此**逐轮重新拉起一次 `msmodeling optix` 是正常用法**，不是异常；
    此时若整体覆盖未达标（默认 min_rounds=4 下逐轮形态的前几轮必然如此），
    进程以退出码 3 结束（见第 3 条判定整轮结果），本轮 trial 仍有效。
    每轮启动前确保本轮 candidates 文件和 context.json 已就位，之前的成功轮已归档 context。上一进程退出前不更新 context、不预生成下一轮候选。若旧轮没有成功 trial，按 `./agent.md`「同轮失败与重试计数」修复重试或暂停；不得直接推进新轮。
-6. **清理分工**：trial 结束后的 serve 进程停止、显存释放等清理由 optix 负责；
+7. **清理分工**：trial 结束后的 serve 进程停止、显存释放等清理由 optix 负责；
    本流程不执行任何手工清理命令。agent 模式无 `unset_env.sh` 义务
    （未跑 apply_launch_config）；若 shell 里手动 export 过临时变量，整轮结束自行清理。
 

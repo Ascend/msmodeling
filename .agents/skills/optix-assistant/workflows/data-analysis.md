@@ -23,7 +23,10 @@ Layer 2 升级规则见 `./agent.md`「失败恢复」。
 4. `dimension_index.json`（`check_dimensions.py --init-index` 生成，每轮更新）——
    哪些搜索维度已测、测了几轮、哪些从未移动；**没有它就无法判断"是否收敛"**。
 5. `context.source.config_toml` 指向的配置文件——参数定义、固定配置与实际命令。
-6. 按目标路由读取的方法卡——推荐起点、组合条件与回退动作。
+6. `observability/round-(N-1)/*/bench-*/` 路径表示存在 vllm metrics 指标数据，此时必须调用解析脚本
+   `observability/tools/extract_metrics.py` 提取目标数据查看，通过 metrics 指标发现瓶颈异常。
+   **禁止直接读取原始 `.prom` 文件**。
+7. 按目标路由读取的方法卡——推荐起点、组合条件与回退动作。
 
 > 读入预算（S5）：全量读 20 轮 candidates/results 在实测 run 中占用了大量上下文
 > 却只重复看到同几个配置。历史趋势交给 `summary.md` 与 `metrics_gate.py` 的统计输出，
@@ -38,7 +41,7 @@ Layer 2 升级规则见 `./agent.md`「失败恢复」。
 
 | 作用域 | 必填字段 | 内容 |
 |---|---|---|
-| `directions[]` | `evidence_analysis` | 读取的证据及发现，包括来源、具体指标、失败或约束事实；区分已验证事实与未验证假设。**首句必须先给出 `metrics_gate.py breakdown --run-dir <run>` 的结论**（S1）：延迟项占比、`ρ(fitness, 吞吐)`、以及 `OK/WEAK/DEGRADED`。判 `DEGRADED` 时写「本轮 fitness 只反映吞吐」，并在 directions 中声明「各配置组间延迟差异不可判」。 |
+| `directions[]` | `evidence_analysis` | 读取的证据及发现，包括来源、具体指标、失败或约束事实；区分已验证事实与未验证假设。**首句必须先给出门禁检查命令行 `metrics_gate.py breakdown --run-dir <run>` 的结论**（S1）：延迟项占比、`ρ(fitness, 吞吐)`、以及 `OK/WEAK/DEGRADED`。判 `DEGRADED` 时写「本轮 fitness 只反映吞吐」，并在 directions 中声明「各配置组间延迟差异不可判」。**metrics 提取是前置阻塞门**：存在 metrics 数据时，须先按「metrics 指标证据读取（强制）」完成提取并在本字段引用提取结果；未通过阻塞门不得填写本字段。本轮无 metrics 数据时，写明「无 metrics 数据，跳过提取」。 |
 | `directions[]` | `refs_analysis` | 读取的知识点（goals 路由、relationships 组合校验、方法卡的前提与边界），以及证据如何匹配知识、为何选择或排除方向；经验建议冲突时记录裁决依据。 |
 | `directions[]` | `candidates_analysis` | `search_space` 新增、修改、删除项的名称、前后定义及依据；候选取值、默认继承项、校验与回退动作。空间未变更时明确写明。 |
 | 顶层 | `routing_review.hypothesis` | 本轮瓶颈假设，一句话陈述；延续上一轮假设时须写明延续关系。 |
@@ -48,6 +51,27 @@ Layer 2 升级规则见 `./agent.md`「失败恢复」。
 `directions[]` 的三个字段均为**非空字符串**，正文可用简短段落或 Markdown，不要求
 固定标题、表格或子模板。只记录与该方向有关的分析；`evidence_refs` 继续保留真实
 来源的文件路径，分析文字中也应说明来源。完整 JSON 示例见「候选格式」。
+
+### metrics 指标证据读取（强制）
+
+存在 `observability/round-(N-1)/<case_id>/bench-*/metrics_data/<target>/raw_prom` 且 `manifest.json` 的
+`window.start_ns < window.end_ns` 时，本轮必须读取 metrics 数据。首次按
+`../knowledge/service-observability/metrics-target-extract/SKILL.md` 生成
+`observability/tools/extract_metrics.py`，后续直接复用。
+
+**阻塞门**：有 metrics 数据但未生成提取脚本、未产出提取结果，或未在 `evidence_analysis`
+引用提取结果时，本轮分析未完成，不得生成候选。无 metrics 数据时跳过提取，并在
+`evidence_analysis` 写明「无 metrics 数据，跳过提取」。
+
+metrics 指标读取及脚本生成原则如下：
+- 脚本实现原则为**机械提取数据指标，不包含任何语义推导**，通过调用脚本得到目标数据后，再做阅读进行语义推导、瓶颈判定等行为；
+- 每个 bench 的观测窗口以 `observability/round-(N-1)/<case_id>/bench-*/manifest.json` 为准；
+- 根据 `manifest.json` 的 `window` 确认准确的 S/E 时间范围；
+- 先用 `--family-list` 确定窗口内指标 family；
+- 再选择本轮目标 family、kind 和标签，输出到该 bench 目录的 JSONL；
+- 分位数不在 metrics 指标作用范围内，分位数以 bench 结果`results.round-(N-1).json` 为准；
+- 目标指标的默认分段无法构成明显的证据趋势时，需要重新调用脚本扩大分段数，重新生成查询目标指标；
+- **禁止直接读取原始 `.prom` 文件**，不得用文件数量或修改时间推断窗口。
 
 ### 判定门：什么算「提升」（S3，强制）
 
@@ -102,10 +126,10 @@ metrics_gate.py compare --run-dir <run> --metric generate_speed --arm a=<子串>
    未验证假设和用户明确约束，未验证假设不能当作结论。
 3. 选择基线：优先选择硬约束达标且目标值最优的候选；没有达标配置时选择违约程度
    最低或最近成功的配置，并明确原因。
-4. **诊断先行**，基于父轮次现象（summary/results）判定瓶颈场景；现象不足以判定时，
-   先经 `../knowledge/modeling-diagnosis/`（症状模式 D1-D9 + 规程 P1-P3）补充
-   证据再进路由；首轮没有可诊断数据时明确记录“瓶颈未知”，进入目标路由的无基线分支，
-   校验批次和容量并建立基线后再诊断，不凭空指定瓶颈。
+4. **诊断先行**，基于父轮次现象（summary/results）判定瓶颈场景，主要从以下方面进行判断：
+  - 存在 metrics 数据时，先通过阻塞门并基于提取结果定位瓶颈，规则见[metrics 指标证据读取](#metrics-指标证据读取强制)；未通过不得继续诊断；
+  - 结合父轮次 bench 表现与提取的 metrics 指标，定位 `../knowledge/modeling-diagnosis/symptom-patterns.md` 下的瓶颈异常；
+  - 现象不足以判定时，先经 `../knowledge/modeling-diagnosis/`（症状模式 D1-D9 + 规程 P1-P3）补充证据再进路由；首轮没有可诊断数据时明确记录“瓶颈未知”，进入目标路由的无基线分支，校验批次和容量并建立基线后再诊断，不凭空指定瓶颈。
 5. 基于瓶颈和目标值，阅读 `../knowledge/modeling-knowledge` 下知识卡，知识卡筛选
    根据目标值不同按需加载，详细流程参见 `../knowledge/modeling-knowledge/SKILL.md`。
 6. 按「每轮搜索空间」建立或更新 `context.search_space`；整理证据发现、知识分析和变更操作，归入三个分析字段。

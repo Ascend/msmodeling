@@ -14,7 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-from msremote import SshRemote
+from .ssh_remote_compat import SshRemote
 from .shell_template_tools import render_template, shell_quote
 from .model_tools import detect_is_moe
 

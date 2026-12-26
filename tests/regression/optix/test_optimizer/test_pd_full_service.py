@@ -844,6 +844,7 @@ def test_real_plugin_consumes_frozen_plans_without_benchmark_parameters(tmp_path
     simulator._is_moe = False
     simulator._prefill_env_vars = simulator._decode_env_vars = {}
     simulator._prefill_run_vars = simulator._decode_run_vars = {}
+    simulator.set_observation_environment({"prometheus_root": "/tmp/optix_observability/run/prometheus"})
     simulator.configure_pd_pipeline(plans, {"prefill": 1, "decode": 2, "prefill_devices": 4, "decode_devices": 8}, {})
     assert len(simulator.config.prefill_groups) == 1 and len(simulator.config.decode_groups) == 2
     simulator.before_run(load_fields())
@@ -854,6 +855,7 @@ def test_real_plugin_consumes_frozen_plans_without_benchmark_parameters(tmp_path
     ]:
         context = simulator._build_context(role, groups[0].nodes[0], 0, [0, 1, 2, 3], 18080, 30100, 29500)
         assert f"--max-num-seqs {expected}" in context["vllm.command"].others
+        assert "PROMETHEUS_MULTIPROC_DIR" in context["vllm.pso"].env_targets
     assert simulator._engine_id_for("D", 0) != simulator._engine_id_for("D", 1)
 
 
@@ -873,6 +875,8 @@ def test_deployment_port_plan_matches_scripts_without_opening_ssh(tmp_path, pd_p
     simulator._is_moe = is_moe
     simulator._prefill_env_vars = simulator._decode_env_vars = {}
     simulator._prefill_run_vars = simulator._decode_run_vars = {}
+    simulator._remote_tmp_dir = "/tmp"
+    simulator._cluster_id = 0
     with (
         patch.object(simulator, "_exec_for_node") as executor,
         patch("vllm_pd_simulator.pd_cluster_simulator.logger.info") as log,
@@ -895,11 +899,15 @@ def test_deployment_port_plan_matches_scripts_without_opening_ssh(tmp_path, pd_p
     for info in workers:
         label = info["label"].split("-T", 1)[0]
         line = next(line for line in lines if line.startswith(f"[{label}] "))
-        tokens = shlex.split((tmp_path / f"{info['label']}.sh").read_text())
+        script_path = tmp_path / f"{info['label']}.sh"
+        script_text = script_path.read_text()
+        tokens = shlex.split(script_text)
         service_port = int(tokens[tokens.index("--port") + 1])
         kv_port = json.loads(tokens[tokens.index("--kv-transfer-config") + 1])["kv_port"]
         tp = int(tokens[tokens.index("--tensor-parallel-size") + 1])
         node = info["_node_config"]
+        assert f"echo $$ > '/tmp/vllm_pd_0/{info['label']}.pid'" in script_text
+        assert "exec vllm serve" in script_text
         assert f"ssh={node.ssh_ip}:{node.ssh_port}" in line
         assert "container=test-container" in line
         assert f"service=0.0.0.0:{service_port} " in line
@@ -1283,6 +1291,8 @@ def test_complete_template_loads_and_generates_pd_launch_scripts(tmp_path, pd_pl
     simulator._is_moe = detect_is_moe(str(model_path))
     simulator._prefill_env_vars = simulator._decode_env_vars = {}
     simulator._prefill_run_vars = simulator._decode_run_vars = {}
+    simulator._remote_tmp_dir = "/tmp"
+    simulator._cluster_id = 0
     simulator.configure_pd_pipeline(plans, {"prefill": 1, "decode": 2, "prefill_devices": 8, "decode_devices": 16}, {})
     with patch.object(simulator, "_get_round_dir", return_value=tmp_path):
         nodes = simulator._generate_all_scripts()
@@ -1381,6 +1391,111 @@ def test_cleanup_failure_is_reported_after_attempting_every_container(pd_plugin)
     ):
         simulator._kill_all_processes()
     assert stop.call_count == 2
+
+
+def test_observation_targets_resolve_container_service_pid(pd_plugin):
+    from vllm_pd_simulator.pd_cluster_simulator import PdClusterSimulator
+
+    simulator = PdClusterSimulator.__new__(PdClusterSimulator)
+    simulator._remote_tmp_dir = "/tmp"
+    simulator._cluster_id = 0
+    simulator._ssh_cmd_timeout = 30
+    node = SimpleNamespace(
+        bind_ip="192.0.2.10",
+        ssh_ip="192.0.2.11",
+        ssh_port=22,
+        docker_container_id="cqs-vllm",
+    )
+    simulator._node_infos = [
+        {
+            "label": "P-I0-R0",
+            "port": 18080,
+            "bind_ip": "192.0.2.10",
+            "_node_config": node,
+            "pid": 4321,
+            "service_pid": None,
+        }
+    ]
+    executor = MagicMock()
+    executor.run.return_value = SimpleNamespace(returncode=0, failed=False, stdout="8765\n", stderr="")
+    with patch.object(simulator, "_exec_for_node", return_value=executor):
+        targets = simulator.observation_targets()
+        cached_targets = simulator.observation_targets()
+    assert len(targets) == 1
+    assert targets[0].service_pid == 8765
+    assert cached_targets[0].service_pid == 8765
+    assert targets[0].metrics_url == "http://192.0.2.10:18080/metrics"
+    executor.run.assert_called_once_with(
+        "cat /tmp/vllm_pd_0/P-I0-R0.pid",
+        hide=True,
+        warn=True,
+        timeout=30,
+    )
+
+
+def test_observation_targets_ignore_unreadable_service_pid(pd_plugin):
+    from vllm_pd_simulator.pd_cluster_simulator import PdClusterSimulator
+
+    simulator = PdClusterSimulator.__new__(PdClusterSimulator)
+    simulator._remote_tmp_dir = "/tmp"
+    simulator._cluster_id = 0
+    simulator._ssh_cmd_timeout = 30
+    node = SimpleNamespace(bind_ip="192.0.2.10", ssh_ip="192.0.2.11")
+    simulator._node_infos = [
+        {
+            "label": "P-I0-R0",
+            "port": 18080,
+            "bind_ip": "192.0.2.10",
+            "_node_config": node,
+            "pid": 4321,
+            "service_pid": None,
+        }
+    ]
+    executor = MagicMock()
+    executor.run.side_effect = RuntimeError("ssh unavailable")
+    with patch.object(simulator, "_exec_for_node", return_value=executor):
+        targets = simulator.observation_targets()
+    assert len(targets) == 1
+    assert targets[0].service_pid is None
+
+
+def test_observation_prometheus_dirs_cleaned_only_for_stopped_containers(pd_plugin):
+    from vllm_pd_simulator.pd_cluster_simulator import PdClusterSimulator
+
+    simulator = PdClusterSimulator.__new__(PdClusterSimulator)
+    simulator._executors = {}
+    simulator._ssh_cmd_timeout = 30
+    p_node = SimpleNamespace(ssh_ip="192.0.2.10", ssh_port=22)
+    d_node = SimpleNamespace(ssh_ip="192.0.2.11", ssh_port=22)
+    p_executor = MagicMock()
+    d_executor = MagicMock()
+    simulator._observation_prometheus_paths = [
+        (p_node, "/tmp/optix_observability/run/prometheus/P-I0-R0"),
+        (d_node, "/tmp/optix_observability/run/prometheus/D-I0-R0"),
+    ]
+    with (
+        patch.object(simulator, "_all_nodes", return_value=[p_node, d_node]),
+        patch.object(simulator, "_container_key", side_effect=lambda node: node.ssh_ip),
+        patch.object(
+            simulator,
+            "_stop_node",
+            side_effect=[
+                SimpleNamespace(stdout="stopped", failed=False, returncode=0),
+                SimpleNamespace(stdout="still alive", failed=True, returncode=1),
+            ],
+        ),
+        patch.object(
+            simulator,
+            "_exec_for_node",
+            side_effect=lambda node: p_executor if node is p_node else d_executor,
+        ),
+        pytest.raises(RuntimeError, match="still alive"),
+    ):
+        simulator._kill_all_processes(cleanup_observation=True)
+    p_commands = [call.args[0] for call in p_executor.run.call_args_list]
+    assert any(command.startswith("rm -rf -- ") and "prometheus/P-I0-R0" in command for command in p_commands)
+    d_executor.run.assert_not_called()
+    assert simulator._observation_prometheus_paths == [(d_node, "/tmp/optix_observability/run/prometheus/D-I0-R0")]
 
 
 @pytest.mark.parametrize("full_service", [None, {}, {"enabled": False, "target_field": load_fields()}])
@@ -1673,3 +1788,20 @@ def test_imported_parameters_reach_real_full_service_refinement(tmp_path, pd_plu
     assert summary["full_service"]["slo_met"]
     assert summary["full_service"]["fine_tune_mode"] == fine_tune_mode
     assert summary["search_results_import"]["run_id"] == "saved"
+
+
+def test_pd_observation_environment_is_rendered_per_instance(pd_plugin):
+    from vllm_pd_simulator.pd_cluster_simulator import PdClusterSimulator
+
+    simulator = PdClusterSimulator.__new__(PdClusterSimulator)
+    simulator.set_observation_environment({"prometheus_root": "/tmp/optix_observability/run/prometheus"})
+    node = SimpleNamespace(bind_ip="192.0.2.10", ssh_ip="192.0.2.11", service_port=18080)
+    rendered = simulator._observation_env_targets("P", node, 2, 1)
+    assert (
+        "export PROMETHEUS_MULTIPROC_DIR='/tmp/optix_observability/run/prometheus/P-I1-R2-192.0.2.10-18080'"
+    ) in rendered
+    assert 'rm -rf "$PROMETHEUS_MULTIPROC_DIR"' in rendered
+    assert 'mkdir -p "$PROMETHEUS_MULTIPROC_DIR"' in rendered
+    assert simulator._observation_prometheus_paths == [
+        (node, "/tmp/optix_observability/run/prometheus/P-I1-R2-192.0.2.10-18080")
+    ]

@@ -57,6 +57,12 @@ class BenchmarkInterface(CustomProcess, BaseDataField, ABC):
         return ""
 
     @property
+    def metrics_url(self) -> str | None:
+        """Return the benchmark service Prometheus endpoint, if known."""
+
+        return None
+
+    @property
     def dataset_path(self) -> str:
         """
         Get the current dataset being used

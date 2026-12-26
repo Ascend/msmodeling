@@ -1296,6 +1296,7 @@ class TestPdRestartNodeCleanup(unittest.TestCase):
         info = {
             "label": "P-I0-R0-T2-D1-EP2_10.0.0.1_22_none",
             "pid": 123,
+            "service_pid": 456,
             "conn": None,
             "port": 18080,
             "_node_config": node,
@@ -1336,6 +1337,7 @@ class TestPdRestartNodeCleanup(unittest.TestCase):
         mock_build.assert_called_once()
         mock_calc.assert_called_once()
         self.assertEqual(new_pid, 999)
+        self.assertIsNone(info["service_pid"])
 
     def test_cleanup_node_raises_when_stop_fails(self):
         obj = _make_pd()

@@ -53,6 +53,10 @@ class AgentOptimizer:
             self.run_dir = Path(agent_config.run_dir)
         else:
             self.run_dir = Path.cwd() / ".agent_optimizer" / "runs" / agent_config.run_id
+        scheduler = getattr(self.pso, "scheduler", None)
+        if scheduler is not None:
+            scheduler.observability_root = self.run_dir / "observability"
+            scheduler.observability_round_index = 0
 
     @property
     def _max_rounds(self) -> int:
@@ -482,6 +486,7 @@ class AgentOptimizer:
                     )
                     break
 
+                self.pso.scheduler.observability_round_index = round_index
                 strategy = AgentCandidateStrategy(
                     run_dir=self.run_dir,
                     round_index=round_index,

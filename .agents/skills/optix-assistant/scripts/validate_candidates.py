@@ -100,6 +100,48 @@ def check_ref(text: str, run_dir: Path) -> list[str]:
     return errs
 
 
+def check_metrics_evidence(run_dir: Path, round_no: int, data: dict) -> list[str]:
+    """Metrics evidence gate: candidates.round-N analyzes parent round-(N-1) metrics,
+    which must be extracted and referenced when present.
+    """
+    active: list[Path] = []
+    round_dir = run_dir / "observability" / f"round-{round_no - 1}"
+    for prom in round_dir.rglob("raw_prom"):
+        if prom.parent.name != "metrics_data" and prom.parent.parent.name != "metrics_data":
+            continue
+        if not (prom.is_dir() and any(prom.glob("*.prom"))):
+            continue
+        manifest_path = prom.parent / "manifest.json"
+        if not manifest_path.is_file():
+            manifest_path = prom.parent.parent / "manifest.json"
+        try:
+            window = json.loads(manifest_path.read_text(encoding="utf-8"))["window"]
+            valid = int(window["start_ns"]) < int(window["end_ns"])
+        except (OSError, ValueError, KeyError, TypeError):
+            valid = False
+        if valid and manifest_path.parent not in active:
+            active.append(manifest_path.parent)
+    if not active:
+        return []
+    errors: list[str] = []
+    if not (run_dir / "observability" / "tools" / "extract_metrics.py").is_file():
+        errors.append("缺少提取脚本 observability/tools/extract_metrics.py")
+    jsonls = [p for bench in active for p in bench.rglob("*.jsonl")]
+    if not jsonls:
+        errors.append("bench 目录下没有提取结果 JSONL")
+    else:
+        refs = [
+            str(ref)
+            for item in data.get("directions") or []
+            if isinstance(item, dict)
+            for ref in item.get("evidence_refs") or []
+        ]
+        rels = [p.relative_to(run_dir).as_posix() for p in jsonls]
+        if not any(rel in ref for rel in rels for ref in refs):
+            errors.append(f"directions[].evidence_refs 未引用任何提取结果 JSONL（如 {rels[0]}）")
+    return errors
+
+
 def _check_layer_mapping() -> list[str]:
     """核对层名映射与 method-index.md 分层标题、methods/ 目录的一致性。"""
     errs: list[str] = []
@@ -621,6 +663,20 @@ def main() -> int:
     violations: list[tuple[str, str, list[str]]] = []
     if not isinstance(data, dict):
         print(f"✗ validate_candidates: 顶层必须是 JSON 对象（{cf}）", file=sys.stderr)
+        return 1
+
+    metrics_errors = check_metrics_evidence(run_dir, args.round, data)
+    if metrics_errors:
+        line = "!" * 76
+        print(f"\n{line}\n!! validate_candidates 拒绝：METRICS 证据阻塞门未通过", file=sys.stderr)
+        print(f"!! 父轮次存在 metrics 数据（observability/round-{args.round - 1}/），提取未完成：", file=sys.stderr)
+        for error in metrics_errors:
+            print(f"!!   - {error}", file=sys.stderr)
+        print(
+            "!! 要求：① observability/tools/extract_metrics.py 存在；② bench 目录下有提取 JSONL；③ directions[].evidence_refs 引用该 JSONL。补齐后重跑本校验。",
+            file=sys.stderr,
+        )
+        print(f"{line}\n", file=sys.stderr)
         return 1
 
     directions = data.get("directions")

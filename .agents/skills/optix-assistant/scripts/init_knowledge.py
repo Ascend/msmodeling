@@ -30,7 +30,7 @@ from pathlib import Path
 
 SUBMODULE_NAME = "optix-assistant-knowledge"
 SUBMODULE_PATH = Path(".agents/skills/optix-assistant/knowledge")
-KNOWLEDGE_DIRS = ("case-knowledge", "modeling-diagnosis", "modeling-knowledge")
+KNOWLEDGE_DIRS = ("case-knowledge", "modeling-diagnosis", "modeling-knowledge", "service-observability")
 EXCLUDED_DIRS = ("design", "RFC")
 MINIMUM_GIT_VERSION = (2, 26)
 RMTREE_SUPPORTS_ONEXC = sys.version_info >= (3, 12)

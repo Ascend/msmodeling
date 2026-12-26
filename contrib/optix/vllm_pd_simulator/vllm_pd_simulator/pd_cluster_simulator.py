@@ -36,6 +36,7 @@ from invoke.exceptions import CommandTimedOut
 from loguru import logger
 
 from optix.optimizer.interfaces.simulator import SimulatorInterface
+from optix.optimizer.observability import RemoteTarget
 from optix.optimizer.utils import close_file_fp, remove_file
 from optix.config.constant import ProcessState, Stage
 from optix.config.config import get_settings, OptimizerConfigField, range_to_enum
@@ -225,6 +226,7 @@ class PdClusterSimulator(SimulatorInterface):
         self._session_timestamp: Optional[str] = None  # Deprecated, kept only for compatibility with existing mocks
         self._round_tmp_dir: Optional[Path] = None  # Cache for this round's temp dir (tempfile, deleted after use)
         self._node_infos: Optional[list] = None
+        self._observation_prometheus_paths: List[Tuple[Any, str]] = []
 
         self._process_stage = ProcessState(stage=Stage.stop)
         self.command = None
@@ -837,6 +839,92 @@ class PdClusterSimulator(SimulatorInterface):
             )
         return self._executors[key]
 
+    def set_observation_environment(self, environment: dict[str, str]) -> None:
+        """Store Prometheus settings used when generating P/D startup scripts."""
+        self._observation_environment = dict(environment or {})
+
+    def _observation_env_targets(self, role: str, node, dp_rank: int, group_idx: int) -> str:
+        environment = getattr(self, "_observation_environment", {}) or {}
+        root = environment.get("prometheus_root")
+        if not root:
+            return ""
+        identity = f"{role}-I{group_idx}-R{dp_rank}-{node.bind_ip or node.ssh_ip}-{node.service_port}"
+        prometheus_dir = f"{root}/{identity}"
+        paths = getattr(self, "_observation_prometheus_paths", None)
+        if paths is None:
+            paths = []
+            self._observation_prometheus_paths = paths
+        if all(existing_path != prometheus_dir for _, existing_path in paths):
+            paths.append((node, prometheus_dir))
+        return "\n".join(
+            [
+                f"export PROMETHEUS_MULTIPROC_DIR={shell_quote(prometheus_dir)}",
+                'rm -rf "$PROMETHEUS_MULTIPROC_DIR"',
+                'mkdir -p "$PROMETHEUS_MULTIPROC_DIR"',
+            ]
+        )
+
+    def _service_pid_file(self, label: str) -> str:
+        return f"{self._remote_dir}/{label}.pid"
+
+    def _resolve_service_pid(self, info: dict) -> Optional[int]:
+        cached = info.get("service_pid")
+        if isinstance(cached, int) and cached > 0:
+            return cached
+        node = info.get("_node_config")
+        label = str(info.get("label", ""))
+        if node is None or not label:
+            return None
+        pid_file = self._service_pid_file(label)
+        try:
+            result = self._exec_for_node(node).run(
+                f"cat {shlex.quote(pid_file)}",
+                hide=True,
+                warn=True,
+                timeout=self._ssh_cmd_timeout,
+            )
+        except Exception as error:
+            logger.warning(f"[{label}] failed to read service pid file {pid_file}: {error}")
+            return None
+        if getattr(result, "failed", False) or getattr(result, "returncode", 0) != 0:
+            logger.warning(f"[{label}] failed to read service pid file {pid_file}")
+            return None
+        output = str(getattr(result, "stdout", "") or "").strip()
+        try:
+            pid = int(output)
+        except ValueError:
+            pid = 0
+        if pid <= 0:
+            logger.warning(f"[{label}] invalid service pid file {pid_file}: {output!r}")
+            return None
+        info["service_pid"] = pid
+        return pid
+
+    def observation_targets(self) -> list[RemoteTarget]:
+        """Return one capture target for every running P/D instance, excluding the proxy."""
+        targets = []
+        for info in self._node_infos or []:
+            label = str(info.get("label", ""))
+            if not label.startswith(("P-", "D-")):
+                continue
+            node = info.get("_node_config")
+            port = info.get("port")
+            if node is None or not port:
+                continue
+            host = info.get("bind_ip") or getattr(node, "bind_ip", None) or getattr(node, "ssh_ip", None)
+            if not host:
+                continue
+            targets.append(
+                RemoteTarget(
+                    label=label,
+                    role="prefill" if label.startswith("P-") else "decode",
+                    metrics_url=f"http://{host}:{int(port)}/metrics",
+                    executor=self._exec_for_node(node),
+                    service_pid=self._resolve_service_pid(info),
+                )
+            )
+        return targets
+
     def _conn_for_node(self, node):
         """Get or create the node's SshRemote (cached) and return its Connection."""
         return self._exec_for_node(node).conn
@@ -923,7 +1011,13 @@ class PdClusterSimulator(SimulatorInterface):
         static_env = {k: v for k, v in merged_static.items() if k not in extra_env}
         env_targets = "\n".join(f"export {k}={shell_quote(v)}" for k, v in extra_env.items())
         env_lines = [f"export {k}={shell_quote(v)}" for k, v in static_env.items()]
-        env_targets = "\n".join(env_lines + [env_targets]) if env_targets else "\n".join(env_lines)
+        observation_env = self._observation_env_targets(role, node, dp_rank, group_idx)
+        env_parts = [
+            *env_lines,
+            *([env_targets] if env_targets else []),
+            *([observation_env] if observation_env else []),
+        ]
+        env_targets = "\n".join(env_parts)
 
         extra_run = self._prefill_run_vars if role == "P" else self._decode_run_vars
         run_lines = []
@@ -978,7 +1072,17 @@ class PdClusterSimulator(SimulatorInterface):
         return self._is_moe and dp_size > 1
 
     def _build_run_shell(
-        self, role: str, node, dp_rank: int, gpu_ids: list, port: int, kv_port: int, rpc_port: int, group_idx: int = 0
+        self,
+        role: str,
+        node,
+        dp_rank: int,
+        gpu_ids: list,
+        port: int,
+        kv_port: int,
+        rpc_port: int,
+        group_idx: int = 0,
+        *,
+        label: str,
     ) -> str:
         """Generate the full shell script from a template (the rendered run script)."""
         scripts_dir = self._get_scripts_dir()
@@ -987,6 +1091,7 @@ class PdClusterSimulator(SimulatorInterface):
         template_content = (Path(scripts_dir) / template_name).read_text()
 
         context = self._build_context(role, node, dp_rank, gpu_ids, port, kv_port, rpc_port, group_idx)
+        context["service_pid_file"] = shell_quote(self._service_pid_file(label))
         rendered = render_template(template_content, context)
         rendered = _clean_rendered_shell(rendered)
 
@@ -1142,7 +1247,7 @@ class PdClusterSimulator(SimulatorInterface):
                         ep_size = tp_size * dp_size
                         label = f"{role}-I{group_idx}-R{global_dp_rank}-T{tp_size}-D{dp_size}-EP{ep_size}_{self._exec_suffix(node)}"
                         shell_content = self._build_run_shell(
-                            role, node, dp_rank=global_dp_rank, group_idx=group_idx, **res
+                            role, node, dp_rank=global_dp_rank, group_idx=group_idx, label=label, **res
                         )
                         local_script = round_dir / f"{label}.sh"
                         local_script.write_text(shell_content)
@@ -1151,6 +1256,7 @@ class PdClusterSimulator(SimulatorInterface):
                             {
                                 "label": label,
                                 "pid": None,
+                                "service_pid": None,
                                 "conn": None,
                                 "log_file": None,
                                 "bind_ip": bind_ip,
@@ -1514,7 +1620,7 @@ class PdClusterSimulator(SimulatorInterface):
             role = label[0]
             local_dp_rank = info.get("_local_dp_rank", dp_rank)
             res = self._calc_process_resources(role, node, local_dp_rank)
-            shell_content = self._build_run_shell(role, node, dp_rank=dp_rank, group_idx=group_idx, **res)
+            shell_content = self._build_run_shell(role, node, dp_rank=dp_rank, group_idx=group_idx, label=label, **res)
             new_pid, _ = self._run_remote(node, shell_content, label, log_file=old_log, append=True)
         elif label.startswith("proxy_"):
             p_instances, d_instances = [], []
@@ -1532,6 +1638,7 @@ class PdClusterSimulator(SimulatorInterface):
 
         if new_pid is not None:
             info["pid"] = new_pid
+            info["service_pid"] = None
             # log_file intentionally NOT updated: the relaunch appended to the
             # existing log file (old_log), so the path is unchanged.
             info["conn"] = self._conn_for_node(node) if hasattr(node, 'ssh_ip') else info.get("conn")
@@ -2088,7 +2195,33 @@ class PdClusterSimulator(SimulatorInterface):
             shutil.copytree(log_dir, log_dest)
             logger.info(f"[backup] logs copied to {log_dest}")
 
-    def _kill_all_processes(self):
+    def _cleanup_observation_prometheus_dirs(self, stopped_nodes) -> None:
+        """Remove captured Prometheus dirs after their services have stopped."""
+
+        paths = getattr(self, "_observation_prometheus_paths", [])
+        if not paths:
+            return
+        stopped_keys = {self._container_key(node) for node in stopped_nodes}
+        remaining = []
+        for node, path in paths:
+            if self._container_key(node) not in stopped_keys:
+                remaining.append((node, path))
+                continue
+            try:
+                executor = self._exec_for_node(node)
+                for container_exec in (True, False):
+                    executor.run(
+                        f"rm -rf -- {shlex.quote(path)}",
+                        container_exec=container_exec,
+                        hide=True,
+                        warn=True,
+                        timeout=self._ssh_cmd_timeout,
+                    )
+            except Exception as e:  # noqa: BLE001 - cleanup must stay best effort
+                logger.warning(f"[OPT] failed to clean observation prometheus dir {path}: {e}")
+        self._observation_prometheus_paths = remaining
+
+    def _kill_all_processes(self, *, cleanup_observation: bool = False):
         """Kill all remote vLLM processes via the stop script (without clearing state).
 
         Used by restart() to stop old processes while keeping _node_infos / _executors
@@ -2096,6 +2229,7 @@ class PdClusterSimulator(SimulatorInterface):
         """
         seen: set = set()
         failures = []
+        stopped_nodes = []
         for node in self._all_nodes():
             key = self._container_key(node)
             if key in seen:
@@ -2106,8 +2240,15 @@ class PdClusterSimulator(SimulatorInterface):
                 logger.info(f"[{key}] stop:\n{result.stdout.strip()}")
                 if getattr(result, "failed", False) or getattr(result, "returncode", 0) != 0:
                     failures.append(f"{key}: {result.stdout.strip()[-500:]}")
+                else:
+                    stopped_nodes.append(node)
             except Exception as e:
                 failures.append(f"{key}: {e}")
+        if cleanup_observation:
+            try:
+                self._cleanup_observation_prometheus_dirs(stopped_nodes)
+            except Exception as e:  # noqa: BLE001 - cleanup must not hide stop result
+                logger.warning(f"[OPT] failed to cleanup observation prometheus dirs: {e}")
         if failures:
             raise RuntimeError("PD cleanup failed: " + "; ".join(failures))
 
@@ -2126,7 +2267,7 @@ class PdClusterSimulator(SimulatorInterface):
             remove_file(Path(self.run_log))
         # ---- End of replacement ----
 
-        self._kill_all_processes()
+        self._kill_all_processes(cleanup_observation=True)
 
         for executor in self._executors.values():
             executor.close()
