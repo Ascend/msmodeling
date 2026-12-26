@@ -180,3 +180,66 @@ def test_merge_mx_linear_concatenates_each_projection_weight_scale(quant_format,
     assert interpreter.env[scale_cat].shape == (64, 2)
     assert interpreter.env[merged[0].args[1]].shape == (64, 64)
     assert [output.shape for output in outputs] == [(3, 32), (3, 32)]
+
+
+@pytest.mark.parametrize(("with_layer_norm", "expected_mm_count"), [(False, 1), (True, 2)])
+def test_merge_linear_preserves_layer_norm_barrier(with_layer_norm, expected_mm_count):
+    """Two mm projections sharing x merge unless a layer norm sits between them.
+
+    Scenario: x feeds both mm(x, w1) and mm(x, w2). Without a layer norm the
+    projections merge into one cat+mm+split. When y1 is normalized by
+    tensor_cast.layer_norm before the second projection, merging would move
+    y2's computation ahead of that normalization, so the group must stay split.
+    """
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from tensor_cast.compilation.passes.merge_linear_pass import MergeLinearPass
+
+    def projections(x, w1, w2):
+        y1 = torch.mm(x, w1)
+        if with_layer_norm:
+            y1 = torch.ops.tensor_cast.layer_norm(y1, None, None, 1e-5)
+        return y1, torch.mm(x, w2)
+
+    args = (
+        torch.empty((3, 64), device="meta"),
+        torch.empty((64, 32), device="meta"),
+        torch.empty((64, 32), device="meta"),
+    )
+    gm = make_fx(projections)(*args)
+    MergeLinearPass()(gm)
+    targets = [node.target for node in gm.graph.nodes if node.op == "call_function"]
+    assert targets.count(torch.ops.aten.mm.default) == expected_mm_count
+    if with_layer_norm:
+        assert torch.ops.tensor_cast.layer_norm.default in targets
+
+
+@pytest.mark.parametrize(("with_layer_norm", "expected_mm_count"), [(False, 1), (True, 3)])
+def test_merge_linear_layer_norm_barrier_covers_earlier_members(with_layer_norm, expected_mm_count):
+    """A norm on an earlier member must block merging a later multi-projection group.
+
+    Scenario: three mm projections share x. The layer norm sits on y1's output
+    after y2 and before y3, so the problematic pair is (y1, y3), not an adjacent
+    pair. The barrier must still keep all three projections separate.
+    """
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from tensor_cast.compilation.passes.merge_linear_pass import MergeLinearPass
+
+    def projections(x, w1, w2, w3):
+        y1 = torch.mm(x, w1)
+        y2 = torch.mm(x, w2)
+        if with_layer_norm:
+            y1 = torch.ops.tensor_cast.layer_norm(y1, None, None, 1e-5)
+        return y1, y2, torch.mm(x, w3)
+
+    args = (
+        torch.empty((3, 64), device="meta"),
+        torch.empty((64, 32), device="meta"),
+        torch.empty((64, 32), device="meta"),
+        torch.empty((64, 32), device="meta"),
+    )
+    gm = make_fx(projections)(*args)
+    MergeLinearPass()(gm)
+    targets = [node.target for node in gm.graph.nodes if node.op == "call_function"]
+    assert targets.count(torch.ops.aten.mm.default) == expected_mm_count
+    if with_layer_norm:
+        assert torch.ops.tensor_cast.layer_norm.default in targets

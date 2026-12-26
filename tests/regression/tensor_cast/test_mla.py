@@ -1057,7 +1057,8 @@ def test_indexer_projection_ownership(mlapo, compiled, cache_dtype, monkeypatch)
     assert names.count("tensor_cast.apply_rope_single.default") == 2
     assert names.count("tensor_cast.dsa_indexer.default") == 1
     if compiled:
-        assert names.count("aten.mm.default") == 2
+        # q_b_proj + o_proj + the indexer's own wq_b and head-weight projections.
+        assert names.count("aten.mm.default") == 4
         assert names.count("aten.split_with_sizes.default") >= 1
 
 

@@ -657,7 +657,8 @@ class ParallelRunner:
         # (no actual pipeline parallelism), use the legacy path with full DCP
         # support to preserve upstream DCP functionality.
         pp_all_one = pp_sizes_raw is not None and len(pp_sizes_raw) > 0 and all(pp == 1 for pp in pp_sizes_raw)
-        if (not pp_search_enabled or pp_all_one) and not partition_enabled:
+        pcp_search_enabled = getattr(self.args, "pcp_sizes", None) is not None
+        if (not pp_search_enabled or pp_all_one) and not partition_enabled and not pcp_search_enabled:
             yield from self._get_user_config_legacy(target_devices, base_user_input, base_chrome_trace, is_prefill)
             return
 
@@ -709,6 +710,11 @@ class ParallelRunner:
                     tmp_user_input.num_mtp_tokens = candidate.num_mtp_tokens
             else:
                 tmp_user_input.num_mtp_tokens = candidate.num_mtp_tokens
+            if is_prefill:
+                # Prefill candidates stay on the standard path: the prefill
+                # search slot forces N=0, so an inherited adaptive flag would
+                # construct an AcceptanceProfile with draft_block_size()-1 == -1.
+                tmp_user_input.dspark_adaptive_verification = False
             tmp_user_input.pp_layer_partition = candidate.layer_partition
             tmp_user_input.parallel_search_candidate = candidate
             tmp_user_input.dcp_size = candidate.dcp_size
@@ -717,6 +723,8 @@ class ParallelRunner:
             if base_chrome_trace:
                 name, ext = os.path.splitext(base_chrome_trace)
                 trace_suffix = f"tp{tmp_user_input.tp_size}pp{tmp_user_input.pp_size}dp{tmp_user_input.dp_size}"
+                if pcp_search_enabled:
+                    trace_suffix += f"pcp{candidate.pcp_size}"
                 if candidate.layer_partition is not None:
                     trace_suffix += f"part{'-'.join(str(p) for p in candidate.layer_partition)}"
                 trace_suffix += f"mtp{candidate.num_mtp_tokens}"

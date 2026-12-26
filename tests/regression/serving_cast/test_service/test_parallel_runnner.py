@@ -146,6 +146,73 @@ class TestTaskRunner(unittest.TestCase):
             self.assertEqual(config.ep_size, 4)
             self.assertEqual(config.moe_dp_size, 1)
 
+    def test_explicit_pcp_search_without_pp_search(self):
+        """Explicit pcp_sizes must enter the new search path even without PP search.
+
+        Scenario: 8 devices with tp=1, ep=8, pcp_sizes=[1, 8]. With no PP
+        search or only pp_sizes=[1], the candidate path must still enumerate
+        both PCP sizes (yielding distinct trace filenames and search candidates)
+        instead of falling back to the legacy single-config path.
+        """
+        self.args.num_devices = 8
+        self.args.tp_sizes = [1]
+        self.args.ep_sizes = [8]
+        self.args.moe_dp_sizes = [1]
+        self.args.pcp_sizes = [1, 8]
+        self.args.chrome_trace = "trace.json"
+        runner = ParallelRunner(self.args)
+
+        for pp_sizes in (None, [1]):
+            self.args.pp_sizes = pp_sizes
+            with patch.object(runner, "_resolve_num_hidden_layers", return_value=48):
+                configs = list(runner._get_user_config(is_prefill=True))
+            self.assertEqual({(c.pcp_size, c.dp_size) for c in configs}, {(1, 8), (8, 1)})
+            self.assertEqual({c.parallel_search_candidate.pcp_size for c in configs}, {1, 8})
+            self.assertEqual(
+                {c.chrome_trace for c in configs},
+                {"trace_tp1pp1dp8pcp1mtp0.json", "trace_tp1pp1dp1pcp8mtp0.json"},
+            )
+
+        self.args.pcp_sizes = [8]
+        self.args.pp_sizes = None
+        with patch.object(runner, "_resolve_num_hidden_layers", return_value=48):
+            configs = list(runner._get_user_config(is_prefill=True))
+        self.assertEqual([(c.pcp_size, c.dp_size, c.ep_size) for c in configs], [(8, 1, 8)])
+
+    def test_explicit_pcp_prefill_disables_dspark_adaptive_verification(self):
+        """PCP search prefill must disable DSpark adaptive verification.
+
+        Scenario: explicit pcp_sizes=[8] with DSpark and adaptive verification
+        enabled bypasses the legacy path. Prefill candidates must clear the
+        adaptive flag while keeping the DSpark draft N in the search slot;
+        decode candidates keep adaptive verification and the searched N.
+        """
+        self.args.num_devices = 8
+        self.args.tp_sizes = [1]
+        self.args.ep_sizes = [8]
+        self.args.moe_dp_sizes = [1]
+        self.args.pcp_sizes = [8]
+        self.args.pp_sizes = None
+        self.args.speculative_method = "dspark"
+        self.args.num_speculative_tokens = 3
+        self.args.draft_block_size = 4
+        self.args.num_mtp_token_sizes = [3]
+        self.args.dspark_adaptive_verification = True
+        self.args.dspark_acceptance_rates = [0.9, 0.8, 0.7]
+        runner = ParallelRunner(self.args)
+
+        with patch.object(runner, "_resolve_num_hidden_layers", return_value=48):
+            prefill = list(runner._get_user_config(is_prefill=True))
+            decode = list(runner._get_user_config(is_prefill=False))
+        self.assertTrue(prefill)
+        for config in prefill:
+            self.assertFalse(config.dspark_adaptive_verification)
+            self.assertEqual(config.num_speculative_tokens, 3)
+        self.assertTrue(decode)
+        for config in decode:
+            self.assertTrue(config.dspark_adaptive_verification)
+            self.assertEqual(config.num_speculative_tokens, 3)
+
     def test_prefill_dspark_candidate_disables_adaptive_verification(self):
         """Prefill candidates stay on the standard path while decode keeps adaptive."""
         self.args.num_devices = 1

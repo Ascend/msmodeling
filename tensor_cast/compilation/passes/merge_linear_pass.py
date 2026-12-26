@@ -178,6 +178,31 @@ class MergeLinearPass(TensorCastGraphModulePass):
             if len(group) <= 1:
                 continue
 
+            # Keep a projection separate when its output reaches a layer norm
+            # before the next projection. Merging would move that normalization
+            # behind the later projection, unlike the original execution order.
+            positions = {node: index for index, node in enumerate(gm.graph.nodes)}
+
+            def normalization_between(current: Node, following: Node) -> bool:
+                pending = list(current.users)
+                seen = set()
+                while pending:
+                    user = pending.pop()
+                    if user in seen or positions[user] >= positions[following]:
+                        continue
+                    seen.add(user)
+                    if user.target == torch.ops.tensor_cast.layer_norm.default:
+                        return True
+                    pending.extend(user.users)
+                return False
+
+            if any(
+                normalization_between(earlier, following)
+                for index, following in enumerate(group[1:], start=1)
+                for earlier in group[:index]
+            ):
+                continue
+
             ref_node = group[0]
             spec = self._get_merge_spec(ref_node)
             assert spec is not None

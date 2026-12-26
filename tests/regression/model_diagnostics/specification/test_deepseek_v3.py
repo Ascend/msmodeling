@@ -437,13 +437,18 @@ def test_compiled_dsa_preparation_and_kv_projection_have_independent_input_dtype
     for layer_spec in language.layer_specs.values():
         projection = next(stage for stage in layer_spec.stages if stage.stage_id == "mla_projection")
         theory = projection.source_options[SourceKind.THEORY]
-        preparation = next(
+        # The MergeLinear layer-norm barrier keeps K and head-weight
+        # projections separate for both compiled and eager indexers; both
+        # preparation projections consume DSA_PREP_IN.
+        preparations = [
             operator
             for operator in theory.operators
             if operator.operator_name == "mm"
-            and operator.tensors[OUTPUT[0]].shape.expression == "[T, Dsa_dim + Dsa_heads]"
-        )
-        assert preparation.tensors[INPUT[0]].dtype.expression == "DSA_PREP_IN"
+            and operator.tensors[OUTPUT[0]].shape.expression in {"[T, Dsa_dim]", "[T, Dsa_heads]"}
+        ]
+        assert len(preparations) == 2
+        for preparation in preparations:
+            assert preparation.tensors[INPUT[0]].dtype.expression == "DSA_PREP_IN"
         kv_projection = next(
             operator
             for operator in theory.operators

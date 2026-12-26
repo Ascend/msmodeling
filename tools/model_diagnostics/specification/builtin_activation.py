@@ -119,7 +119,7 @@ class DsaExpandedActivation:
 
 
 class DsaExpandedCompiledActivation(DsaExpandedActivation):
-    """The compiled indexer merges K and head-weight projections."""
+    """The compiled indexer exposes separate K and head-weight projections."""
 
     policy_id = "dsa_expanded_compiled"
 
