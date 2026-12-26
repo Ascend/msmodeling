@@ -17,6 +17,7 @@
 import dataclasses
 import hashlib
 import logging
+from functools import cached_property
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -160,6 +161,13 @@ class OpInvokeInfo:
         functor = self.get_op_properties_functor(self.func)
         return functor(self)
 
+    @cached_property
+    def indexer_cache_scatter_valid_rows(self) -> int | None:
+        indices = get_named_args(self)["indices"]
+        if indices.device.type != "cpu" or is_fake(indices):
+            return None
+        return int((indices >= 0).sum().item())
+
     def compute_cache_key(self) -> str:
         """
         Compute an efficient cache key based on operation signature and tensor properties.
@@ -206,7 +214,12 @@ class OpInvokeInfo:
                 key_components.append(k)
                 add_tensor_info(v, key_components)
 
-        if str(self.func).removeprefix("torch.ops.") in {
+        op_name = str(self.func).removeprefix("torch.ops.")
+        if op_name == "tensor_cast.indexer_cache_scatter.default":
+            valid_rows = self.indexer_cache_scatter_valid_rows
+            if valid_rows is not None:
+                key_components.extend(("valid_rows", str(valid_rows)))
+        elif op_name in {
             "tensor_cast.compressor.default",
             "tensor_cast.quant_lightning_indexer.default",
             "tensor_cast.sparse_attn_sharedkv.default",

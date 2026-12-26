@@ -17,9 +17,10 @@ from typing import List, Optional, Tuple
 
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 from ..quantize_utils import validate_hif8_kv_payload
-from ..utils import register_tensor_cast_op
+from ..utils import is_fp8_dtype, register_tensor_cast_op
 
 
 def local_mla_phase_token_counts(local_tokens: int, num_prefill_tokens: int, num_decode_tokens: int) -> tuple[int, int]:
@@ -59,6 +60,23 @@ def _mla_phase_token_count(
         sibling_tokens if is_prefill else declared_tokens,
     )
     return prefill if is_prefill else decode
+
+
+def pack_c8_components(latent: torch.Tensor, rope: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Store FP8 latent, BF16 RoPE and FP32 group scales as contiguous bytes."""
+    return torch.cat([part.contiguous().view(torch.int8) for part in (latent, rope, scales)], dim=-1)
+
+
+@register_tensor_cast_op("sfa_c8_local_cache_write", mutates_args=("kv_cache",))
+def _(
+    latent: torch.Tensor, rope: torch.Tensor, scales: torch.Tensor, kv_cache: torch.Tensor, slots: torch.Tensor
+) -> None:
+    """Write the rank-local C8 components into the packed main KV cache."""
+    if not kv_cache.is_meta and not isinstance(kv_cache, FakeTensor):
+        packed = pack_c8_components(latent, rope, scales)
+        if kv_cache.shape[-1] != packed.shape[-1]:
+            raise ValueError("Packed KV row width does not match cache row width")
+        _scatter_cache_rows(packed, kv_cache, slots)
 
 
 @register_tensor_cast_op("kv_rmsnorm_rope_cache", mutates_args=("kv_cache",))
@@ -561,6 +579,7 @@ def _(
     topk_indices: Optional[torch.Tensor] = None,
     *,
     is_decode_values: Optional[list[bool]] = None,
+    prefill_latent_kv: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Sparse MLA attention (DSA path) for DeepSeek-V3.2 and GLM-5.1.
@@ -572,11 +591,15 @@ def _(
     ``is_decode_values`` carries the explicit per-request phase from attention
     metadata so profiling does not infer decode from chunked-prefill shapes.
 
+    ``prefill_latent_kv`` reads paged latent KV and returns latent V.
+
     vllm-ascend dispatch condition: hf_config has index_topk → AscendSFABackend
     → npu_sparse_flash_attention.
     """
+    prefill_heads = q.shape[1] if prefill_latent_kv else projected_kv.shape[1]
+    prefill_v_dim = kv_lora_rank if prefill_latent_kv else v_head_dim
     return (
-        torch.empty(projected_kv.shape[0], projected_kv.shape[1], v_head_dim, dtype=q.dtype, device="meta"),
+        torch.empty(projected_kv.shape[0], prefill_heads, prefill_v_dim, dtype=q.dtype, device="meta"),
         torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], kv_lora_rank, dtype=q.dtype, device="meta"),
     )
 
@@ -608,6 +631,8 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_decode_values: Optional[list[bool]] = None,
+    prefill_latent_kv: bool = False,
+    packed_sparse_kv: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantized sparse MLA attention (DSA path). SFA variant of
@@ -617,10 +642,39 @@ def _(
     """
     if out_dtype is None:
         out_dtype = q.dtype
+    prefill_heads = q.shape[1] if prefill_latent_kv else projected_kv.shape[1]
+    prefill_v_dim = kv_lora_rank if prefill_latent_kv else v_head_dim
     return (
-        torch.empty(projected_kv.shape[0], projected_kv.shape[1], v_head_dim, dtype=out_dtype, device="meta"),
+        torch.empty(projected_kv.shape[0], prefill_heads, prefill_v_dim, dtype=out_dtype, device="meta"),
         torch.empty(absorbed_q.shape[0], absorbed_q.shape[1], kv_lora_rank, dtype=out_dtype, device="meta"),
     )
+
+
+@register_tensor_cast_op("sfa_c8_cache_index_select")
+def _(rows: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """Gather packed cache rows as one traceable operation."""
+    return rows.index_select(0, slots)
+
+
+@register_tensor_cast_op("indexer_cache_scatter", mutates_args=("cache",))
+def _(updates: torch.Tensor, cache: torch.Tensor, indices: torch.Tensor) -> None:
+    """Write LI C8 rows in place on real tensors; negative slots are padding."""
+    if updates.ndim != 2 or indices.shape != (updates.shape[0], 1) or cache.shape[-1] != updates.shape[-1]:
+        raise ValueError("indexer_cache_scatter needs one slot per update and matching cache width")
+    if cache.is_meta or isinstance(cache, FakeTensor):
+        return
+    if updates.dtype != cache.dtype:
+        raise ValueError("indexer_cache_scatter needs matching update and cache dtypes")
+
+    if is_fp8_dtype(cache.dtype):
+        # CPU index_copy_ does not support FP8; these views preserve its bytes.
+        cache, updates = cache.view(torch.int8), updates.view(torch.int8)
+    _scatter_cache_rows(updates, cache, indices.squeeze(-1))
+
+
+def _scatter_cache_rows(updates, cache, slots):
+    valid = slots >= 0
+    cache.view(-1, cache.shape[-1]).index_copy_(0, slots[valid], updates[valid])
 
 
 @register_tensor_cast_op("dsa_indexer")
@@ -632,11 +686,14 @@ def _(
     seq_lens: Optional[torch.Tensor],
     topk_limit: int,
     query_lens: Optional[torch.Tensor] = None,
+    query_scale: Optional[torch.Tensor] = None,
+    key_scale: Optional[torch.Tensor] = None,
     *,
     is_decode_values: Optional[list[bool]] = None,
 ) -> torch.Tensor:
     """LightningIndexer: scaled QK scores, learned head mixing and top-k.
 
+    LI C8 supplies per-query-head and paged per-key scales.
     Query/key projections, norms, RoPE and cache append are external operators.
     Head and dimension scaling are part of scoring, not separate projections.
     """

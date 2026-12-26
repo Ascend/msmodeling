@@ -17,11 +17,14 @@
 """Unit tests for the operator estimators in tensor_cast/performance_model."""
 
 import math
+from contextlib import nullcontext
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import tensor_cast.ops  # noqa: F401 — register custom ops for the performance model
+from tensor_cast import config as tensor_cast_config
 from tensor_cast.device import TEST_DEVICE
 from tensor_cast.performance_model import (
     _SwiGLUFusionConfig,
@@ -39,6 +42,7 @@ from tensor_cast.performance_model import (
     _swiglu_epilogue_dtype,
     _swiglu_fusion_properties_helper,
 )
+from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
 from tensor_cast.performance_model.bound_analyzer import StatsKey
 from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo
 from tensor_cast.utils import DTYPE_FP8
@@ -421,3 +425,136 @@ def test_dsa_indexer_decode_page_efficiency_bounds():
     # Mid-range anchor pins the LOG2_BLOCK_SCALE constant: base + 0.23 * log2(512 / 128) = 0.76.
     eta = _estimate_dsa_indexer_decode_page_efficiency(512)
     assert eta == pytest.approx(0.76)
+
+
+def _sparse_mla_quant_info(length_kind, prefill, decode, *, packed=True, raw_q_width=576, explicit_offsets=False):
+    op = torch.ops.tensor_cast.mla_sparse_attention_quant.default
+    tokens = prefill + decode
+    requests = max(tokens, 1)
+    q = torch.empty(tokens, 8, raw_q_width, dtype=torch.bfloat16, device="meta")
+    projected, absorbed = q.new_empty(prefill, 8, 448), q.new_empty(decode, 8, 576)
+    cache = (
+        q.new_empty(1, 128, 656, dtype=torch.int8)
+        if packed is not None
+        else q.new_empty(1, 128, 576, dtype=torch.float8_e4m3fn)
+    )
+    length_device = "meta" if length_kind == "meta" else "cpu"
+    kwargs = {} if packed is None else {"packed_sparse_kv": packed}
+    if length_kind == "cpu" or explicit_offsets:
+        kwargs["is_decode_values"] = [False] * prefill + [True] * decode
+    offsets = torch.arange(requests + 1, device=length_device if explicit_offsets else "meta")
+    pages = torch.empty(requests, 1, dtype=torch.long, device="meta")
+    with FakeTensorMode(allow_non_fake_inputs=True) if length_kind == "fake" else nullcontext():
+        seq_lens = torch.full((requests,), 128, device=length_device)
+        query_lens = torch.ones(requests, dtype=torch.long, device=length_device)
+        args = (q, projected, absorbed, cache, pages, offsets, seq_lens, query_lens, 256, 512, 16, None)
+        args += (*([None] * 10), q.dtype)
+        out = op(*args, **kwargs)
+    return OpInvokeInfo(op, args, kwargs, out)
+
+
+@pytest.mark.parametrize("raw_q_width", [256, 576], ids=["unfused", "fused"])
+@pytest.mark.parametrize("length_device", ["cpu", "meta"])
+@pytest.mark.parametrize("packed", [False, True], ids=["legacy-fp8", "packed"])
+def test_sparse_mla_decode_bills_absorbed_q_and_full_latent(raw_q_width, length_device, packed):
+    info = _sparse_mla_quant_info(
+        length_device, 0, 1, packed=True if packed else None, raw_q_width=raw_q_width, explicit_offsets=True
+    )
+    q, _, absorbed_q = info.args[:3]
+    props = info.get_perf_properties()
+    assert props.compute_ops[q.dtype].mma_ops == 2 * 8 * 16 * (576 + 512)
+    gp = props.compute_ops.get(torch.float32)
+    assert (gp.gp_ops if gp is not None else None) == (16 * 512 * 3 if packed else None)
+    if length_device == "cpu":
+        row_bytes = 672 if packed else 576  # Packed reads align each 656-byte row to 32 bytes.
+        metadata_reads = 5 * 8 + 16 * 4  # Four length scalars, one page, implicit int32 top-k.
+        query_bytes = absorbed_q.numel() * absorbed_q.element_size()
+        assert props.memory_read_bytes == query_bytes + 16 * row_bytes + metadata_reads
+    stats = AnalyticPerformanceModel(TEST_DEVICE).process_op(info).statistics
+    assert stats.get("sparse_mla_compute_utilization") == (0.70 if packed else None)
+
+
+@pytest.mark.parametrize("length_kind", ["cpu", "meta", "fake"])
+@pytest.mark.parametrize("efficiency", [0.0, -0.5, 1.1, math.nan, math.inf, True, "0.5"])
+def test_packed_sparse_mla_rejects_invalid_kv_read_efficiency(monkeypatch, length_kind, efficiency):
+    # Validate even the inactive prefill setting for decode-only inputs.
+    for phase in ("decode", "prefill"):
+        with monkeypatch.context() as patch:
+            patch.setattr(tensor_cast_config.performance_model.sparse_mla, f"{phase}_kv_read_efficiency", efficiency)
+            with pytest.raises(ValueError, match="KV read efficiency"):
+                _sparse_mla_quant_info(length_kind, 0, 1).get_perf_properties()
+            _sparse_mla_quant_info(length_kind, 0, 1, packed=False).get_perf_properties()
+
+
+@pytest.mark.parametrize(
+    "length_kind,prefill,decode,decode_eta,prefill_eta,metadata_eta",
+    [("cpu", 1, 1, eta, 0.25, None) for eta in (None, 0.5)]
+    + [
+        (kind, prefill, decode, decode_eta, prefill_eta, eta)
+        for kind in ("meta", "fake")
+        for prefill, decode, decode_eta, prefill_eta, eta in (
+            (0, 1, 0.5, 0.25, 0.5),
+            (1, 0, 0.5, 0.25, 0.25),
+            (1, 1, 0.5, 0.25, 0.25),
+            (0, 0, 0.25, 0.5, 0.25),
+            (1, 0, 0.5, None, 1.0),
+            (1, 1, None, 0.5, 0.5),
+            (1, 1, None, None, 1.0),
+        )
+    ],
+)
+def test_packed_sparse_mla_efficiency_scales_only_kv_reads(
+    monkeypatch, length_kind, prefill, decode, decode_eta, prefill_eta, metadata_eta
+):
+    info = _sparse_mla_quant_info(length_kind, prefill, decode)
+    baseline = info.get_perf_properties()
+    settings = tensor_cast_config.performance_model.sparse_mla
+    monkeypatch.setattr(settings, "decode_kv_read_efficiency", decode_eta)
+    monkeypatch.setattr(settings, "prefill_kv_read_efficiency", prefill_eta)
+    props = info.get_perf_properties()
+    if length_kind == "cpu":
+        # A one-page decode uses the fitted 0.015 efficiency floor without an override.
+        delta = 16 * 672 * (1 / (decode_eta or 0.015) + 1 / prefill_eta - 2)
+        assert props.memory_read_bytes == pytest.approx(baseline.memory_read_bytes + delta)
+    else:
+        q, projected, absorbed = info.args[:3]
+        phase_elements = prefill * q.shape[1] * q.shape[2] + projected.numel() + absorbed.numel()
+        non_kv = phase_elements * q.element_size() + sum(t.numel() for t in info.args[5:8]) * 8
+        kv_bytes = max(prefill + decode, 1) * 128 * 656
+        assert baseline.memory_read_bytes == non_kv + kv_bytes
+        assert props.memory_read_bytes == non_kv + kv_bytes / metadata_eta
+    assert props.memory_write_bytes == baseline.memory_write_bytes
+    assert props.compute_ops == baseline.compute_ops
+
+
+@pytest.mark.parametrize(("rope_head_dim", "width"), [(None, 32), (16, 32), (0, 32), (0, 0)])
+def test_apply_rope_single_charges_only_rotated_channels(rope_head_dim, width):
+    op = torch.ops.tensor_cast.apply_rope_single.default
+    batch, heads, tokens = 2, 4, 3
+    x = torch.empty(batch, heads, tokens, width, device="meta", dtype=torch.bfloat16)
+    rotated_width = width if rope_head_dim is None else rope_head_dim
+    cos = sin = x.new_empty(batch, 1, tokens, rotated_width)
+    args = (x, cos, sin)
+    kwargs = {} if rope_head_dim is None else {"rope_head_dim": rope_head_dim}
+    out = op(*args, **kwargs)
+    props = OpInvokeInfo(op, args, kwargs, out).get_perf_properties()
+    assert (out.shape, out.dtype) == ((batch, tokens, heads, width), x.dtype)
+    assert sum(ops.gp_ops for ops in props.compute_ops.values()) == 3 * batch * heads * tokens * rotated_width
+    assert props.memory_write_bytes == x.numel() * x.element_size()
+
+
+@pytest.mark.parametrize("scale_width", [None, 1, 3], ids=["legacy", "c8", "multi-scale"])
+def test_dsa_indexer_bills_historical_key_scales_once(scale_width):
+    op = torch.ops.tensor_cast.dsa_indexer.default
+    cache = torch.empty(128, 128, 128, dtype=torch.float8_e4m3fn, device="meta")
+    query = cache.new_empty(2, 8, 128)
+    weights = query.new_empty(2, 8, dtype=torch.bfloat16)
+    query_scale = query.new_empty(2, 8, dtype=torch.float32)
+    key_scale = None if scale_width is None else query_scale.new_empty(128, 128, scale_width)
+    args = (query, weights, cache, None, torch.tensor([128 * 128]), 16, torch.tensor([2]), query_scale, key_scale)
+    kwargs = {"is_decode_values": [True]}
+    props = OpInvokeInfo(op, args, kwargs, op(*args, **kwargs)).get_perf_properties()
+    # At the 128-block reference (0.30 efficiency), C8 stages shared history once.
+    query_units = 2 if scale_width is None else 1
+    history = query_units * (128 * 128) * (128 + 4 * (scale_width or 1)) / 0.30
+    assert props.memory_read_bytes == pytest.approx(2 * 8 * (128 + 2 + 4) + 2 * 8 + history)

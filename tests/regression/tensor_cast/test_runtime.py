@@ -17,11 +17,13 @@
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
 import torch
 from parameterized import parameterized
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tensor_cast.compilation import get_backend
 from tensor_cast.core.model_builder import build_model
@@ -141,6 +143,57 @@ def test_chrome_trace_preserves_submicrosecond_durations():
     assert [event["ts"] for event in events] == pytest.approx([0.0, 0.2, 0.4])
     assert [event["dur"] for event in events] == pytest.approx([0.2, 0.2, 0.2])
     assert sum(event["dur"] for event in events) * 1e-6 == pytest.approx(runtime.total_execution_time_s()[model.name])
+
+
+@pytest.mark.parametrize("dtype,width", [(torch.float8_e4m3fn, 128), (torch.float32, 1)])
+@pytest.mark.parametrize("device", ["cpu", "meta", "fake"])
+def test_runtime_indexer_cache_scatter(dtype, width, device):
+    scatter = torch.ops.tensor_cast.indexer_cache_scatter.default
+    with FakeTensorMode() if device == "fake" else nullcontext():
+        place = "cpu" if device == "fake" else device
+        updates = (torch.arange(4 * width, device=place).reshape(4, width) % 11 + 1).to(dtype)
+        cache = updates.new_full((2, 128, width), 7)
+        slots = torch.tensor([[255], [-1], [0], [-1]], device=place)
+        args = (updates, cache, slots)
+        if device != "cpu":
+            assert scatter(*args) is None
+            info = OpInvokeInfo(scatter, args, {}, None)
+        else:
+            with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+                scatter(*args)
+                with torch._C._DisableTorchDispatch():
+                    first_payload = cache.float().clone()
+                    slots[1] = 1
+                scatter(*args)
+            first, second = [event.op_invoke_info for event in runtime.event_list]
+            assert first.cache_key != second.cache_key
+            assert first.func == second.func == scatter
+            info = first
+            expected = torch.full((256, width), 7.0)
+            expected[0], expected[-1] = updates.float()[[2, 0]].unbind()
+            torch.testing.assert_close(first_payload.view_as(expected), expected)
+            expected[1] = updates[1].float()
+            torch.testing.assert_close(cache.view_as(expected).float(), expected)
+            bandwidth = TEST_DEVICE.memory_bandwidth_bytes_ps * TEST_DEVICE.memory_efficiency
+            write_times = [n * width * cache.element_size() / bandwidth for n in (2, 3)]
+            durations = []
+            for _ in range(2):
+                events = runtime.event_list
+                actual = [event.perf_results["analytic"].statistics["memory_write_time_s"] for event in events]
+                assert actual == pytest.approx(write_times, abs=0)
+                trace = [event for event in runtime.get_trace_events() if event["ph"] == "X"]
+                assert [event["name"] for event in trace] == [str(scatter)] * 2
+                durations.append([event["dur"] for event in trace])
+                runtime.replay_op_invoke_infos()
+            assert durations[0] == durations[1] and durations[0][0] < durations[0][1]
+            wrong_dtype = cache.new_zeros(cache.shape, dtype=torch.int8)
+            with pytest.raises(ValueError):
+                scatter(updates, wrong_dtype, slots)
+            assert torch.count_nonzero(wrong_dtype) == 0
+        props = info.get_perf_properties()
+        assert props.memory_read_bytes == 4 * (width * updates.element_size() + slots.element_size())
+        assert props.memory_write_bytes == (2 if device == "cpu" else 4) * width * cache.element_size()
+        assert props.memory_readwrite_bytes == 0
 
 
 class PerfAnalysisTestMixin:

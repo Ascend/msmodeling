@@ -26,6 +26,13 @@ class performance_model:
         warmup_runs = 1
         benchmark_runs = 10
 
+    class sparse_mla:
+        """Packed sparse MLA calibration. None uses the fitted KV read efficiency."""
+
+        decode_kv_read_efficiency: Optional[float] = 1.0
+        prefill_kv_read_efficiency: Optional[float] = 1.0
+        compute_utilization = 0.70
+
 
 class compilation:
     enable_freezing = True

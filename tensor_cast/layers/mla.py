@@ -17,7 +17,7 @@
 import logging
 from abc import ABC, abstractmethod
 from functools import partial
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, NamedTuple, Optional, TYPE_CHECKING
 
 import torch
 
@@ -185,6 +185,10 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
     # makes ``patch_mla`` pass the manager to every MLA subclass (all of which now
     # forward ``parallel_group_manager`` to this __init__).
     supports_parallel_group_manager: bool = True
+    prefill_uses_latent_kv: bool = False
+    use_q_absorb_projection_op: bool = False
+    kv_b_projection_quantized: bool = True
+    v_up_projection_quantized: bool = True
 
     def __init__(
         self,
@@ -196,6 +200,8 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
     ):
         super().__init__(mla_config, mla_module, decode_only)
         self.tp_group = tp_group
+        self.kv_b_proj_scale = None
+        self.kv_b_proj_offset = None
         # Decode Context Parallel group (a contiguous sub-slice of the TP group).
         # Falls back to the singleton _DEFAULT_PG (world_size == 1) when no manager
         # is supplied or DCP is disabled, so every DCP collective is then a no-op.
@@ -309,6 +315,28 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             return False  # Existing MLAPO contracts do not encode HIF8 cache writes.
         return config.compilation.fusion_patterns.enable_mlapo
 
+    def _prepare_latent_attention(self, hidden_states, position_embeddings, kv_cache, attention_meta, **kwargs):
+        """Return absorbed Q, indexer Q norm (or its MX pair), and optional gathered O weights."""
+        return None
+
+    def _compute_sfa_prolog(self, hidden_states_view, cos, sin, *, pcp_sharded, defer_kv_postprocess=False):
+        raise NotImplementedError("Latent attention needs an adapter prolog when preparation is unavailable")
+
+    def _postprocess_unfused_mla_kv(self, kv_c, k_rope, cos, sin):
+        raise NotImplementedError("Deferred latent KV postprocessing needs an adapter implementation")
+
+    def _prepare_o_projection_weight(self, pcp_sharded):
+        return None
+
+    def _apply_o_projection(self, output, weight):
+        return self.o_proj(output)
+
+    def _quantize_cache_kv(self, kv, rope, quant_config, out_dtype):
+        return (
+            torch.ops.tensor_cast.quantize(kv, quant_config.kv_scale, quant_config.kv_offset, out_dtype),
+            torch.ops.tensor_cast.quantize(rope, quant_config.kv_scale, quant_config.kv_offset, out_dtype),
+        )
+
     @torch.no_grad()
     def _compute_mla_prolog(self, hidden_states_view, cos, sin, *, is_decode_values=None):
         """Unfused preprocessing; adapters may preserve their own prolog hook."""
@@ -350,7 +378,7 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         k_rope = torch.ops.tensor_cast.apply_rope_single(k_rope, cos, sin, True, False)
         return torch.cat((q_nope, q_rope), dim=-1), kv_c, k_rope, qa_normed
 
-    def _compute_unfused_mla_projections(self, kv, q, prefill, decode, attention_meta=None):
+    def _compute_unfused_mla_projections(self, kv, q, prefill, decode, attention_meta=None, latent_prefill=False):
         # Phase counts are local; empty slices preserve the output contracts.
         prefill, decode = ops.mla.local_mla_phase_token_counts(kv.shape[0], prefill, decode)
         kv_input = kv[:prefill]
@@ -376,8 +404,12 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             raise ValueError("Mixed MLA projections require materialized per-request query lengths and phases")
         projected = kv.new_empty((0, self._num_heads_per_rank, self.qk_nope_head_dim + self.v_head_dim))
         absorbed = q.new_empty((0, self._num_heads_per_rank, self.kv_lora_rank + self.qk_rope_head_dim))
+        if latent_prefill:
+            # The sparse kernel reads quantized KV from the cache; keep the single-head view here.
+            return kv_input.unsqueeze(1) if prefill else projected, q_decode if decode else absorbed
+        hif8_kv = self.quant_config is not None and self.quant_config.is_hif8_kv
         if prefill:
-            if self.quant_config is None or self.quant_config.is_hif8_kv:
+            if self.kv_b_proj_scale is None or self.quant_config is None or hif8_kv:
                 projected = torch.mm(kv_input, self.kv_b_proj_weight_t.to(kv_input.dtype))
             else:
                 qc = self.quant_config
@@ -393,9 +425,13 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                     kv.dtype,
                 )
             projected = projected.view(-1, self._num_heads_per_rank, self.qk_nope_head_dim + self.v_head_dim)
-        if decode:
+        if decode and self.use_q_absorb_projection_op and self.kv_b_proj_scale is None and not hif8_kv:
+            q_nope = q_decode[..., : self.qk_nope_head_dim]
+            absorbed = torch.ops.tensor_cast.mla_q_absorb_projection(q_nope, self.W_UK_T, decode, 0, prefill)
+            absorbed = torch.cat((absorbed, q_decode[..., self.qk_nope_head_dim :]), dim=-1)
+        elif decode:
             q_nope = q_decode[..., : self.qk_nope_head_dim].transpose(0, 1)
-            if self.quant_config is None or self.quant_config.is_hif8_kv:
+            if self.kv_b_proj_scale is None or self.quant_config is None or hif8_kv:
                 absorbed = torch.bmm(q_nope, self.W_UK_T.to(q_nope.dtype))
             else:
                 qc = self.quant_config
@@ -415,6 +451,18 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                 dim=-1,
             )
         return projected, absorbed
+
+    def _write_prefill_mla_cache(self, kv, rope, cache, attention_meta, *, already_global=False):
+        if self.quant_config is not None:
+            kv, rope = self._quantize_cache_kv(kv, rope, self.quant_config, self.quant_config.get_quant_dtype())
+        self._write_unfused_mla_cache(
+            kv,
+            rope,
+            cache,
+            attention_meta.slot_mapping,
+            getattr(attention_meta, "pcp_slot_mapping", None),
+            already_global=already_global,
+        )
 
     def _write_unfused_mla_cache(self, kv, rope, cache, slots, pcp_slots=None, already_global=False):
         if slots is None:
@@ -556,20 +604,55 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         num_prefill_tokens, num_decode_tokens = _get_mla_phase_token_counts(
             attention_meta, num_tokens, self.decode_only
         )
+        pcp_enabled = pcp_group is not None and pcp_group.world_size > 1
+        pcp_sharded = pcp_mode is None and num_prefill_tokens > 0 and pcp_enabled
         # Measured PCP SFA order: the o_proj weight and its MXFP8 scale are
         # gathered before the attention kernel (and before the KV gather); the
         # projection itself runs after the kernel with the gathered weight.
         o_proj_full_weight = None
-        if (
-            pcp_mode is None
-            and num_prefill_tokens > 0
-            and pcp_group is not None
-            and pcp_group.world_size > 1
-            and isinstance(self.o_proj, PcpWeightSwitchLinear)
-        ):
+        if pcp_sharded and isinstance(self.o_proj, PcpWeightSwitchLinear):
             o_proj_full_weight = self.o_proj.gather_full_weight()
-        fuse_mlapo = self._use_mlapo_fusion()
-        if fuse_mlapo:
+        hif8_kv = self.quant_config is not None and self.quant_config.is_hif8_kv
+        sfa = self.prefill_uses_latent_kv and not hif8_kv
+        fuse_mlapo = self._use_mlapo_fusion() and not sfa
+        latent_prefill = sfa and num_prefill_tokens > 0
+        prepared = o_proj_weight = None
+        can_write_sfa = False
+        if sfa:
+            prepared = self._prepare_latent_attention(
+                hidden_states_view, position_embeddings, kv_cache, attention_meta, pcp_sharded=pcp_sharded, **kwargs
+            )
+        if prepared is not None:
+            q_states, qa_normed, o_proj_weight = prepared
+            projected_kv, absorbed_q = self._compute_unfused_mla_projections(
+                q_states[:, 0, :0], q_states, num_prefill_tokens, num_decode_tokens, attention_meta, latent_prefill=True
+            )
+        elif sfa:
+            q_states, kv_c_normed, k_rot, qa_normed, o_proj_weight = self._compute_sfa_prolog(
+                hidden_states_view, cos, sin, pcp_sharded=pcp_sharded, defer_kv_postprocess=latent_prefill
+            )
+            if o_proj_weight is None and pcp_sharded:
+                o_proj_weight = self._prepare_o_projection_weight(pcp_sharded)
+            can_write_sfa = attention_meta is not None and kv_cache is not None
+            cache_write_kwargs = {}
+            if (
+                can_write_sfa
+                and pcp_mode == "global"
+                and pcp_enabled
+                and getattr(attention_meta, "pcp_slot_mapping", None) is not None
+            ):
+                cache_write_kwargs["already_global"] = True
+            if latent_prefill:
+                q_states = torch.ops.tensor_cast.mla_q_absorb_projection(
+                    q_states, self.W_UK_T, num_tokens, self.qk_rope_head_dim, 0
+                )
+                kv_c_normed, k_rot = self._postprocess_unfused_mla_kv(kv_c_normed, k_rot, cos, sin)
+                if can_write_sfa:
+                    self._write_prefill_mla_cache(kv_c_normed, k_rot, kv_cache, attention_meta, **cache_write_kwargs)
+            projected_kv, absorbed_q = self._compute_unfused_mla_projections(
+                kv_c_normed, q_states, num_prefill_tokens, num_decode_tokens, attention_meta, latent_prefill
+            )
+        elif fuse_mlapo:
             projection_scales = {}
             if self.quant_config is not None:
                 projection_scales = {
@@ -600,8 +683,11 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                 hidden_states_view, cos, sin, is_decode_values=_get_request_phase_values(attention_meta)
             )
 
+        if (not sfa or prepared is not None) and o_proj_weight is None and pcp_sharded:
+            o_proj_weight = self._prepare_o_projection_weight(pcp_sharded)
         if self.q_lora_rank is not None:
-            qa_normed = qa_normed.view(batch_size, seq_length, -1)
+            if not isinstance(qa_normed, tuple):
+                qa_normed = qa_normed.view(batch_size, seq_length, -1)
         else:
             qa_normed = None
         pre_attn_out = self._pre_attention_forward(
@@ -616,8 +702,8 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         seq_lens = attention_meta.seq_lens if attention_meta else None
         query_lens = attention_meta.query_lens if attention_meta else None
 
-        if not fuse_mlapo:
-            if self.quant_config is not None and self.quant_config.is_hif8_kv:
+        if not fuse_mlapo and not sfa:
+            if hif8_kv:
                 q_states = q_states.to(torch.bfloat16)
                 kv_c_normed = kv_c_normed.to(torch.bfloat16)
                 k_rot = k_rot.to(torch.bfloat16)
@@ -669,7 +755,6 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                 min=1,
             )
 
-        hif8_kv = self.quant_config is not None and self.quant_config.is_hif8_kv
         if hif8_kv:
             if kv_cache is None or attention_meta is None:
                 raise ValueError("HIF8 KV MLA requires attention metadata and a latent KV cache")
@@ -677,7 +762,7 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             torch.ops.tensor_cast.hif8_kv_cache_write(
                 values, None, kv_cache, attention_meta.slot_mapping.reshape(-1), self.quant_config.kv_scale
             )
-        elif self.quant_config is not None:
+        elif self.quant_config is not None and prepared is None:
             quant_config = self.quant_config
             out_dtype = self.quant_config.get_quant_dtype()
             q_states = torch.ops.tensor_cast.quantize(
@@ -686,20 +771,10 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                 quant_config.query_offset,
                 out_dtype,
             )
-            if not fuse_mlapo:
-                kv_c_normed = torch.ops.tensor_cast.quantize(
-                    kv_c_normed,
-                    quant_config.kv_scale,
-                    quant_config.kv_offset,
-                    out_dtype,
-                )
-                k_rot = torch.ops.tensor_cast.quantize(
-                    k_rot,
-                    quant_config.kv_scale,
-                    quant_config.kv_offset,
-                    out_dtype,
-                )
+            if not sfa and not fuse_mlapo:
+                kv_c_normed, k_rot = self._quantize_cache_kv(kv_c_normed, k_rot, quant_config, out_dtype)
 
+        if not hif8_kv and not sfa:
             if attention_meta is not None and not fuse_mlapo:
                 self._write_unfused_mla_cache(
                     kv_c_normed,
@@ -713,22 +788,10 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                     else None,
                     already_global=pcp_mode == "global",
                 )
-        else:
-            if attention_meta is not None and not fuse_mlapo:
-                self._write_unfused_mla_cache(
-                    kv_c_normed,
-                    k_rot,
-                    kv_cache,
-                    attention_meta.slot_mapping[:seq_length]
-                    if pcp_mode == "replicated"
-                    else attention_meta.slot_mapping,
-                    getattr(attention_meta, "pcp_slot_mapping", None)
-                    if pcp_mode is None or pcp_mode == "global"
-                    else None,
-                    already_global=pcp_mode == "global",
-                )
+        if can_write_sfa and not latent_prefill:
+            self._write_prefill_mla_cache(kv_c_normed, k_rot, kv_cache, attention_meta, **cache_write_kwargs)
 
-        if pcp_mode is None and num_prefill_tokens > 0 and pcp_group is not None and pcp_group.world_size > 1:
+        if not sfa and pcp_mode is None and num_prefill_tokens > 0 and pcp_enabled:
             # Measured SFA pre-attention hidden gather: the sparse indexer/global
             # context consumes the gathered rows, while the simulated local-q
             # attention only needs its own slice, so narrow back after billing.
@@ -744,6 +807,10 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             **self._get_backend_kwargs(pre_attn_out),
             **self._get_backend_metadata_kwargs(attention_meta),
         }
+        if latent_prefill:
+            extra_backend_kwargs["prefill_latent_kv"] = True
+        if sfa and self.quant_config is not None and kv_cache is not None and kv_cache.dtype == torch.int8:
+            extra_backend_kwargs["packed_sparse_kv"] = True
         if hif8_kv:
             attention_backend = partial(
                 torch.ops.tensor_cast.multihead_latent_attention_hif8_kv,
@@ -755,7 +822,7 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         elif self.quant_config is not None:
             attention_backend = partial(
                 self._get_attention_op(quant_enabled=True),
-                v_head_dim=self.v_head_dim,
+                v_head_dim=self.kv_lora_rank if latent_prefill else self.v_head_dim,
                 kv_lora_rank=self.kv_lora_rank,
                 query_scale=self.quant_config.query_scale,
                 query_offset=self.quant_config.query_offset,
@@ -773,7 +840,7 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         else:
             attention_backend = partial(
                 self._get_attention_op(quant_enabled=False),
-                v_head_dim=self.v_head_dim,
+                v_head_dim=self.kv_lora_rank if latent_prefill else self.v_head_dim,
                 kv_lora_rank=self.kv_lora_rank,
                 **extra_backend_kwargs,
             )
@@ -820,9 +887,11 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
 
         v_up_projection_op = (
             torch.ops.tensor_cast.mla_v_up_projection_quant
-            if self.quant_config is not None and not hif8_kv
+            if self.quant_config is not None and not hif8_kv and self.v_up_projection_quantized
             else torch.ops.tensor_cast.mla_v_up_projection
         )
+        if latent_prefill:
+            prefill_output = v_up_projection_op(prefill_output, self.W_UV)
         if num_decode_tokens > 0:
             v_weight = self.W_UV.to(decode_latent_output.dtype) if hif8_kv else self.W_UV
             decode_output = v_up_projection_op(decode_latent_output, v_weight)
@@ -848,7 +917,9 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
         attn_output = self._postprocess_attention_output(attn_output, hidden_states)
         o_proj_input = attn_output.to(hidden_states.dtype) if hif8_kv else attn_output
-        if isinstance(self.o_proj, PcpWeightSwitchLinear):
+        if o_proj_weight is not None:
+            attn_output = self._apply_o_projection(o_proj_input, o_proj_weight)
+        elif isinstance(self.o_proj, PcpWeightSwitchLinear):
             # PCP splits tokens across ranks in prefill (FULL_WEIGHT: gather the
             # resident weight shards) but replicates them in decode (SHARDED:
             # row-parallel over TP x PCP).
@@ -951,7 +1022,8 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             if not hasattr(self, "kv_b_proj_weight_t"):
                 raise ValueError("HIF8 KV cache requires the supported MLA latent-cache layout")
             return  # KV storage changes; projection weights keep floating-point semantics.
-        self._quantize_kv_b_decomposition()
+        if self.kv_b_projection_quantized:
+            self._quantize_kv_b_decomposition()
 
     def _quantize_kv_b_decomposition(self) -> None:
         """
@@ -1014,6 +1086,12 @@ class DeepseekSparseAttention(MultiheadLatentAttentionTensorCast):
     def requires_indexer_cache(cls) -> bool:
         return True
 
+    def _indexer_class(self):
+        return DeepseekSparseAttentionIndexer
+
+    def _indexer_split_bf16(self) -> bool:
+        return getattr(getattr(self._inner, "config", None), "model_type", None) == "glm_moe_dsa"
+
     def __init__(
         self,
         mla_config: MlaConfig,
@@ -1029,9 +1107,9 @@ class DeepseekSparseAttention(MultiheadLatentAttentionTensorCast):
             decode_only,
             parallel_group_manager=parallel_group_manager,
         )
-        self.indexer = DeepseekSparseAttentionIndexer(
+        self.indexer = self._indexer_class()(
             self._inner.indexer,
-            split_bf16=getattr(getattr(self._inner, "config", None), "model_type", None) == "glm_moe_dsa",
+            split_bf16=self._indexer_split_bf16(),
             topk_limit=_resolve_sparse_topk_limit(
                 self._inner.indexer,
                 config=getattr(self._inner, "config", None),
@@ -1086,6 +1164,14 @@ class DeepseekSparseAttention(MultiheadLatentAttentionTensorCast):
         indexer_cache_by_layers = kwargs.pop("indexer_cache_by_layers", None)
         indexer_cache = indexer_cache_by_layers[self.layer_idx] if indexer_cache_by_layers else None
         return self.indexer(hidden_states, qa_normed, position_embeddings, indexer_cache, attention_meta)
+
+
+class IndexerKeyParameters(NamedTuple):
+    weight: torch.Tensor
+    norm_weight: torch.Tensor
+    norm_bias: Optional[torch.Tensor]
+    norm_eps: float
+    rope_dim: int
 
 
 class DeepseekSparseAttentionIndexer(ModelWrapperBase):
@@ -1152,37 +1238,48 @@ class DeepseekSparseAttentionIndexer(ModelWrapperBase):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         indexer_cache: torch.Tensor,
         attention_meta: Optional[AttentionMetadataBase] = None,
+        *,
+        k_hidden: Optional[torch.Tensor] = None,
+        k_position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        k_slots: Optional[torch.Tensor] = None,
+        k_parameters: Optional[IndexerKeyParameters] = None,
+        compute_topk: bool = True,
     ):
-        return self._forward_expanded_indexer(
-            hidden_states, qa_normed, position_embeddings, indexer_cache, attention_meta
-        )
-
-    def _forward_expanded_indexer(self, hidden_states, qa_normed, position_embeddings, indexer_cache, attention_meta):
-        """Expose indexer preparation; the core owns scoring and top-k only."""
-        cos, sin = position_embeddings
         hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
-        qa = qa_normed.reshape(-1, qa_normed.shape[-1])
-        k = self.wk(hidden)
+        k_hidden = hidden if k_hidden is None else k_hidden
+        if k_parameters is None:
+            k = self.wk(k_hidden)
+            norm_weight, norm_bias, norm_eps = self.k_norm_weight, self.k_norm_bias, self.k_norm_eps
+            rope_dim = self.qk_rope_head_dim
+        else:
+            k = torch.nn.functional.linear(k_hidden, k_parameters.weight)
+            _, norm_weight, norm_bias, norm_eps, rope_dim = k_parameters
         norm_input = k.float() if self._split_bf16 else k
-        k = torch.ops.tensor_cast.layer_norm(
-            norm_input,
-            self.k_norm_weight,
-            self.k_norm_bias,
-            self.k_norm_eps,
-        ).to(hidden_states.dtype)
-        k_rope, k_nope = k.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
-        if self.qk_rope_head_dim:
-            k_rope = torch.ops.tensor_cast.apply_rope_single(k_rope, cos, sin, False, False)
+        k = torch.ops.tensor_cast.layer_norm(norm_input, norm_weight, norm_bias, norm_eps).to(hidden_states.dtype)
+        k_rope, k_nope = k.split([rope_dim, k.shape[-1] - rope_dim], dim=-1)
+        k_cos, k_sin = position_embeddings if k_position_embeddings is None else k_position_embeddings
+        if rope_dim:
+            k_rope = torch.ops.tensor_cast.apply_rope_single(k_rope, k_cos, k_sin, False, False)
         k = torch.cat((k_rope, k_nope), dim=-1)
-        slots = attention_meta.slot_mapping if attention_meta is not None else None
+        slots = k_slots
+        if slots is None and attention_meta is not None:
+            slots = attention_meta.slot_mapping
         if slots is not None:
             torch.ops.tensor_cast.siso_reshape_and_cache(k, indexer_cache, slots.reshape(-1))
+        if not compute_topk:
+            return None
+
         weights = self.weights_proj(hidden)
+        qa = qa_normed.reshape(-1, qa_normed.shape[-1])
         q = self.wq_b(qa).view(-1, self.num_heads, self.head_dim)
         q_rope, q_nope = q.split([self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
+        cos, sin = position_embeddings
         if self.qk_rope_head_dim:
             q_rope = torch.ops.tensor_cast.apply_rope_single(q_rope, cos, sin, False, False)
         q = torch.cat((q_rope, q_nope), dim=-1)
+        return self._score(hidden_states, q, weights, indexer_cache, attention_meta)
+
+    def _score(self, hidden_states, q, weights, indexer_cache, attention_meta, **scales):
         topk = self.topk_limit
         if attention_meta is not None:
             active_len = getattr(attention_meta, "max_total_seq_len", None)
@@ -1199,4 +1296,5 @@ class DeepseekSparseAttentionIndexer(ModelWrapperBase):
             topk,
             _get_request_query_lens(attention_meta),
             is_decode_values=_get_request_phase_values(attention_meta),
+            **scales,
         ).view(hidden_states.shape[0], -1, topk)

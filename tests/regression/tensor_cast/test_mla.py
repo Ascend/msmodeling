@@ -16,6 +16,7 @@
 
 import operator
 import unittest
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -29,14 +30,15 @@ from tensor_cast.layers.attention import AttentionMetadataBase
 from tensor_cast.layers.mla import (
     DeepseekSparseAttention,
     DeepseekSparseAttentionIndexer,
+    IndexerKeyParameters,
     MultiheadLatentAttentionTensorCast,
 )
 from tensor_cast.layers.parallel_linear import InvalidHeadParallelismError
 from tensor_cast.layers.quant_linear import TensorCastQuantLinear
-from tensor_cast.model_config import LinearQuantConfig, MlaConfig, QuantConfig
+from tensor_cast.model_config import LinearQuantConfig, MlaConfig, MultiheadLatentAttentionQuantConfig, QuantConfig
 from tensor_cast.parallel_group import ParallelGroup
 from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
-from tensor_cast.quantize_utils import LinearQuantType, QuantGranularity, QuantScheme
+from tensor_cast.quantize_utils import AttentionQuantType, LinearQuantType, QuantGranularity, QuantScheme
 from tensor_cast.runtime import Runtime
 from tensor_cast.transformers.transformations import quantize_linear
 from tensor_cast.transformers.builtin_model.deepseek_v32 import DeepseekV32Config
@@ -596,25 +598,25 @@ class TestMlaProjectionSequenceParallelShapes(unittest.TestCase):
 # MLA fusion and DSA boundary regression cases.
 
 
-def make_layer(direct=False):
+def make_layer(direct=False, *, latent=4, rope=2, dtype=torch.float16):
     inner = nn.Module()
     inner.num_heads = 2
     inner.q_lora_rank = None if direct else 4
     inner.qk_nope_head_dim = 2
-    inner.qk_rope_head_dim = 2
-    inner.qk_head_dim = 4
-    inner.kv_lora_rank = 4
+    inner.qk_rope_head_dim = rope
+    inner.qk_head_dim = 2 + rope
+    inner.kv_lora_rank = latent
     inner.v_head_dim = 2
     inner.layer_idx = 0
-    inner.q_proj = nn.Linear(8, 8, bias=False)
+    inner.q_proj = nn.Linear(8, inner.num_heads * inner.qk_head_dim, bias=False)
     inner.q_a_proj = nn.Linear(8, 4, bias=False)
     inner.q_a_layernorm = nn.RMSNorm(4)
-    inner.q_b_proj = nn.Linear(4, 8, bias=False)
-    inner.kv_a_proj_with_mqa = nn.Linear(8, 6, bias=False)
-    inner.kv_a_layernorm = nn.RMSNorm(4)
-    inner.kv_b_proj = nn.Linear(4, 8, bias=False)
+    inner.q_b_proj = nn.Linear(4, inner.num_heads * inner.qk_head_dim, bias=False)
+    inner.kv_a_proj_with_mqa = nn.Linear(8, latent + rope, bias=False)
+    inner.kv_a_layernorm = nn.RMSNorm(latent)
+    inner.kv_b_proj = nn.Linear(latent, 8, bias=False)
     inner.o_proj = nn.Linear(4, 8, bias=False)
-    inner.to(device="meta", dtype=torch.float16)
+    inner.to(device="meta", dtype=dtype)
     return MultiheadLatentAttentionTensorCast(
         MlaConfig(module_name="TinyMla"),
         inner,
@@ -742,6 +744,178 @@ def test_forward_kernel_ownership(monkeypatch, enabled, prefill, decode, direct)
         assert event.op_invoke_info.kwargs["is_decode_values"] == phases
         assert event.op_invoke_info.out[4].shape == (prefill, 2, 4)
         assert event.op_invoke_info.out[5].shape == (decode, 2, 6)
+
+
+@pytest.mark.parametrize(
+    "mode,lengths,phases,pcp_mode",
+    [
+        pytest.param("prepared", [2, 1], [False, True], None, id="mixed-prepared"),
+        pytest.param("prepared", [1, 1, 1], [True] * 3, None, id="decode-prepared"),
+        pytest.param("unfused", [2, 1], [False, True], None, id="mixed-unfused"),
+        pytest.param("unfused", [1, 1, 1], [True] * 3, None, id="decode-unfused"),
+        pytest.param("hif8", [2, 1], [False, True], None, id="mixed-hif8"),
+        pytest.param("hif8", [1, 1, 1], [True] * 3, None, id="decode-hif8"),
+        pytest.param("missing_prolog", [2], [False], None, id="missing_prolog"),
+        pytest.param("missing_kv_postprocess", [2], [False], None, id="missing_kv_postprocess"),
+        pytest.param("legacy", [2], [False], None, id="complete"),
+        pytest.param("legacy", [4], [False], "global", id="global_prefill"),
+        pytest.param("legacy", [4], [True], "global", id="global_decode"),
+    ],
+)
+def test_latent_sparse_execution_cache_and_projection_trace(mode, lengths, phases, pcp_mode, monkeypatch):
+    packed = mode in {"prepared", "unfused", "hif8"}
+    hif8 = mode == "hif8"
+    layer = make_layer(latent=512 if packed else 4, rope=64 if packed else 2, dtype=torch.bfloat16)
+    monkeypatch.setattr(config.compilation.fusion_patterns, "enable_mlapo", packed)
+    layer.prefill_uses_latent_kv = True
+    layer.use_q_absorb_projection_op = packed
+    layer.v_up_projection_quantized = False
+    if packed:
+        layer.kv_b_projection_quantized = False
+    else:
+        layer.pcp_group = ParallelGroup(rank=0, rank_groups=[[0, 1]], global_world_size=2)
+    scale = layer.W_UV.new_ones(1, dtype=torch.float32)
+    layer.quant_config = MultiheadLatentAttentionQuantConfig(
+        quant_type=AttentionQuantType.HIF8 if hif8 else AttentionQuantType.FP8,
+        kv_scale=None if packed else scale,
+        query_scale=scale if packed else None,
+    )
+    row_width, dtype = (656, torch.int8) if packed else (6, torch.float8_e4m3fn)
+    if hif8:
+        row_width, dtype = 576, torch.uint8
+    cache = scale.new_empty(1, 16, row_width, dtype=dtype)
+    hidden = layer.W_UV.new_empty(1, sum(lengths), 8)
+    rope = hidden.new_empty(sum(lengths), layer.qk_rope_head_dim)
+    metadata = AttentionMetadataBase(
+        torch.tensor(list(accumulate(lengths, initial=0))),
+        torch.full((len(lengths),), 8),
+        torch.tensor(lengths),
+        slot_mapping=torch.arange(3) if packed else torch.tensor([1, 3]),
+        pcp_slot_mapping=None if packed else torch.tensor([1, 3, 5, 7]),
+        seq_lens_values=[8] * len(lengths),
+        query_lens_values=lengths,
+        is_decode_values=phases,
+    )
+
+    def forward():
+        return layer(hidden, (rope, rope), None, attention_meta=metadata, kv_cache_by_layers=[cache], pcp_mode=pcp_mode)
+
+    ops = torch.ops.tensor_cast
+    if mode != "missing_prolog":
+        monkeypatch.setattr(
+            layer, "_compute_sfa_prolog", lambda x, cos, sin, **_: (*layer._compute_mla_prolog(x, cos, sin), None)
+        )
+    if mode.startswith("missing_"):
+        with pytest.raises(
+            NotImplementedError, match="adapter prolog" if mode == "missing_prolog" else "adapter implementation"
+        ):
+            forward()
+        return
+
+    monkeypatch.setattr(layer, "_postprocess_unfused_mla_kv", lambda kv, rope, cos, sin: (kv, rope))
+    monkeypatch.setattr(layer, "_get_attention_op", lambda **_: ops.mla_sparse_attention_quant)
+    if not hif8:
+        monkeypatch.setattr(
+            layer, "_get_backend_kwargs", lambda _: {"topk_limit": 2, **({"topk_indices": None} if packed else {})}
+        )
+
+        def write_packed(kv, k_rope, cache, meta):
+            ops.sfa_c8_local_cache_write(
+                kv.to(torch.float8_e4m3fn), k_rope, kv.new_empty(3, 4, dtype=torch.float32), cache, meta.slot_mapping
+            )
+
+        def prepare(x, position_embeddings, cache, meta, **_):
+            write_packed(x.new_empty(3, 512), rope, cache, meta)
+            return x.new_empty(3, 2, 576), (x.new_empty(3, 4), x.new_empty(3, 1)), layer.o_proj.weight
+
+        if packed:
+            monkeypatch.setattr(layer, "_write_prefill_mla_cache", write_packed)
+        if mode == "prepared":
+            monkeypatch.setattr(layer, "_prepare_latent_attention", prepare)
+    with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+        output, _ = forward()
+    assert (output.shape, output.dtype) == (hidden.shape, hidden.dtype)
+    events = [event.op_invoke_info for event in runtime.event_list]
+    names = [str(event.func).split(".")[1] for event in events]
+    if not packed:
+        quantized = [
+            (event.args[0].shape, event.out.dtype)
+            for event in events
+            if event.func == ops.quantize.default and event.args[1] is scale
+        ]
+        assert quantized == [((sum(lengths), dim), dtype) for dim in (4, 2)]
+        (write,) = [event for event in events if event.func == ops.siso_reshape_and_cache.default]
+        values, destination, slots = write.args
+        assert destination is cache and (values.shape, values.dtype) == ((4, 6), dtype)
+        torch.testing.assert_close(slots, metadata.pcp_slot_mapping)
+        return
+
+    mixed = not all(phases)
+    assert "mlapo" not in names
+    assert names.count("mla_q_absorb_projection") == int(mode == "unfused")
+    assert names.count("mla_v_up_projection") == 1 + int(mixed and not hif8)
+    assert names.count("hif8_kv_cache_write") == int(hif8)
+    assert names.count("sfa_c8_local_cache_write") == int(not hif8)
+    if not hif8:
+        attention = names.index("mla_sparse_attention_quant")
+        assert names.index("sfa_c8_local_cache_write") < attention
+        sparse = events[attention]
+        assert sparse.kwargs["packed_sparse_kv"] and sparse.kwargs.get("prefill_latent_kv", False) == mixed
+        q = sparse.args[0]
+        assert q.shape == (3, 2, 66 if mode == "unfused" and not mixed else 576)
+        assert q.dtype == (torch.float8_e4m3fn if mode == "unfused" else hidden.dtype)
+        assert [part.shape for part in sparse.out] == [(2, 2, 512) if mixed else (0, 2, 2), (1 if mixed else 3, 2, 512)]
+
+
+@pytest.mark.parametrize(
+    "model_type,norm_dtype,separate_keys,compute_topk",
+    [
+        ("glm_moe_dsa", torch.float32, False, False),
+        ("deepseek_v32", torch.bfloat16, False, False),
+        ("deepseek_v32", torch.bfloat16, True, False),
+        ("deepseek_v32", torch.bfloat16, True, True),
+    ],
+)
+def test_sparse_indexer_norm_and_key_rows(model_type, norm_dtype, separate_keys, compute_topk):
+    base = make_layer(dtype=torch.bfloat16)
+    inner = TestDeepseekSparseAttentionIndexer._make_indexer_inner(torch.bfloat16).to("meta", torch.bfloat16)
+    base._inner.config = SimpleNamespace(model_type=model_type)
+    base._inner.indexer = inner
+    indexer = DeepseekSparseAttention(base.mla_config, base._inner, base.tp_group).indexer
+    hidden = base.W_UV.new_empty(1, 2, 16)
+    rope = hidden.new_empty(2, 4)
+    key_rope = hidden.new_empty(3, 4)
+    slots = torch.tensor([1, 3, 5])
+    key_inputs = {}
+    if separate_keys:
+        key_inputs = dict(
+            k_hidden=hidden.new_empty(3, 16),
+            k_position_embeddings=(key_rope, key_rope),
+            k_slots=slots,
+            k_parameters=IndexerKeyParameters(inner.wk.weight, inner.k_norm.weight, inner.k_norm.bias, 1e-5, 4),
+        )
+    with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+        result = indexer(
+            hidden,
+            hidden.new_empty(1, 2, 4) if compute_topk else None,
+            (rope, rope),
+            hidden.new_empty(1, 8, 8),
+            compute_topk=compute_topk,
+            **key_inputs,
+        )
+    events = [event.op_invoke_info for event in runtime.event_list]
+    names = [str(event.func).split(".")[1] for event in events]
+    assert names.count("layer_norm") == 1
+    norm = events[names.index("layer_norm")]
+    assert norm.args[0].dtype == norm.args[1].dtype == norm_dtype
+    assert indexer.k_norm.weight.dtype == torch.bfloat16
+    assert names.count("siso_reshape_and_cache") == int(separate_keys)
+    if separate_keys:
+        values, _, actual_slots = events[names.index("siso_reshape_and_cache")].args
+        assert values.shape == (3, 8)
+        torch.testing.assert_close(actual_slots, slots)
+    assert names.count("dsa_indexer") == int(compute_topk)
+    assert (result.shape if result is not None else None) == ((1, 2, 2) if compute_topk else None)
 
 
 @pytest.mark.parametrize("module", ["text_generate", "throughput_optimizer"])

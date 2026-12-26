@@ -73,8 +73,11 @@ def _(
     sin: torch.Tensor,
     is_neox: bool = True,
     transpose_output: bool = True,
+    *,
+    rope_head_dim: int = -1,
 ) -> torch.Tensor:
     """Return single-RoPE output metadata, optionally transposing BHSD to BSHD."""
+    # rope_head_dim affects the estimator, not the output shape or layout.
     del cos, sin, is_neox
     if transpose_output:
         # The fused op converts its BHSD input layout to BSHD.

@@ -18,6 +18,7 @@ import logging
 import math
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
+from numbers import Real
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -530,6 +531,12 @@ def _(
     return properties
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.sfa_c8_cache_index_select.default)
+def _sfa_c8_cache_index_select_properties(info):
+    rows, slots = info.args
+    return OpInvokeInfo(torch.ops.aten.index_select.default, (rows, 0, slots), {}, info.out).get_perf_properties()
+
+
 @OpInvokeInfo.register_op_properties(torch.ops.aten.index_select.default)
 def _(
     op_invoke_info: OpInvokeInfo,
@@ -635,6 +642,25 @@ def _(
 
     properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={2})
     properties.memory_write_bytes += bytes_of_tensor(key, kv_cache.dtype) + bytes_of_tensor(value, kv_cache.dtype)
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.sfa_c8_local_cache_write.default)
+def _sfa_c8_local_cache_write_properties(info):
+    properties = info.get_memory_access_properties(exclude_input_ids={3})
+    properties.memory_write_bytes += sum(bytes_of_tensor(tensor) for tensor in info.args[:3])
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.indexer_cache_scatter.default)
+def _indexer_cache_scatter_properties(info):
+    args = get_named_args(info)
+    cache = args["cache"]
+    valid_rows = info.indexer_cache_scatter_valid_rows
+    if valid_rows is None:
+        valid_rows = args["indices"].numel()
+    properties = info.get_memory_access_properties(exclude_input_ids={"cache"})
+    properties.memory_write_bytes += bytes_of_elements(valid_rows * cache.size(-1), cache.dtype)
     return properties
 
 
@@ -1015,9 +1041,13 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     assert isinstance(cos, torch.Tensor)
     assert isinstance(sin, torch.Tensor)
     properties = op_invoke_info.get_memory_access_properties()
-    # The fused pattern converts x to FP32 before its two multiplies and one add per output element.
+    # The fused pattern converts x to FP32 before its two multiplies and one add per rotated element.
     compute_dtype = torch.promote_types(torch.float32, torch.promote_types(cos.dtype, sin.dtype))
-    _accumulate_compute_ops(properties, compute_dtype, gp_ops=x.numel() * 3)
+    rope_dim = get_named_args(op_invoke_info).get("rope_head_dim", -1)
+    rotary_elements = x.numel()
+    if rope_dim >= 0 and x.shape[-1] != 0:
+        rotary_elements = rotary_elements // x.shape[-1] * rope_dim
+    _accumulate_compute_ops(properties, compute_dtype, gp_ops=rotary_elements * 3)
     return properties
 
 
@@ -1476,6 +1506,25 @@ def _mla_metadata_sparse_attn_len(kv_cache: torch.Tensor, block_table, sparse_to
     return attn_len
 
 
+def _mla_lengths_unavailable(seq_lens: torch.Tensor, query_lens: torch.Tensor, packed_sparse_kv: bool) -> bool:
+    # Packed page-touch accounting consumes host metadata only.
+    return any(
+        _tensor_value_unavailable(t) or (packed_sparse_kv and t.device.type != "cpu") for t in (seq_lens, query_lens)
+    )
+
+
+def _mla_num_heads(info: OpInvokeInfo) -> int:
+    q, projected_kv, absorbed_q = info.args[:3]
+    if info.kwargs.get("prefill_latent_kv", False):
+        return q.size(1)
+    return (absorbed_q if absorbed_q.size(0) > 0 else projected_kv).size(1)
+
+
+def _mla_excluded_inputs(info: OpInvokeInfo) -> set[int]:
+    # Latent prefill uses projected KV only as a shape carrier.
+    return {0, 1, 3, 4} if info.kwargs.get("prefill_latent_kv", False) else {0, 3, 4}
+
+
 def _mla_metadata_properties(
     op_invoke_info: OpInvokeInfo,
     softmax_dtype: torch.dtype,
@@ -1488,14 +1537,13 @@ def _mla_metadata_properties(
     v_head_dim: int,
     kv_lora_rank: int,
     sparse_topk: Optional[int],
+    qk_rope_head_dim: int,
+    kv_read_efficiency_overrides: tuple[Optional[float], Optional[float]] | None = None,
 ) -> OpInvokeInfo.PerformanceProperties:
-    # This path is used only when the runtime length tensors are fake/meta. In
-    # that case we cannot know whether the node is prefill or decode from values,
-    # so estimate both valid MLA shapes and keep the larger compute cost.
-    num_heads = int(absorbed_q.size(1) if absorbed_q.size(0) > 0 else projected_kv.size(1))
+    # Without available runtime lengths, keep the larger of the valid phase costs.
+    num_heads = int(_mla_num_heads(op_invoke_info))
     q_head_dim = int(q.size(2))
     total_tokens = int(q.size(0))
-    qk_rope_head_dim = int(kv_cache.size(-1) - kv_lora_rank)
     prefill_attn_len = _mla_metadata_sparse_attn_len(kv_cache, block_table, sparse_topk)
     decode_attn_len = _mla_metadata_sparse_attn_len(kv_cache, block_table, sparse_topk)
     prefill_context_sum = total_tokens * prefill_attn_len
@@ -1519,7 +1567,7 @@ def _mla_metadata_properties(
         decode_gp_ops = decode_context_sum * num_heads * 4
 
     # Projection outputs cross kernel boundaries; cache traffic is added below.
-    properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={0, 3, 4})
+    properties = op_invoke_info.get_memory_access_properties(exclude_input_ids=_mla_excluded_inputs(op_invoke_info))
     if total_tokens > 0:
         properties.memory_read_bytes += bytes_of_tensor(q) // total_tokens * int(projected_kv.size(0))
     cache_entry_size = bytes_of_elements(kv_cache.size(-1), kv_cache.dtype)
@@ -1531,10 +1579,20 @@ def _mla_metadata_properties(
         batch_size = 1
     # Memory traffic should cover the full cache read upper bound. Using the
     # sparse decode top-k bound here would undercount prefill cache reads.
-    properties.memory_read_bytes += batch_size * _mla_metadata_attn_len(kv_cache, block_table) * cache_entry_size
+    kv_read_bytes = batch_size * _mla_metadata_attn_len(kv_cache, block_table) * cache_entry_size
+    if kv_read_efficiency_overrides is not None:
+        decode, prefill = (override or 1.0 for override in kv_read_efficiency_overrides)
+        has_decode, has_prefill = absorbed_q.size(0) > 0, projected_kv.size(0) > 0
+        # Mixed or unknown phases use the slowest efficiency for the full-cache bound.
+        efficiency = min(decode, prefill) if has_decode == has_prefill else (decode if has_decode else prefill)
+        if efficiency != 1.0:
+            kv_read_bytes /= efficiency
+    properties.memory_read_bytes += kv_read_bytes
 
     _accumulate_compute_ops(properties, q.dtype, mma_ops=max(prefill_fma_ops, decode_fma_ops))
     _accumulate_compute_ops(properties, softmax_dtype, gp_ops=max(prefill_gp_ops, decode_gp_ops))
+    if kv_read_efficiency_overrides is not None:
+        _accumulate_compute_ops(properties, torch.float32, gp_ops=decode_context_sum * kv_lora_rank * 3)
     return properties
 
 
@@ -1784,7 +1842,42 @@ def _sparse_mla_query_tile_count(query_lens: torch.Tensor) -> torch.Tensor:
     return torch.div(query_lens + _SPARSE_MLA_S1_BASE_SIZE - 1, _SPARSE_MLA_S1_BASE_SIZE, rounding_mode="floor")
 
 
-def _estimate_sparse_mla_decode_page_efficiency(sparse_page_count: int) -> float:
+def _expected_sparse_page_touches(length: int, selected: int, page_size: int) -> float:
+    """Expected pages hit when top-k selects token rows without replacement."""
+    if length <= 0 or selected <= 0:
+        return 0.0
+
+    def touch_probability(rows):
+        if selected > length - rows:
+            return 1.0
+        # Probability of missing the page: C(length - rows, selected) / C(length, selected).
+        log_miss = (
+            math.lgamma(length - rows + 1)
+            + math.lgamma(length - selected + 1)
+            - math.lgamma(length - rows - selected + 1)
+            - math.lgamma(length + 1)
+        )
+        return min(max(-math.expm1(log_miss), 0.0), 1.0)
+
+    pages, tail = divmod(length, page_size)
+    touched = pages * touch_probability(page_size)
+    if tail:
+        touched += touch_probability(tail)
+    return min(touched, selected, pages + bool(tail))
+
+
+def _packed_sparse_mla_read_efficiency_overrides() -> tuple[Optional[float], Optional[float]]:
+    config = tensor_cast_config.performance_model.sparse_mla
+    overrides = (config.decode_kv_read_efficiency, config.prefill_kv_read_efficiency)
+    for phase, override in zip(("decode", "prefill"), overrides):
+        if override is not None and (
+            not isinstance(override, Real) or isinstance(override, bool) or not 0.0 < override <= 1.0
+        ):
+            raise ValueError(f"Sparse MLA {phase} KV read efficiency must be in (0, 1], got {override!r}")
+    return overrides
+
+
+def _estimate_sparse_mla_decode_page_efficiency(sparse_page_count: float) -> float:
     """Estimate decode sparse-KV efficiency as clamp(base + scale * log2(page_count / reference), floor, ceil).
     The logarithmic term models random-access overhead being amortized as more useful sparse pages are selected,
     while clamps keep extrapolated very-small and very-large top-k shapes bounded.
@@ -1801,11 +1894,6 @@ def _estimate_sparse_mla_decode_page_efficiency(sparse_page_count: int) -> float
     )
 
 
-def _estimate_sparse_mla_prefill_page_efficiency() -> float:
-    """Return the calibrated sparse-MLA prefill KV-read efficiency. Prefill has many adjacent query tokens and the current paged-cache block size is fixed, so block-size scaling would reduce to a constant and is intentionally omitted."""
-    return _SPARSE_MLA_PAGED_KV_READ_EFFICIENCY_PREFILL
-
-
 def _estimate_sparse_mla_paged_kv_read_breakdown(
     kv_cache: torch.Tensor,
     block_table: Optional[torch.Tensor],
@@ -1814,8 +1902,10 @@ def _estimate_sparse_mla_paged_kv_read_breakdown(
     sparse_topk: Optional[int],
     topk_indices: Optional[torch.Tensor] = None,
     decode_mask: Optional[torch.Tensor] = None,
+    kv_read_efficiency_overrides: tuple[Optional[float], Optional[float]] | None = None,
 ):
     """Break down sparse MLA cache traffic for roofline memory bytes. The helper first caps each request's attention length with sparse_topk, then converts selected KV entries into physical bytes, applies decode/prefill efficiencies separately, and returns effective bytes = physical_bytes / eta so random sparse gathers reduce usable bandwidth without hard-coding a cache level."""
+    packed_sparse_kv = kv_read_efficiency_overrides is not None
     block_size = kv_cache.size(1)
     cache_entry_size = bytes_of_elements(kv_cache.size(-1), kv_cache.dtype)
     # Dense MLA has no sparse index indirection, so physical and effective KV read
@@ -1838,6 +1928,7 @@ def _estimate_sparse_mla_paged_kv_read_breakdown(
             "kv_physical_read_bytes": kv_read_bytes,
             "physical_block_table_read_bytes": block_table_read_bytes,
             "physical_sparse_index_read_bytes": 0,
+            "kv_selected_entries": selected_cache_entries,
         }
 
     # Sparse top-k caps the logical attention length.  This is the useful KV work
@@ -1847,7 +1938,20 @@ def _estimate_sparse_mla_paged_kv_read_breakdown(
         request_total_seq_lens,
         torch.tensor(sparse_topk, device=request_total_seq_lens.device),
     )
-    sparse_page_counts = torch.div(attn_lens + block_size - 1, block_size, rounding_mode="floor")
+    transfer_size = cache_entry_size
+    if packed_sparse_kv:
+        sparse_page_counts = torch.tensor(
+            [
+                _expected_sparse_page_touches(length, selected, block_size)
+                for length, selected in zip(request_total_seq_lens.tolist(), attn_lens.tolist())
+            ],
+            dtype=torch.float64,
+            device=attn_lens.device,
+        )
+        # The gather transfers independently aligned packed records, not entire pages.
+        transfer_size = (cache_entry_size + 31) // 32 * 32
+    else:
+        sparse_page_counts = torch.div(attn_lens + block_size - 1, block_size, rounding_mode="floor")
 
     # raw_* is the unoptimized selected-KV traffic: every query token reads its own
     # sparse KV set.  It is kept for the quant MLA path, whose calibration still uses
@@ -1871,19 +1975,20 @@ def _estimate_sparse_mla_paged_kv_read_breakdown(
     is_prefill = ~is_decode
     decode_entries = int(torch.sum(sparse_cache_entries[is_decode]).item()) if torch.any(is_decode).item() else 0
     prefill_entries = int(torch.sum(sparse_cache_entries[is_prefill]).item()) if torch.any(is_prefill).item() else 0
-    decode_physical_read_bytes = decode_entries * cache_entry_size
-    prefill_physical_read_bytes = prefill_entries * cache_entry_size
+    decode_physical_read_bytes = decode_entries * transfer_size
+    prefill_physical_read_bytes = prefill_entries * transfer_size
 
     # Apply efficiency separately for decode and prefill so mixed batches do not get
     # a single blended coefficient before the physical byte split is known.
     # Formula: physical_bytes = selected_entries * cache_entry_size.
+    decode_override, prefill_override = kv_read_efficiency_overrides or (None, None)
     decode_efficiency = 1.0
     if decode_entries > 0:
-        decode_sparse_page_count = int(torch.max(sparse_page_counts[is_decode]).item())
-        decode_efficiency = _estimate_sparse_mla_decode_page_efficiency(decode_sparse_page_count)
+        decode_sparse_page_count = torch.max(sparse_page_counts[is_decode]).item()
+        decode_efficiency = decode_override or _estimate_sparse_mla_decode_page_efficiency(decode_sparse_page_count)
     prefill_efficiency = 1.0
     if prefill_entries > 0:
-        prefill_efficiency = _estimate_sparse_mla_prefill_page_efficiency()
+        prefill_efficiency = prefill_override or _SPARSE_MLA_PAGED_KV_READ_EFFICIENCY_PREFILL
 
     # Effective bytes are the physical bytes divided by data-movement efficiency; the
     # analytic roofline then treats them as ordinary memory traffic.  Formula:
@@ -1900,23 +2005,22 @@ def _estimate_sparse_mla_paged_kv_read_breakdown(
         sparse_index_read_bytes = selected_cache_entries * _SPARSE_MLA_SPARSE_INDEX_DTYPE_BYTES
         physical_sparse_index_read_bytes = raw_selected_cache_entries * _SPARSE_MLA_SPARSE_INDEX_DTYPE_BYTES
 
-    block_table_read_bytes = 0
-    raw_block_table_read_bytes = 0
-    if block_table is not None:
-        block_table_entries = int(
-            torch.sum(cache_read_query_units.to(sparse_page_counts.dtype) * sparse_page_counts).item()
-        )
-        raw_block_table_entries = int(torch.sum(query_lens.to(sparse_page_counts.dtype) * sparse_page_counts).item())
-        block_table_read_bytes = bytes_of_elements(block_table_entries, block_table.dtype)
-        raw_block_table_read_bytes = bytes_of_elements(raw_block_table_entries, block_table.dtype)
+    def table_read_bytes(query_units):
+        if block_table is None:
+            return 0
+        entries = torch.sum(query_units.to(sparse_page_counts.dtype) * sparse_page_counts).item()
+        if packed_sparse_kv:
+            return entries * block_table.element_size()
+        return bytes_of_elements(int(entries), block_table.dtype)
 
     return {
         "kv_effective_read_bytes": selected_kv_effective_read_bytes,
-        "block_table_read_bytes": block_table_read_bytes,
+        "block_table_read_bytes": table_read_bytes(cache_read_query_units),
         "sparse_index_read_bytes": sparse_index_read_bytes,
         "kv_physical_read_bytes": raw_selected_kv_physical_read_bytes,
-        "physical_block_table_read_bytes": raw_block_table_read_bytes,
+        "physical_block_table_read_bytes": table_read_bytes(query_lens),
         "physical_sparse_index_read_bytes": physical_sparse_index_read_bytes,
+        "kv_selected_entries": selected_cache_entries,
     }
 
 
@@ -1944,13 +2048,17 @@ def _multihead_latent_attention_properties_helper(
     topk_limit = rest[0] if len(rest) > 0 else None
     topk_indices = rest[1] if len(rest) > 1 else None
 
+    packed_sparse_kv = op_invoke_info.kwargs.get("packed_sparse_kv", False)
+    overrides = _packed_sparse_mla_read_efficiency_overrides() if packed_sparse_kv else None
+
     # Extract dimensions from input tensors.
-    num_heads = absorbed_q.size(1) if absorbed_q.size(0) > 0 else projected_kv.size(1)
+    num_heads = _mla_num_heads(op_invoke_info)
     q_head_dim = q.size(2)
-    qk_rope_head_dim = kv_cache.size(-1) - kv_lora_rank
+    # The absorbed query carries logical width, which differs from packed row storage.
+    qk_rope_head_dim = (absorbed_q if packed_sparse_kv else kv_cache).size(-1) - kv_lora_rank
     sparse_topk = topk_indices.shape[-1] if topk_indices is not None else topk_limit
 
-    if _tensor_value_unavailable(request_total_seq_lens) or _tensor_value_unavailable(query_lens):
+    if _mla_lengths_unavailable(request_total_seq_lens, query_lens, packed_sparse_kv):
         return _mla_metadata_properties(
             op_invoke_info,
             softmax_dtype,
@@ -1963,6 +2071,8 @@ def _multihead_latent_attention_properties_helper(
             v_head_dim,
             kv_lora_rank,
             _mla_sparse_topk(topk_limit, topk_indices),
+            int(qk_rope_head_dim),
+            overrides,
         )
 
     # 2. Separate Prefill and Decode Sequences.
@@ -1978,7 +2088,7 @@ def _multihead_latent_attention_properties_helper(
     total_gp_ops = 0
     # Cache/table traffic is added below. Decode consumes absorbed_q; only
     # prefill reads the original query rows.
-    exclude_input_ids = {0, 3, 4}
+    exclude_input_ids = _mla_excluded_inputs(op_invoke_info)
 
     # 3. Calculate FLOPs for the Prefill Phase
     num_prefill_tokens = torch.sum(num_tokens_per_seq[is_prefill]).item()
@@ -2046,8 +2156,9 @@ def _multihead_latent_attention_properties_helper(
         sparse_topk,
         topk_indices,
         is_decode,
+        overrides,
     )
-    if enable_sparse_mla_paged_kv_efficiency:
+    if enable_sparse_mla_paged_kv_efficiency or packed_sparse_kv:
         properties.memory_read_bytes += (
             sparse_mla_paged_kv["kv_effective_read_bytes"]
             + sparse_mla_paged_kv["block_table_read_bytes"]
@@ -2060,10 +2171,14 @@ def _multihead_latent_attention_properties_helper(
             + sparse_mla_paged_kv["physical_sparse_index_read_bytes"]
         )
 
-    compute_ops = properties.compute_ops.setdefault(q.dtype, OpInvokeInfo.ComputeOps())
-    compute_ops.mma_ops = total_fma_ops
-    compute_ops = properties.compute_ops.setdefault(softmax_dtype, OpInvokeInfo.ComputeOps())
-    compute_ops.gp_ops = total_gp_ops
+    if packed_sparse_kv:
+        dequant_ops = sparse_mla_paged_kv["kv_selected_entries"] * kv_lora_rank * 3
+        _accumulate_compute_ops(properties, torch.float32, gp_ops=dequant_ops)
+        _accumulate_compute_ops(properties, q.dtype, mma_ops=total_fma_ops)
+        _accumulate_compute_ops(properties, softmax_dtype, gp_ops=total_gp_ops)
+    else:
+        properties.compute_ops.setdefault(q.dtype, OpInvokeInfo.ComputeOps()).mma_ops = total_fma_ops
+        properties.compute_ops.setdefault(softmax_dtype, OpInvokeInfo.ComputeOps()).gp_ops = total_gp_ops
 
     return properties
 
@@ -2154,11 +2269,7 @@ def _(
 def _calculate_mla_quant_ops(
     op_invoke_info: OpInvokeInfo,
     num_heads: int,
-    q_head_dim: int,
-    kv_lora_rank: int,
-    qk_nope_head_dim: int,
     v_head_dim: int,
-    query_start_loc: torch.Tensor,
     request_total_seq_lens: torch.Tensor,
     query_lens: torch.Tensor,
     out_dtype: torch.dtype,
@@ -2225,9 +2336,6 @@ def _calculate_mla_metadata_quant_ops(
     projected_kv,
     absorbed_q,
     num_heads: int,
-    q_head_dim: int,
-    kv_lora_rank: int,
-    qk_rope_head_dim: int,
     v_head_dim: int,
     sparse_topk: Optional[int],
     out_dtype: torch.dtype,
@@ -2258,16 +2366,12 @@ def _mla_quant_analytic_properties(
 ) -> OpInvokeInfo.PerformanceProperties:
     """Shared analytic properties for dense and sparse quant MLA handlers.
 
-    multihead_latent_attention_quant and mla_sparse_attention_quant decode to the
-    same compute graph (the sparse variant only changes which NPU attention kernel
-    the empirical path maps to, not the analytic FLOP/byte accounting), so they
-    share this body.
+    The packed sparse layout adds gather, KV dequantization and calibrated traffic.
     """
     q = op_invoke_info.args[0]
     projected_kv = op_invoke_info.args[1]
     absorbed_q = op_invoke_info.args[2]
     kv_cache = op_invoke_info.args[3]
-    query_start_loc = op_invoke_info.args[5]
     request_total_seq_lens = op_invoke_info.args[6]
     query_lens = op_invoke_info.args[7]
     v_head_dim = op_invoke_info.args[8]
@@ -2281,30 +2385,20 @@ def _mla_quant_analytic_properties(
     else:
         softmax_dtype = out_dtype
 
-    # Get base properties from helper. Quant MLA keeps selected KV traffic as
-    # physical bytes without sparse-page efficiency expansion until quant SFA
-    # profiles are available for calibrating an effective-byte model.
+    # Unpacked quant MLA keeps raw KV traffic. Packed sparse MLA uses calibrated effective bytes.
     properties = _multihead_latent_attention_properties_helper(
         op_invoke_info,
         softmax_dtype,
         enable_sparse_mla_paged_kv_efficiency=False,
     )
 
-    # Extract dimensions (reuse logic instead of duplicating).
-    # For a real-value prefill-only batch W_UK_T is None (decode weights absent);
-    # derive kv_lora_rank from kv_b_proj instead, mirroring the meta path in
-    # _mla_metadata_properties. The prefill quant ops do not depend on W_UK_T, so
-    # dropping them would understate quant prefill as BF16.
-    num_heads = absorbed_q.size(1) if absorbed_q.size(0) > 0 else projected_kv.size(1)
-    q_head_dim = q.size(2)
-    kv_lora_rank = op_invoke_info.args[9]
-    qk_rope_head_dim = kv_cache.size(-1) - kv_lora_rank
-    qk_nope_head_dim = q_head_dim - qk_rope_head_dim
+    num_heads = _mla_num_heads(op_invoke_info)
 
     # Calculate additional quant/dequant ops
-    if _tensor_value_unavailable(request_total_seq_lens) or _tensor_value_unavailable(query_lens):
-        topk_limit = op_invoke_info.args[10] if len(op_invoke_info.args) > 10 else None
-        topk_indices = op_invoke_info.args[11] if len(op_invoke_info.args) > 11 else None
+    packed_sparse_kv = op_invoke_info.kwargs.get("packed_sparse_kv", False)
+    topk_limit = op_invoke_info.args[10] if len(op_invoke_info.args) > 10 else None
+    topk_indices = op_invoke_info.args[11] if len(op_invoke_info.args) > 11 else None
+    if _mla_lengths_unavailable(request_total_seq_lens, query_lens, packed_sparse_kv):
         total_quant_dequant_ops = _calculate_mla_metadata_quant_ops(
             q,
             kv_cache,
@@ -2312,23 +2406,19 @@ def _mla_quant_analytic_properties(
             projected_kv,
             absorbed_q,
             num_heads,
-            q_head_dim,
-            kv_lora_rank,
-            qk_rope_head_dim,
             v_head_dim,
             _mla_sparse_topk(topk_limit, topk_indices),
             out_dtype,
             q.dtype,
         )
     else:
+        sparse_topk = _mla_sparse_topk(topk_limit, topk_indices) if packed_sparse_kv else None
+        if sparse_topk is not None:
+            request_total_seq_lens = request_total_seq_lens.clamp(max=sparse_topk)
         total_quant_dequant_ops = _calculate_mla_quant_ops(
             op_invoke_info,
             num_heads,
-            q_head_dim,
-            kv_lora_rank,
-            qk_nope_head_dim,
             v_head_dim,
-            query_start_loc,
             request_total_seq_lens,
             query_lens,
             out_dtype,
@@ -3047,6 +3137,7 @@ def _estimate_default_without_static_cost(
     device_profile: DeviceProfile,
     *,
     op_efficiency=None,
+    packed_sparse_kv=False,
 ) -> PerformanceModel.Result:
     if is_view_op(op_invoke_info.func) or is_noop_self_copy_op(op_invoke_info.func, op_invoke_info.args):
         return PerformanceModel.Result(0.0)
@@ -3101,6 +3192,15 @@ def _estimate_default_without_static_cost(
                 f"with {perf_properties.host_to_device_bytes} transfer bytes on {device_profile.name}"
             )
         h2d_time_s = device_profile.host_latency_s + perf_properties.host_to_device_bytes / h2d_bandwidth
+    utilization = None
+    if packed_sparse_kv and (compute_time_s or memory_access_time_s or h2d_time_s):
+        utilization = tensor_cast_config.performance_model.sparse_mla.compute_utilization
+        if not 0.0 < utilization <= 1.0:
+            raise ValueError(f"Sparse MLA compute utilization must be in (0, 1], got {utilization!r}")
+        # The packed kernel overlaps Cube QK/PV with vector gather, unpack and softmax.
+        mma_ops_time_s /= utilization
+        gp_ops_time_s /= utilization
+        compute_time_s = max(mma_ops_time_s, gp_ops_time_s)
     device_work_time_s = max(compute_time_s, memory_access_time_s)
     time_s = (
         h2d_time_s + device_work_time_s
@@ -3121,13 +3221,17 @@ def _estimate_default_without_static_cost(
             "is_compute_bound": compute_time_s > memory_access_time_s,
         },
     )
+    if utilization is not None:
+        result.statistics["sparse_mla_compute_utilization"] = utilization
     return result
 
 
 def _estimate_default(
-    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None
+    op_invoke_info: OpInvokeInfo, device_profile: DeviceProfile, *, op_efficiency=None, packed_sparse_kv=False
 ) -> PerformanceModel.Result:
-    result = _estimate_default_without_static_cost(op_invoke_info, device_profile, op_efficiency=op_efficiency)
+    result = _estimate_default_without_static_cost(
+        op_invoke_info, device_profile, op_efficiency=op_efficiency, packed_sparse_kv=packed_sparse_kv
+    )
     if result.execution_time_s == 0:
         return result
     # An end-to-end efficiency already includes the operator's static cost.
@@ -3151,6 +3255,18 @@ def _estimate_default(
 
 
 register_op_estimator(None, None, supports_op_efficiency=True)(_estimate_default)
+
+
+@register_op_estimator(torch.ops.tensor_cast.mla_sparse_attention_quant.default, None, supports_op_efficiency=True)
+def _estimate_quantized_sparse_mla(info, device_profile, *, op_efficiency=None):
+    result = _estimate_default(
+        info, device_profile, op_efficiency=op_efficiency, packed_sparse_kv=info.kwargs.get("packed_sparse_kv", False)
+    )
+    # Keep the packed diagnostic after the standard roofline statistics.
+    stats = result.statistics
+    if "sparse_mla_compute_utilization" in stats:
+        stats["sparse_mla_compute_utilization"] = stats.pop("sparse_mla_compute_utilization")
+    return result
 
 
 @register_op_estimator(torch.ops.tensor_cast.attention_quant.default, None, supports_op_efficiency=True)
@@ -4285,6 +4401,7 @@ def _estimate_dsa_indexer_paged_cache_read_breakdown(
     is_decode_values: Optional[List[bool]] = None,
     block_tables: Optional[torch.Tensor] = None,
     fp8_mode: bool = False,
+    key_scale: Optional[torch.Tensor] = None,
 ):
     """Break down DSA cache traffic while preserving each request's explicit phase."""
     batch, query_len, _ = hidden_states.shape
@@ -4292,6 +4409,8 @@ def _estimate_dsa_indexer_paged_cache_read_breakdown(
     block_size = indexer_cache.size(1)
     dtype_size = indexer_cache.element_size()
     scale_bytes_per_token = ((head_dim + 127) // 128) * 4 if fp8_mode else 0
+    if key_scale is not None:
+        scale_bytes_per_token = math.prod(key_scale.shape[2:]) * key_scale.element_size()
     bytes_per_historical_token = index_head_dim * dtype_size + scale_bytes_per_token
     historical_effective_read_bytes = 0.0
 
@@ -4306,7 +4425,7 @@ def _estimate_dsa_indexer_paged_cache_read_breakdown(
         logical_cache_block_count = math.ceil(request_seq_len / block_size)
         if is_decode:
             eta = _estimate_dsa_indexer_decode_page_efficiency(logical_cache_block_count)
-            query_units = request_query_len
+            query_units = int(request_query_len > 0) if key_scale is not None else request_query_len
         else:
             eta = _DSA_INDEXER_PAGED_CACHE_READ_EFFICIENCY_PREFILL
             query_units = math.ceil(request_query_len * _DSA_INDEXER_PREFILL_CACHE_READ_QUERY_SCALE)
@@ -5087,6 +5206,7 @@ def _dsa_indexer_properties(op_invoke_info):
         tables,
     )
     score_elements = sum(q_len * seq_len for q_len, seq_len, _ in requests)
+    key_scale = get_named_args(op_invoke_info).get("key_scale")
     cache_traffic = _estimate_dsa_indexer_paged_cache_read_breakdown(
         hidden,
         cache,
@@ -5096,15 +5216,16 @@ def _dsa_indexer_properties(op_invoke_info):
         op_invoke_info.kwargs.get("is_decode_values"),
         tables,
         fp8_mode=is_fp8_dtype(cache.dtype),
+        key_scale=key_scale,
     )
-    properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={2})
+    properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={2, "key_scale"})
     # Per-head score scaling, ReLU, head-weight multiply and head reduction;
     # plus head-weight scaling and token selection. These remain in the core.
     score_mma = 2 * score_elements * heads * dim
     _accumulate_compute_ops(properties, cache.dtype if is_fp8_dtype(cache.dtype) else query.dtype, mma_ops=score_mma)
     _accumulate_compute_ops(
         properties,
-        query.dtype,
+        weights.dtype if key_scale is not None else query.dtype,
         gp_ops=4 * score_elements * heads + tokens * heads + score_elements,
     )
     properties.memory_read_bytes += cache_traffic["historical_effective_read_bytes"]
