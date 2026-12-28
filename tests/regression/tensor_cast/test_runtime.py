@@ -15,6 +15,7 @@
 # -------------------------------------------------------------------------
 
 import json
+import os
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -1832,6 +1833,26 @@ class PerfAnalysisTestCase(PerfAnalysisTestMixin, unittest.TestCase):
             self.assertIn("aten.randn", content)
             self.assertIn("aten.add", content)
             self.assertIn("aten.mul", content)
+
+    def test_export_chrome_trace_rejects_directory_and_missing_parent(self):
+        device_profile = TEST_DEVICE
+        perf_model = AnalyticPerformanceModel(device_profile)
+        with (
+            Runtime(perf_model, device_profile, memory_tracker=MemoryTracker(device_profile)) as runtime,
+            torch.no_grad(),
+        ):
+            x = torch.randn([16], device="meta")
+            _ = x + 1
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self.assertRaisesRegex(ValueError, "must be a file, got a directory"):
+                runtime.export_chrome_trace(tmp_dir)
+            with self.assertRaisesRegex(ValueError, "must be a file, got a directory"):
+                runtime.export_chrome_trace(tmp_dir + os.sep)
+            with self.assertRaisesRegex(ValueError, "must be a file, got a directory"):
+                runtime.export_chrome_trace(os.path.join(tmp_dir, "trace.json") + "/")
+            missing_parent = os.path.join(tmp_dir, "missing", "trace.json")
+            with self.assertRaisesRegex(ValueError, "output directory does not exist"):
+                runtime.export_chrome_trace(missing_parent)
 
     def test_model_cost_with_noop_self_copy(self):
         x = torch.randn([16], device="meta")

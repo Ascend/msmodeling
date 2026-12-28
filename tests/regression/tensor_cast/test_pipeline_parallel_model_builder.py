@@ -22,6 +22,7 @@ import copy
 import contextlib
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1168,12 +1169,14 @@ def test_build_model_allows_vl_profile_with_language_path_for_pipeline(monkeypat
     monkeypatch.setattr(
         model_builder,
         "get_model_profile",
-        lambda model_type: SimpleNamespace(
-            language_module_path="language_model",
-            language_layers_path_str="language_model.layers",
-        )
-        if model_type == "minimax_m3_vl"
-        else None,
+        lambda model_type: (
+            SimpleNamespace(
+                language_module_path="language_model",
+                language_layers_path_str="language_model.layers",
+            )
+            if model_type == "minimax_m3_vl"
+            else None
+        ),
     )
     user_input = UserInputConfig(model_id="fake/model", world_size=4, tp_size=2, pp_size=2)
 
@@ -2893,3 +2896,19 @@ def test_pipeline_stage_config_uses_generic_profile_hook(monkeypatch):
     assert calls == [stage]
     assert local.hf_config.get_text_config().adapter_stage_start == 3
     assert not hasattr(cfg.hf_config.get_text_config(), "adapter_stage_start")
+
+
+def test_pipeline_export_chrome_trace_rejects_directory_and_missing_parent(tmp_path):
+    from tensor_cast.pipeline_parallel import PipelineRunner
+
+    with pytest.raises(ValueError, match="must be a file, got a directory"):
+        PipelineRunner.export_chrome_trace(str(tmp_path), [])
+    with pytest.raises(ValueError, match="must be a file, got a directory"):
+        PipelineRunner.export_chrome_trace(str(tmp_path) + os.sep, [])
+    with pytest.raises(ValueError, match="must be a file, got a directory"):
+        PipelineRunner.export_chrome_trace(str(tmp_path / "trace.json") + "/", [])
+    with pytest.raises(ValueError, match="output directory does not exist"):
+        PipelineRunner.export_chrome_trace(str(tmp_path / "missing" / "trace.json"), [])
+    path_output = tmp_path / "trace_path.json"
+    PipelineRunner.export_chrome_trace(path_output, [])
+    assert path_output.is_file()

@@ -19,6 +19,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -41,6 +42,22 @@ from .performance_model.op_efficiency import annotate_efficiency_invocations
 from .performance_model.op_invoke_info import OpInvokeInfo, Region, RegionIdentityRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def validate_chrome_trace_path(trace_file: str | os.PathLike) -> None:
+    """Reject chrome-trace output paths that cannot be opened as a regular file."""
+    path_text = os.fspath(trace_file)
+    # Check the trailing separator before abspath() strips it: "out/" and
+    # "out" name the same directory, but only the former tells us the caller
+    # intended a directory even when it does not exist yet.
+    if path_text.endswith(("/", "\\")):
+        raise ValueError(f"chrome trace output path must be a file, got a directory: {trace_file}")
+    if os.path.isdir(path_text):
+        raise ValueError(f"chrome trace output path must be a file, got a directory: {trace_file}")
+    parent = os.path.dirname(os.path.abspath(path_text))
+    if parent and not os.path.isdir(parent):
+        raise ValueError(f"chrome trace output directory does not exist: {parent}")
+
 
 _current_runtime = threading.local()
 _META_DEVICE_COMPATIBLE_FUNCS = {
@@ -917,6 +934,7 @@ class Runtime(TorchDispatchMode):
         # Write the final JSON object to the specified file
 
         if isinstance(trace_file, str):
+            validate_chrome_trace_path(trace_file)
             f = open(trace_file, "w", encoding="utf-8")  # noqa: SIM115
             file_context = f
         else:

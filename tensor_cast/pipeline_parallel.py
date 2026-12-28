@@ -35,7 +35,7 @@ from .model_config import ModelConfig, ParallelConfig
 from .memory_accounting import CacheMemoryInventory, ple_ngram_bytes_for_root
 from .performance_model.memory_tracker import MemoryTracker
 from .performance_model.utils import bytes_of_tensor
-from .runtime import Runtime
+from .runtime import Runtime, validate_chrome_trace_path
 
 
 class UnsupportedPPConfigurationError(ValueError):
@@ -1372,6 +1372,7 @@ class PipelineRunner:
 
     @staticmethod
     def export_chrome_trace(path: str, trace_events: list[dict]) -> None:
+        validate_chrome_trace_path(path)
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"displayTimeUnit": "ms", "traceEvents": trace_events}, f)
         summary = _pipeline_trace_layout_summary(trace_events)
