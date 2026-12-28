@@ -403,6 +403,8 @@ Microbench Run Script 生成器——从 profiling CSV 生成可在 NPU 上重�
 
 ### Quick start
 
+仅询问 P/D 实例配比时默认走仿真规划。明确要求上机测量或按已有实测容量计算时，使用 `optix-assistant` 的 PD 配比模式。
+
 提出“比较两种硬件”“搜索 Qwen 32B 最佳 TP”“做 PD 分离能力评估”“算 P/D 实例配比”等请求时，agent 会识别 aggregation、disagg 或 PD ratio 模式，补齐 SLO 和搜索空间，并在确认后执行。
 
 ### Key constraints

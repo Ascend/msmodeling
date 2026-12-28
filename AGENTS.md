@@ -67,10 +67,10 @@ GitCode 配置：
 | `model-adaptation-validation-workflow` | "模型适配精度闭环"、"串联模型适配和算子防护网"、"只跑算子精度防护网"、"只检查 Shape/dtype"、"只做实测分层对账" | 从自然语言渐进问参或现有 case 恢复；支持完整流程及 adaptation-only、semantic-only、profiling-only、calibration-only 独立模式 |
 | `model-adaptation-calibration-loop` | "人工确认算子映射"、"修正适配直到校对通过" | 审查非通过项、记录映射决策、最小修复适配代码并循环复验 |
 | `text-generate-executor` | "跑 text_generate"、"验证 best row"、"导出 trace" | 生成并执行 `python -m cli.inference.text_generate` 单点验证命令 |
-| `throughput-optimizer-executor` | "搜索最佳 TP/EP"、"硬件对比"、"PD 配比优化" | 生成并执行 `python -m cli.inference.throughput_optimizer` 吞吐规划命令 |
+| `throughput-optimizer-executor` | "搜索最佳 TP/EP"、"硬件对比"、"PD 配比优化"、"算几 P 几 D" | 只问配比且未指定实测、未提供实测容量时，默认走仿真规划。生成并执行 `python -m cli.inference.throughput_optimizer` 吞吐规划命令 |
 | `throughput-optimizer-explainer` | "结果是否合理"、"为什么硬件不同"、"Cube/Vec/Comm/Mem 瓶颈" | 解释 optimizer 结果，并将 best row 映射到 `text_generate` 验证命令 |
 | `optix-deploy` | "部署 optix"、"安装服务化自动寻优工具" | 安装并验证 msmodeling optix 服务化自动寻优工具 |
-| `optix-assistant` | "optix 寻优"、"optix 调参"、"跑一轮参数优化"、"optix agent 模式"、配置 config.toml、推荐 optix 参数 | OptiX 服务化实测参数自动寻优完整闭环（config/PSO/agent 三模式）：config 预检、上下文采集、方法卡参数选择、候选生成、执行、收敛、判优、最佳配置导出。**入口先读 `SKILL.md`**（路由与共享前置）；PSO 模式接 `references/pso-mode.md`；agent 模式接 `workflows/agent.md`（阶段细节随 `workflows/` 下 environment-preparation/execution-validation/data-analysis 阅读），含 `use_request_rate_calibration=false` 等 agent 模式专属约定，避免重新理解项目。agent 模式的候选生成与失败恢复结合 `knowledge/` 知识库。旧 `optix-config`/`optix-param-recommend` 已删除并归并至此 |
+| `optix-assistant` | "上机测 PD 配比"、"测量 PD 配比"、"按已有实测容量算配比"、"测 1P1D 容量"、"测纯 P/D 容量"、"测纯 P 容量"、"测纯 D 容量"、"optix 寻优"、"optix 调参"、"跑一轮参数优化"、"optix agent 模式"、配置 config.toml、推荐 optix 参数 | **入口先读 `SKILL.md`**，按 config、PSO、agent、PD 配比四种意图分流。PD 配比走 `workflows/pd-ratio.md`，仅计算时按已有实测容量枚举配比，明确要求实测时才部署 1P1D 和 Proxy。config 预检、上下文采集、方法卡参数选择、候选生成、执行、收敛、判优、最佳配置导出。PSO 模式接 `references/pso-mode.md`；agent 模式接 `workflows/agent.md`（阶段细节随 `workflows/` 下 environment-preparation/execution-validation/data-analysis 阅读），含 `use_request_rate_calibration=false` 等 agent 模式专属约定，避免重新理解项目。agent 模式的候选生成与失败恢复结合 `knowledge/` 知识库。旧 `optix-config`/`optix-param-recommend` 已删除并归并至此 |
 | `sig-review` | "请求检视"、"启动合入"、"检视PR {number}"、"review PR {number}"、"分析PR {number}的检视意见" | 评论 /merge 启动合入流程（后台 MergeTrack 工具跟踪后续状态）、代码检视、检视意见分析，不指派 assignee，支持 cursor/claude code/opencode/codex 等各类 agent |
 
 完整工作流负责组合能力；Issue、PR、Pipeline 和领域 Skills 仍可被独立触发。
@@ -171,7 +171,7 @@ python scripts/ai/resolve_repository_context.py --json
 | `throughput-optimizer-executor` | 搜索并行策略和吞吐配置 |
 | `throughput-optimizer-explainer` | 解释结果与瓶颈 |
 | `optix-deploy` | 部署 OptiX |
-| `optix-assistant` | OptiX 服务化实测参数自动寻优闭环（PSO/agent） |
+| `optix-assistant` | 配置管理、PSO 与 agent 寻优、PD 单组容量测量与配比计算 |
 
 Skill 开发要求：
 

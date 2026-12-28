@@ -34,6 +34,8 @@ OptiX的主要能力包括：
 | [Agent 方式](../quick_start/optix_agent_pd_disaggregation.md)（推荐） | 通过对话提供需求；大模型结合调优知识库和环境约束生成候选，OptiX执行实测，Agent根据结果分析瓶颈并决定下一轮方案。 | 希望通过对话开展寻优，结合实测分析调整方向并了解方案依据。需准备可执行命令的Agent工具及可访问的模型服务。 |
 | [命令行方式](../quick_start/optix_pso_pd_disaggregation.md) | 手工配置搜索参数和范围，运行命令；OptiX使用粒子群优化（PSO）算法生成候选，并根据实测结果迭代搜索。 | 适合希望通过配置文件和命令控制搜索过程，或无法访问Agent模型服务、使用内网或离线环境的场景。 |
 
+只需测量单组容量或按已有容量计算配比时，参见[测量 PD 配比](../quick_start/optix_agent_pd_disaggregation.md#measure-pd-ratio)。
+
 ## 4. 参考资料
 
 - [插件、安装与寻优模式](optix/plugin_and_modes.md)

@@ -11,7 +11,7 @@
 ## 归属定义
 
 - `shared-precheck` — 共享前置：PSO / agent 两种寻优模式执行（config 模式只走 config_writer，见 SKILL.md"共享前置流程"）
-- `config-write` — config.toml 写入执行器：三种模式都可能调用
+- `config-write` — config.toml 写入执行器：config、PSO 和 agent 模式可调用
 - `pso` — 仅 PSO 分支使用（references/pso-mode.md）
 - `agent` — 仅 agent 分支使用（workflows/ 下流程文件）
 - `lib` — 共享库，不单独执行

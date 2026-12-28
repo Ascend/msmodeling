@@ -1,6 +1,6 @@
 ---
 name: optix-assistant
-description: optix 寻优统一入口。当用户需要初始化或修改 config.toml、推荐 MindIE/vLLM 寻优参数与搜索范围、执行 PSO 参数寻优、或使用 agent 模式闭环调优时使用。agent 模式的候选生成与失败恢复必须结合 knowledge 知识库（方法卡路由 + 组合合法性校验）。触发词：寻优、参数推荐、生成寻优范围、配置 config.toml、config_writer、agent 模式寻优、推荐 optix 参数。
+description: optix 寻优统一入口。支持独立 PD 配比、1P1D 容量测量、纯 P/D 压测与配比推荐。当用户需要初始化或修改 config.toml、推荐 MindIE/vLLM 寻优参数与搜索范围、执行 PSO 参数寻优、或使用 agent 模式闭环调优时使用。agent 模式的候选生成与失败恢复必须结合 knowledge 知识库（方法卡路由 + 组合合法性校验）。触发词：寻优、参数推荐、生成寻优范围、配置 config.toml、config_writer、agent 模式寻优、推荐 optix 参数、上机测 PD 配比、测量 PD 配比、按已有实测容量算配比、测 1P1D 容量、测纯 P/D 容量、测纯 P 容量、测纯 D 容量。
 metadata:
   version: 0.2.0
   source: https://gitcode.com/Ascend/msmodeling/pull/778
@@ -11,13 +11,16 @@ metadata:
 
 ## 定位
 
-msmodeling optix 寻优的唯一用户入口，覆盖三种意图：
+msmodeling optix 寻优的唯一用户入口，覆盖四种意图：
 
 | 模式 | 用户意图 | 流程文档 |
 |---|---|---|
 | **config 模式** | 只想初始化/修改 config.toml，不跑寻优 | 本节「入口」→ config 分支（流程内联，无独立文档） |
 | **PSO 模式** | 用 optix 内置 PSO 做参数寻优 | 共享前置 → `references/pso-mode.md` |
 | **agent 模式** | AI agent 逐轮生成候选的闭环调优 | 共享前置 → `workflows/agent.md`（执行按 workflows/ 下阶段流程文件编排） |
+| **PD 配比模式** | 测量 1P1D 容量或按已有容量计算 P:D 实例数 | [PD 配比](workflows/pd-ratio.md) |
+
+PD 配比模式在意图识别后直接进入独立流程。缺少部署模板时可查 `case-knowledge`。下述部署约束、寻优决策规则和共享前置流程仅适用于原有模式。
 
 agent 多机混部使用原 `multihost_infer` 插件；进入该场景先读 [多机约定](references/multihost.md)。
 
@@ -36,7 +39,7 @@ agent PD 分离先读 [PD 部署搜索约定](references/pd.md)，使用原 `vll
    `context.round-N.attempt-M.json` 覆盖回写，并换新 attempt。
 5. 运行目录不得建在 msmodeling 源码树内（runner 与配置生成器都会拒绝）。
 
-三种模式共享同一条前置链（见下「共享前置流程」），差异只在执行分支。
+config、PSO 和 agent 模式共享同一条前置链（见下「共享前置流程」），差异只在执行分支。
 
 ## Agent 决策与参数来源
 
@@ -77,12 +80,15 @@ agent PD 分离先读 [PD 部署搜索约定](references/pd.md)，使用原 `vll
 **第一条消息必须完成模式判定，禁止默认选模式。**
 
 1. 意图明确时直接进入对应模式：
+   - "按已有实测容量算配比"或提供实测容量后问“算几 P 几 D” → **PD 配比模式**，只计算时直接按 [已有容量计算配比](workflows/pd-ratio.md) 核对输入并计算。仅在用户明确要求实测时进入部署流程。
+   - 用户询问配比时，若只问“算几 P 几 D”或仅给出模型、硬件和业务负载，未指定实测且未提供实测容量时，转到 `throughput-optimizer-executor` 做仿真规划。
+   - "上机测 PD 配比 / 测量 PD 配比 / 测 1P1D 容量 / 测纯 P 或纯 D 容量" → **PD 配比模式**，按 [PD 配比](workflows/pd-ratio.md) 自主检查，一次性补齐必要信息，再直接拉起 1P1D 和 Proxy，连续测量、调档并计算配比。明确要求完整 PD 参数寻优时走 agent 模式。
    - "改下 config.toml / 加个搜索参数 / 配置 benchmark" → config 模式
      （流程：0a 确认 benchmark（如涉及）→ `config_writer.py --set/--target-field` 字段操作
      写后 `--check-only` 复检退出 0 → 结束）
    - "寻优 / 跑一轮参数优化" → 先问 PSO 还是 agent（用户不了解区别时给一句话对比：PSO 快、全自动、无 agent 成本；agent 慢、可解释、能吸收经验做方向决策）
    - "推荐参数/范围"（明确不跑）→ 按 PSO 分支只输出推荐，不启动 optix
-2. 意图模糊（如"帮我调优服务"）→ 列出三种模式让用户选。
+2. 意图模糊（如"帮我调优服务"）→ 列出四种模式让用户选。
 3. 选定 agent 模式后，再按 `workflows/agent.md` 选择"全自动/交互式"。
 
 ## 共享前置流程（两种寻优模式强制，config 模式跳过采集）
@@ -119,6 +125,7 @@ agent PD 分离先读 [PD 部署搜索约定](references/pd.md)，使用原 `vll
 
 ## 完成标准
 
+- PD 配比模式：交付配比结果或待补项。实测时归档测量证据，单侧任务交付该侧容量结果。
 - config 模式：config.toml 通过 TOML 校验 + config_writer --check-only 退出 0（preflight 为 agent 模式门禁，config 模式不执行）
 - PSO 模式：optix 正常启动且消费写入的搜索空间
 - agent 模式：optix agent 模式跑通至少一轮并写回 results

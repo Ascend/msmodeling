@@ -119,6 +119,8 @@ uv pip uninstall msmodeling
 
 ### 4.1 Agent 模式工作方式
 
+[测量 PD 配比](../../quick_start/optix_agent_pd_disaggregation.md#measure-pd-ratio)可通过 `optix-assistant` 独立完成。Agent 可按已有容量计算配比，或按实测请求部署 1P1D 和 Proxy。P、D 默认统计正式轮全部请求，排除独立预热轮。此功能无需设置 `optimizer_strategy`。
+
 PD 分离 Agent 模式的安装与使用步骤见[从环境准备到 Agent 驱动的 PD 分离寻优](../../quick_start/optix_agent_pd_disaggregation.md)。
 
 Agent 模式从 `[agent_optimizer].run_dir` 对应的运行目录读取 AI agent 生成的候选文件 `candidates.round-N.json`，校验通过后逐个执行实测，并写回 `results.round-N.json` 与 `progress.round-N.json`。多轮执行时，缺少下一轮候选文件就会在本轮结束后退出。收敛退出需同时满足趋势条件（连续 `convergence_rounds` 轮改善幅度低于 1%）与覆盖条件（已完成轮次不少于 `min_rounds`、已完成 trial 不少于 `min_trials`），并受 `max_rounds` 轮数上限约束，每轮 trial 执行受 `time_limit_minutes` 时长限制。
