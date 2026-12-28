@@ -407,7 +407,7 @@ python -m cli.inference.video_generate Wan-AI/Wan2.2-T2V-A14B-Diffusers \
   --width 1280 \
   --frame-num 129 \
   --sample-step 50 \
-  --num-devices 8 \
+  --num-devices 4 \
   --ulysses-size 4 \
   --dtype float16
 ```
@@ -470,7 +470,7 @@ python -m cli.inference.video_generate Wan-AI/Wan2.2-T2V-A14B-Diffusers \
   --device ATLAS_800_A2_280T_32G_PCIE \
   --batch-size 1 \
   --seq-len 128 \
-  --chrome-trace-file trace/video.json
+  --chrome-trace-file <path>/video.json
 ```
 
 After generation, you can open it in the Chrome browser:
@@ -907,10 +907,6 @@ cd web_ui/frontend && npm install
 # Start (a single command starts the frontend and backend concurrently)
 python web_ui/main.py
 ```
-
-### 9.4 Form Configuration Development
-
-Form fields are defined in `web_ui/frontend/src/config/forms/*.ts` (the source of truth). During the build, `npm run gen:schemas` generates data-only JSON for the backend schema_registry to load. After you modify fields, you must bump the version number.
 
 ---
 
