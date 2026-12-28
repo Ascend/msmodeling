@@ -523,7 +523,11 @@ class UserInputConfig:
             prefill_context_parallel_size=self.pcp_size,
         )
 
-    def get_quant_config(self, model_type: Optional[str] = None) -> QuantConfig:
+    def get_quant_config(
+        self,
+        model_type: Optional[str] = None,
+        num_mtp_layers: Optional[int] = None,
+    ) -> QuantConfig:
         if (
             self.quantize_linear_action == QuantizeLinearAction.DISABLED
             and self.quantize_non_expert_linear_action == QuantizeLinearAction.DISABLED
@@ -559,7 +563,7 @@ class UserInputConfig:
             model_type=model_type,
             linear_overrides=self.quantization_overrides,
             from_description=self.quantization_is_description,
-            num_mtp_layers=self.num_mtp_tokens,
+            num_mtp_layers=self.num_mtp_tokens if num_mtp_layers is None else num_mtp_layers,
             **extra_kwargs,
         )
 

@@ -207,6 +207,12 @@ class ModelProfile:
     # Used to identify blocks responsible for predicting future tokens (e.g., DeepSeekV3DecoderLayer).
     # Leave as None if the model does not support MTP.
     mtp_block_module_name: Optional[str] = None
+    mtp_attention_layer_type: Optional[str] = None
+    """Attention layer type used for appended MTP blocks; None keeps the final target layer type."""
+    mtp_share_target_lm_head: bool = False
+    """Reuse the target model's LM head for MTP instead of allocating another vocab projection."""
+    mtp_use_native_block_count: bool = False
+    """Resolve physical MTP blocks from checkpoint num_nextn_predict_layers instead of rollout depth."""
 
     # --- MLA (Multi-head Latent Attention) Configuration ---
 
@@ -360,6 +366,9 @@ class ModelProfile:
         return MtpConfig(
             num_mtp_layers=num_mtp_layers,
             mtp_block_module_name=self.mtp_block_module_name,
+            num_speculative_tokens=num_mtp_layers,
+            mtp_attention_layer_type=self.mtp_attention_layer_type,
+            share_target_lm_head=self.mtp_share_target_lm_head,
         )
 
     def build_mla_config(self) -> Optional[MlaConfig]:

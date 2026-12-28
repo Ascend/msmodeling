@@ -422,6 +422,11 @@ class TransformerModel(ModelWrapperBase):
                     quantize_model(self)
                     shard_model(self)
 
+                # Bind after quantization and sharding so MTP uses the exact
+                # target LM head module selected for the main model. GLM-5.3
+                # Flash checkpoints omit a draft-owned head.
+                self._inner.bind_shared_lm_head_if_needed()
+
         logger.info("Loading model weights")
         self.load_weights()
 

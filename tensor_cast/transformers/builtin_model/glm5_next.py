@@ -194,6 +194,10 @@ GLM5_NEXT_VISUAL_CONFIG = resolve_visual_config(
 register_model_profile(
     ModelProfile(
         model_type="glm5_next",
+        mtp_block_module_name="Glm5NextTextDecoderLayer",
+        mtp_attention_layer_type="deepseek_sparse_attention",
+        mtp_share_target_lm_head=True,
+        mtp_use_native_block_count=True,
         moe_module_name="Glm5NextTextMoE",
         moe_num_experts_key=["text_config", "n_routed_experts"],
         moe_gate_returns_raw_logits=False,

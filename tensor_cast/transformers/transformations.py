@@ -142,15 +142,15 @@ def apply_pcp_mtp_layer_types(hf_config, num_mtp_layers: int, pcp_size: int) -> 
     The checkpoint config lists only the 45 main layers, so the caller appends
     the final main layer type for each MTP block. The measured PCP MTP step runs
     MLA, not KDA, so the appended entries are replaced when PCP is enabled. The
-    correction is PCP-only: the non-PCP MTP path keeps its existing layer type.
+    correction remains for PCP configs whose profile does not declare an explicit
+    MTP attention layer type.
     """
     layer_types = getattr(hf_config, "layer_types", None)
-    if pcp_size <= 1 or not isinstance(layer_types, list) or not layer_types:
+    if pcp_size <= 1 or not isinstance(layer_types, list) or not layer_types or num_mtp_layers <= 0:
         return
     if getattr(hf_config, "model_type", None) not in ("glm5_next", "glm5_next_text"):
         return
-    mtp_start = len(layer_types) - num_mtp_layers
-    layer_types[mtp_start:] = ["deepseek_sparse_attention"] * num_mtp_layers
+    layer_types[-num_mtp_layers:] = ["deepseek_sparse_attention"] * num_mtp_layers
 
 
 def maybe_enable_mtp(model: "ModelWrapperBase") -> "ModelWrapperBase":
@@ -172,12 +172,13 @@ def maybe_enable_mtp(model: "ModelWrapperBase") -> "ModelWrapperBase":
             mtp_config.mtp_block_module_name = type(layers[-1]).__name__
 
     if hasattr(hf_config, "layer_types") and isinstance(hf_config.layer_types, list) and hf_config.layer_types:
-        hf_config.layer_types.extend([hf_config.layer_types[-1]] * mtp_config.num_mtp_layers)
+        mtp_layer_type = mtp_config.mtp_attention_layer_type or hf_config.layer_types[-1]
+        hf_config.layer_types.extend([mtp_layer_type] * mtp_config.num_mtp_layers)
         # GLM-5.3-Flash keeps a full-attention MTP block: the measured PCP MTP
         # step runs MLA on [7680, 64, 512]. The checkpoint config only lists the
         # 45 main layers, so appending the last main layer's type would make the
-        # block a KDA layer instead. Restrict the correction to PCP so the
-        # non-PCP MTP path keeps its existing layer type.
+        # block a KDA layer instead. The PCP correction keeps legacy configs
+        # aligned even when no explicit MTP attention layer type is declared.
         parallel_config = getattr(model.model_config, "parallel_config", None)
         pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1) if parallel_config is not None else 1
         apply_pcp_mtp_layer_types(
@@ -616,7 +617,21 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         # gathered prompt and the rest own one replicated token. Region replay
         # would bill the prefill shape for every step, so the block must run for
         # real under PCP even without torch.compile.
-        reuse_layers(model._inner.mtp.layers)
+        #
+        # Single-token draft replay and physical block cycling have the same
+        # property: later steps see fewer tokens or re-run the same block. A
+        # region marker cannot be entered twice in one Runtime, so keep the MTP
+        # layers unwrapped whenever either condition applies.
+        mtp_config = getattr(model.model_config, "mtp_config", None)
+        mtp_cycles_blocks = bool(
+            mtp_config is not None and mtp_config.speculative_token_count > mtp_config.num_mtp_layers
+        )
+        from tensor_cast import config as tensor_cast_config
+
+        draft_model_type = getattr(effective_hf_config, "model_type", None) or outer_model_type
+        draft_single_token = tensor_cast_config.performance_model.is_mtp_draft_single_token(draft_model_type)
+        if not mtp_cycles_blocks and not draft_single_token:
+            reuse_layers(model._inner.mtp.layers)
     # DFlash/DSpark draft: do NOT wrap with RegionMarker/CopyLayer.
     # Under torch.compile, draft mark_region_begin / copy_region are frequently DCE'd
     # (identity custom ops) while mark_region_end remains — breaking Runtime pairing and

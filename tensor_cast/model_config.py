@@ -594,6 +594,10 @@ class MtpConfig:
     # class name as the mtp block module name
     mtp_block_module_name: Optional[str] = None
     num_speculative_tokens: Optional[int] = None
+    mtp_attention_layer_type: Optional[str] = None
+    """Attention layer type for appended MTP blocks; None keeps the final target layer type."""
+    share_target_lm_head: bool = False
+    """Bind the target LM head into the draft instead of allocating a second vocab projection."""
 
     @property
     def speculative_token_count(self) -> int:

@@ -772,5 +772,127 @@ class DeepseekV41SpeculativeEntryTestCase(unittest.TestCase):
                 self.assertEqual(config.dspark_config.num_draft_layers, 3)
 
 
+def test_update_mtp_config_uses_profile_and_native_physical_layers():
+    """MTP rollout depth stays independent from the checkpoint's block count.
+
+    Scenario: GLM-5.3 requests five speculative tokens while the checkpoint
+    declares one physical nextn layer. The profile supplies the MTP block type,
+    attention layout and shared target LM head; the native
+    ``num_nextn_predict_layers`` caps physical blocks at one while
+    ``speculative_token_count`` remains five.
+    """
+    import tensor_cast.transformers.builtin_model.glm5_next  # noqa: F401
+
+    resolver = object.__new__(ConfigResolver)
+    resolver.hf_config = SimpleNamespace(model_type="glm5_next", num_nextn_predict_layers=1)
+    resolver.model_config = SimpleNamespace(mtp_config=None)
+    resolver.update_mtp_config(num_mtp_tokens=5)
+
+    mtp = resolver.model_config.mtp_config
+    assert mtp.mtp_block_module_name == "Glm5NextTextDecoderLayer"
+    assert mtp.mtp_attention_layer_type == "deepseek_sparse_attention"
+    assert mtp.share_target_lm_head is True
+    assert mtp.num_mtp_layers == 1
+    assert mtp.num_speculative_tokens == 5
+    assert mtp.speculative_token_count == 5
+
+
+def test_update_mtp_config_reads_nested_native_layers_and_keeps_fallback():
+    """Native MTP depth is GLM5Next-only; nested configs and fallback behave.
+
+    Scenario: GLM5Next reads ``num_nextn_predict_layers`` from a nested
+    text_config, skipping a non-positive nested value in favor of the root.
+    An unrelated model type with the same native field must keep the requested
+    rollout depth as its physical block count so other model families are not
+    affected by the GLM5Next native-block correction.
+    """
+    import tensor_cast.transformers.builtin_model.glm5_next  # noqa: F401
+    from tensor_cast.core.config_resolver import _resolve_effective_mtp_layers
+
+    nested_glm5 = SimpleNamespace(
+        model_type="glm5_next",
+        text_config=SimpleNamespace(num_nextn_predict_layers=2),
+    )
+    resolver = object.__new__(ConfigResolver)
+    resolver.hf_config = nested_glm5
+    resolver.model_config = SimpleNamespace(mtp_config=None)
+    resolver.update_mtp_config(num_mtp_tokens=5)
+    assert resolver.model_config.mtp_config.num_mtp_layers == 2
+    assert resolver.model_config.mtp_config.num_speculative_tokens == 5
+
+    resolver.hf_config = SimpleNamespace(
+        model_type="glm5_next",
+        text_config=SimpleNamespace(num_nextn_predict_layers=0),
+        num_nextn_predict_layers=3,
+    )
+    resolver.model_config = SimpleNamespace(mtp_config=None)
+    resolver.update_mtp_config(num_mtp_tokens=5)
+    assert resolver.model_config.mtp_config.num_mtp_layers == 3
+
+    unrelated = SimpleNamespace(
+        model_type="custom_mtp_model",
+        num_nextn_predict_layers=3,
+    )
+    resolver.hf_config = unrelated
+    resolver.model_config = SimpleNamespace(mtp_config=None)
+    resolver.update_mtp_config(num_mtp_tokens=5)
+    mtp = resolver.model_config.mtp_config
+    assert mtp.num_mtp_layers == 5
+    assert mtp.num_speculative_tokens == 5
+    assert mtp.mtp_block_module_name is None
+    assert mtp.mtp_attention_layer_type is None
+    assert mtp.share_target_lm_head is False
+    assert _resolve_effective_mtp_layers(nested_glm5, "glm5_next", 5) == 2
+    assert _resolve_effective_mtp_layers(unrelated, "custom_mtp_model", 5) == 5
+    assert _resolve_effective_mtp_layers(nested_glm5, "glm5_next", 0) == 0
+
+
+def test_config_resolver_quant_description_uses_physical_mtp_layers(monkeypatch):
+    """Quantization config must be filtered by resolved physical MTP layers.
+
+    Scenario: a GLM5Next checkpoint declares three physical nextn layers while
+    the user requests one MTP token. ConfigResolver finishes resolving the
+    physical count before building quantization overrides, so ``mtp.0`` to
+    ``mtp.2`` descriptions survive instead of being dropped at the one-token
+    rollout. An unrelated model type with the same native field keeps the
+    requested rollout depth and filters at one token.
+    """
+    import tensor_cast.transformers.builtin_model.glm5_next  # noqa: F401
+    from tensor_cast.core import config_resolver as config_resolver_module
+
+    class FakeLoader:
+        model_type = "glm5_next"
+        is_transformers_natively_supported = True
+
+        def load_config(self, model_id, **kwargs):
+            del model_id, kwargs
+            return SimpleNamespace(
+                model_type=self.model_type,
+                num_nextn_predict_layers=3,
+                torch_dtype="bfloat16",
+            )
+
+    monkeypatch.setattr(config_resolver_module, "AutoModelConfigLoader", lambda: FakeLoader())
+    user = UserInputConfig(
+        model_id="fake-glm5-mtp-model",
+        device="TEST_DEVICE",
+        num_mtp_tokens=1,
+        num_queries=1,
+        query_len=4,
+        quantization_overrides={f"mtp.{index}.self_attn.q_a_proj.weight": "W8A8_DYNAMIC" for index in range(4)},
+        quantization_is_description=True,
+    )
+    resolver = ConfigResolver(user_input=user)
+    assert list(resolver.model_config.quant_config.linear_overrides) == [
+        "mtp.0.self_attn.q_a_proj",
+        "mtp.1.self_attn.q_a_proj",
+        "mtp.2.self_attn.q_a_proj",
+    ]
+
+    FakeLoader.model_type = "custom_mtp_model"
+    other = ConfigResolver(user_input=user)
+    assert list(other.model_config.quant_config.linear_overrides) == ["mtp.0.self_attn.q_a_proj"]
+
+
 if __name__ == "__main__":
     unittest.main()

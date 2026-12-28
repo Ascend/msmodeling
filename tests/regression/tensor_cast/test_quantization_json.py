@@ -125,6 +125,28 @@ def test_glm_mxfp8_and_appended_mtp(input_config):
     assert (recipe.quant_type, recipe.weight_group_size) == (LinearQuantType.MXFP8, 32)
 
 
+def test_description_mtp_filter_uses_physical_layer_count(input_config):
+    """MTP description filtering follows physical blocks, not rollout depth.
+
+    Scenario: a checkpoint has three physical MTP blocks while the user
+    requests one MTP token. Passing the resolved physical count keeps
+    ``mtp.0`` to ``mtp.2`` overrides, while the request count drops them.
+    """
+    entries = {"model_quant_type": "W8A8_DYNAMIC"}
+    for index in range(4):
+        entries[f"mtp.{index}.self_attn.q_a_proj.weight"] = "W8A8_DYNAMIC"
+    user = input_config(entries, num_mtp_tokens=1)
+
+    requested = user.get_quant_config("glm5_next")
+    assert list(requested.linear_overrides) == ["mtp.0.self_attn.q_a_proj"]
+    physical = user.get_quant_config("glm5_next", num_mtp_layers=3)
+    assert list(physical.linear_overrides) == [
+        "mtp.0.self_attn.q_a_proj",
+        "mtp.1.self_attn.q_a_proj",
+        "mtp.2.self_attn.q_a_proj",
+    ]
+
+
 @pytest.mark.parametrize(
     "patch, message",
     [

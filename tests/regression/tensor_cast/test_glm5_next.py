@@ -442,6 +442,7 @@ def tiny_glm5_next_path(tmp_path):
         layer_types=["linear_attention"] * 3 + ["deepseek_sparse_attention"],
         mlp_layer_types=["dense"] * 3 + ["sparse"],
         indexer_types=["full"] * 4,
+        num_nextn_predict_layers=1,
     )
     vision = Glm5NextVisionConfig(hidden_size=32, out_hidden_size=32, intermediate_size=64, depth=1, num_heads=4)
     cfg = Glm5NextConfig(text_config=text.to_dict(), vision_config=vision.to_dict())
@@ -745,3 +746,55 @@ def test_glm_gating_rejects_non_2d_logits_and_bad_bias_shape():
     )
     assert weights.shape == (4, 2)
     assert indices.shape == (4, 2)
+
+
+@pytest.mark.parametrize("do_compile", [False, True])
+def test_glm5_next_mtp_profile_replays_draft_tokens_and_shares_lm_head(tiny_glm5_next_path, do_compile):
+    """GLM5Next MTP uses sparse-attention draft blocks and the target LM head.
+
+    Scenario: a tiny GLM5Next decode batch requests five MTP tokens while the
+    checkpoint declares one physical nextn layer. The MTP layer must be
+    classified as sparse-attention (own paged KV cache, not KDA state), the
+    draft predictor must reuse the target LM head, and the single-token draft
+    replay must cycle the one physical block across multiple later draft steps
+    without leaking verify-window sampling metadata, in both eager and compiled
+    execution.
+    """
+    from tensor_cast.core.input_generator import generate_inputs
+    from tensor_cast.core.model_runner import ModelRunner
+    from tensor_cast.core.user_config import UserInputConfig
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.layers.dflash import resolve_target_embed_and_lm_head
+    from tensor_cast.layers.mtp import MtpWrapper
+
+    user = UserInputConfig(
+        model_id=tiny_glm5_next_path,
+        device=TEST_DEVICE.name,
+        do_compile=do_compile,
+        num_mtp_tokens=5,
+        num_queries=2,
+        decode=True,
+        query_len=6,
+        context_length=32,
+    )
+    runner = ModelRunner(user)
+    wrapper = runner.model
+    while hasattr(wrapper, "_inner") and not isinstance(wrapper, MtpWrapper):
+        wrapper = wrapper._inner
+    assert isinstance(wrapper, MtpWrapper)
+    assert wrapper.mtp_config.num_mtp_layers == 1
+    assert wrapper.mtp_config.num_speculative_tokens == 5
+    assert wrapper.mtp_config.speculative_token_count == 5
+    assert wrapper.mtp_config.mtp_attention_layer_type == "deepseek_sparse_attention"
+    assert wrapper.mtp_config.share_target_lm_head is True
+    _, target_head = resolve_target_embed_and_lm_head(runner.model)
+    assert wrapper.mtp._shared_lm_head is target_head
+
+    inputs = generate_inputs(runner.model, runner.request_info_default)
+    target_layers = wrapper.mtp.mtp_start_layer_idx
+    total_layers = len(inputs["kv_cache_by_layers"])
+    assert total_layers == target_layers + 1
+    for layer_idx in range(target_layers, total_layers):
+        assert not getattr(inputs["kv_cache_by_layers"][layer_idx], "tensor_cast_fixed_cache", False)
+    result = runner.run_inference(generate_inputs_func=generate_inputs)
+    assert result.execution_time_s["analytic"] > 0

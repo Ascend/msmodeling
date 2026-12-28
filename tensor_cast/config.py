@@ -33,6 +33,28 @@ class performance_model:
         prefill_kv_read_efficiency: Optional[float] = 1.0
         compute_utilization = 0.70
 
+    # vLLM's MTP draft pass processes one new token per request, while the
+    # target pass owns the whole spec window. True keeps TensorCast aligned.
+    # Restricted to model families whose layers take attention metadata from
+    # the call kwargs; other MTP wrappers keep the legacy whole-window replay.
+    # Include both the model profile key and the text-config model type.
+    mtp_draft_single_token = True
+    mtp_draft_single_token_models = ("glm5_next", "glm5_next_text")
+
+    @classmethod
+    def is_mtp_draft_single_token(cls, model_type: Optional[str]) -> bool:
+        """Return whether ``model_type`` uses one-token-per-request draft replay.
+
+        ``mtp_draft_single_token`` is the master switch and
+        ``mtp_draft_single_token_models`` is the allowlist. An empty allowlist
+        disables the optimization instead of enabling it for every model.
+        """
+        return bool(
+            cls.mtp_draft_single_token
+            and cls.mtp_draft_single_token_models
+            and model_type in cls.mtp_draft_single_token_models
+        )
+
 
 class compilation:
     enable_freezing = True

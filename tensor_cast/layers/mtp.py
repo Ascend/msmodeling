@@ -21,7 +21,7 @@ from typing import Callable, Optional
 
 import torch
 
-from .. import ops  # noqa: F401
+from .. import config, ops  # noqa: F401
 from ..model_config import MtpConfig
 from .sampler import Sampler, SamplingMetadata, select_lm_head_hidden_states
 from .utils import ModelWrapperBase
@@ -422,6 +422,15 @@ class MultiTokenPredictor(torch.nn.Module):
         # TODO(jgong5): lm_head should share the weights with the main model and among MTP layers.
         #               Otherwise, the memory consumption would be higher.
         self.lm_head = torch.nn.Linear(hf_config.hidden_size, hf_config.vocab_size, bias=False)
+        self._shared_lm_head = None
+
+    def bind_shared_lm_head(self, lm_head: torch.nn.Module) -> None:
+        """Use the target LM head without counting a second vocab projection."""
+        if "lm_head" in self._modules:
+            del self._modules["lm_head"]
+        # Keep the reference unregistered: the target already owns and accounts
+        # for this module under its own model path.
+        object.__setattr__(self, "_shared_lm_head", lm_head)
 
     def forward(
         self,
@@ -462,7 +471,8 @@ class MultiTokenPredictor(torch.nn.Module):
         sampling_metadata: Optional[SamplingMetadata] = kwargs.get("sampling_metadata")
         assert sampling_metadata is not None, "No sampling metadata given for MTP"
         hidden_states = select_lm_head_hidden_states(intermediate_hidden_states, sampling_metadata, mode="proposal")
-        hidden_states = self.lm_head(hidden_states)
+        lm_head = self._shared_lm_head if self._shared_lm_head is not None else self.lm_head
+        hidden_states = lm_head(hidden_states)
         if capture_topk_indices:
             return hidden_states, intermediate_hidden_states, topk_indices
         return hidden_states, intermediate_hidden_states
@@ -496,6 +506,18 @@ class MtpWrapper(ModelWrapperBase):
             raise ValueError(f"Unable to find rotary embedding module from {model}")
         self._rotary_emb_accepts_dtype = self.rotary_emb is not None and _rotary_emb_accepts_dtype(self.rotary_emb)
 
+    def bind_shared_lm_head(self) -> None:
+        """Bind to the final, transformed target head used by the main model."""
+        from .dflash import resolve_target_embed_and_lm_head
+
+        _, target_lm_head = resolve_target_embed_and_lm_head(self._inner)
+        self.mtp.bind_shared_lm_head(target_lm_head)
+
+    def bind_shared_lm_head_if_needed(self) -> None:
+        """Bind the shared target LM head only when the profile requests it."""
+        if self.mtp_config.share_target_lm_head:
+            self.bind_shared_lm_head()
+
     def get_mtp_block_cls(self):
         for _, module in self._inner.named_modules():
             if type(module).__name__ == self.mtp_config.mtp_block_module_name:
@@ -504,6 +526,116 @@ class MtpWrapper(ModelWrapperBase):
 
     def get_rotary_emb(self):
         return _find_text_rotary_emb(self._inner)
+
+    def _draft_step_rows(self, kwargs):
+        """Return the row indices a draft step actually consumes.
+
+        vLLM's MTP draft pass processes exactly one new token per request: the
+        target pass verifies the whole spec window, then each draft step only
+        consumes the token proposed by the previous step. TensorCast replayed
+        the draft block over all ``batch * query_len`` verify rows, overstating
+        every draft-layer token count by ``query_len`` (6x with five speculative
+        tokens).
+        """
+        if not config.performance_model.is_mtp_draft_single_token(getattr(self.hf_config, "model_type", None)):
+            return None
+        meta = kwargs.get("attention_meta")
+        if meta is None or getattr(meta, "query_lens", None) is None:
+            return None
+        # A one-token decode batch already matches the draft step; nothing to do.
+        # Prefer the materialized python values to avoid a device sync in compile.
+        query_lens_values = getattr(meta, "query_lens_values", None)
+        if query_lens_values is not None and max(int(value) for value in query_lens_values) <= 1:
+            return None
+        # Draft steps only exist for decode/spec-verify batches.
+        is_decode_values = getattr(meta, "is_decode_values", None)
+        if is_decode_values is not None and not all(is_decode_values):
+            return None
+        # Derive the token layout from the attention metadata itself: the last
+        # row of each request is ``cumsum(query_lens) - 1``. Sampler metadata may
+        # be per-request rather than per-token, so it cannot supply these rows.
+        query_lens = meta.query_lens.to(torch.long).reshape(-1)
+        if int(query_lens.numel()) == 0:
+            return None
+        return torch.cumsum(query_lens, dim=0) - 1
+
+    @staticmethod
+    def _select_draft_rows(tensor, rows):
+        """Select ``rows`` along the token axis of a draft-step input.
+
+        Token tensors arrive as ``[T]``, ``[B, S]``, ``[B, S, H]`` or the mHC
+        layout ``[B, S, mult, H]``; the token axis is the flattened ``B * S``
+        prefix and every trailing dimension (hidden, HC multiplicity) survives.
+        A packed ``[1, B*S, ...]`` layout becomes ``[1, B, ...]`` while an
+        explicit ``[B, S, ...]`` batch becomes ``[B, 1, ...]``. Tensors that
+        already carry one row per request are returned unchanged so later draft
+        steps do not index them again.
+        """
+        if tensor is None:
+            return None
+        rows = rows.to(device=tensor.device)
+        if tensor.ndim <= 1:
+            return tensor.index_select(0, rows)
+        rest = tensor.shape[2:]
+        flat = tensor.reshape(-1, *rest)
+        if int(flat.shape[0]) == int(rows.numel()):
+            return tensor
+        selected = flat.index_select(0, rows)
+        return selected.reshape(tensor.shape[0], -1, *rest)
+
+    def _build_draft_sampling_metadata(self, sampling_metadata, rows):
+        """Clone sampling metadata as a one-row-per-request draft proposal.
+
+        Draft steps feed one token per request to the LM head and sampler, so
+        the verify-window indices and spec-decode metadata must not leak into
+        the proposal pass. A plain one-token-per-request query layout keeps
+        ``select_lm_head_hidden_states`` and the sampler aligned with the
+        selected draft rows.
+        """
+        batch = int(rows.numel())
+        source = getattr(sampling_metadata, "query_start_loc", None)
+        device = source.device if source is not None else rows.device
+        dtype = source.dtype if source is not None else torch.long
+        draft_sampling = copy.copy(sampling_metadata)
+        draft_sampling.query_start_loc = torch.arange(0, batch + 1, dtype=dtype, device=device)
+        draft_sampling.selected_token_indices = None
+        draft_sampling.spec_decode_metadata = None
+        return draft_sampling
+
+    def _build_draft_metadata(self, meta, rows, step_idx: int = 1):
+        """Clone attention metadata for draft step ``step_idx`` (one token/request).
+
+        Later draft steps advance each sequence by one more token relative to the
+        target verify window, so ``seq_lens`` grows by ``step_idx`` and
+        ``max_total_seq_len`` is refreshed. The rewritten start position follows
+        ``seq_lens - query_lens`` per request and becomes ``None`` when requests
+        do not share a start position.
+        """
+        draft_meta = copy.copy(meta)
+        draft_step = int(step_idx)
+        batch = int(rows.numel())
+        device = meta.query_start_loc.device
+        draft_meta.query_lens = torch.ones(batch, dtype=meta.query_lens.dtype, device=device)
+        draft_meta.query_lens_values = [1] * batch
+        draft_meta.query_start_loc = torch.arange(0, batch + 1, dtype=meta.query_start_loc.dtype, device=device)
+        draft_meta.is_decode_values = [True] * batch
+        seq_lens_values = None
+        if meta.seq_lens is not None:
+            source_seq_lens = meta.seq_lens_values or meta.seq_lens.tolist()
+            seq_lens_values = [int(value) + draft_step for value in source_seq_lens]
+            draft_meta.seq_lens = meta.seq_lens + draft_step
+            draft_meta.seq_lens_values = seq_lens_values
+            draft_meta.max_total_seq_len = max(seq_lens_values)
+        if seq_lens_values is not None:
+            start_positions = [
+                seq_len - query_len
+                for seq_len, query_len in zip(seq_lens_values, draft_meta.query_lens_values, strict=True)
+            ]
+            draft_meta.start_pos = start_positions[0] if len(set(start_positions)) == 1 else None
+        if meta.slot_mapping is not None:
+            slot_mapping = meta.slot_mapping.reshape(-1)
+            draft_meta.slot_mapping = slot_mapping.index_select(0, rows.to(slot_mapping.device))
+        return draft_meta
 
     def _run_proposal(self, i, input_ids, position_ids, hidden_states, inputs_embeds, position_embeddings, kwargs):
         if i >= self.mtp.num_mtp_layers:
@@ -571,8 +703,45 @@ class MtpWrapper(ModelWrapperBase):
                     update_embeds,
                 )
             mtp_kwargs = dict(kwargs)
+            # The first draft block runs on the target's full verify window: the
+            # MTP head is applied to every row of the target pass and the sampler
+            # keeps the last column per request. Later draft blocks only see the
+            # token proposed by the previous step (one per request).
+            draft_rows = None if i == 0 else self._draft_step_rows(kwargs)
+            if draft_rows is None:
+                step_input_ids = input_ids
+                step_position_ids = position_ids
+                step_hidden_states = hidden_states
+                step_inputs_embeds = mtp_inputs_embeds
+                step_position_embeddings = position_embeddings
+            else:
+                # One new token per request: the remaining verify rows are
+                # target-side speculation that the draft block never touches.
+                step_input_ids = self._select_draft_rows(input_ids, draft_rows)
+                step_position_ids = self._select_draft_rows(position_ids, draft_rows)
+                step_hidden_states = self._select_draft_rows(hidden_states, draft_rows)
+                step_inputs_embeds = self._select_draft_rows(mtp_inputs_embeds, draft_rows)
+                step_position_embeddings = position_embeddings
+                if self.rotary_emb is not None:
+                    step_position_embeddings = _build_position_embeddings(
+                        self.rotary_emb,
+                        self._rotary_emb_accepts_dtype,
+                        step_hidden_states,
+                        step_position_ids,
+                    )
+                mtp_kwargs["attention_meta"] = self._build_draft_metadata(
+                    kwargs["attention_meta"], draft_rows, step_idx=i
+                )
+                mtp_kwargs["sampling_metadata"] = self._build_draft_sampling_metadata(sampling_metadata, draft_rows)
+
             logits, hidden_states = run_proposal(
-                i, input_ids, position_ids, hidden_states, mtp_inputs_embeds, position_embeddings, mtp_kwargs
+                i,
+                step_input_ids,
+                step_position_ids,
+                step_hidden_states,
+                step_inputs_embeds,
+                step_position_embeddings,
+                mtp_kwargs,
             )
             next_tokens = self.sampler(logits, mtp_kwargs["sampling_metadata"], mode="proposal")
             output[:, i + 1] = next_tokens[:, -1]

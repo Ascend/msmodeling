@@ -442,6 +442,179 @@ def test_multi_token_predictor_topk_is_optional_and_direct_indices_stay_strict(p
         mtp(*args, spec_step_idx=2, **kwargs)
 
 
+def test_mtp_draft_step_rows_and_metadata(monkeypatch):
+    """Draft steps consume one token per request and rewrite metadata accordingly.
+
+    Scenario: a two-request decode batch has verify query lengths [3, 1] over
+    four packed tokens with mixed context lengths (so no shared absolute
+    ``start_pos``). The last token row of each request is [2, 3]; only those
+    rows feed later draft steps. Single-token batches, non-decode batches and
+    non-allowlisted models keep the whole verify window.
+    """
+    from tensor_cast import config
+
+    stub = SimpleNamespace(hf_config=SimpleNamespace(model_type="glm5_next_text"))
+    root_stub = SimpleNamespace(hf_config=SimpleNamespace(model_type="glm5_next"))
+    meta = SimpleNamespace(
+        query_lens=torch.tensor([3, 1]),
+        query_lens_values=[3, 1],
+        is_decode_values=[True, True],
+        query_start_loc=torch.tensor([0, 3, 4]),
+        seq_lens=torch.tensor([10, 11]),
+        seq_lens_values=[10, 11],
+        slot_mapping=torch.arange(4),
+        start_pos=None,
+        max_total_seq_len=11,
+    )
+    rows = MtpWrapper._draft_step_rows(stub, {"attention_meta": meta})
+    assert rows.tolist() == [2, 3]
+    assert MtpWrapper._draft_step_rows(root_stub, {"attention_meta": meta}).tolist() == [2, 3]
+    assert (
+        MtpWrapper._draft_step_rows(
+            stub, {"attention_meta": SimpleNamespace(query_lens=meta.query_lens, query_lens_values=[1, 1])}
+        )
+        is None
+    )
+    assert (
+        MtpWrapper._draft_step_rows(
+            stub,
+            {
+                "attention_meta": SimpleNamespace(
+                    query_lens=meta.query_lens, query_lens_values=[3, 1], is_decode_values=[False, True]
+                )
+            },
+        )
+        is None
+    )
+    assert (
+        MtpWrapper._draft_step_rows(
+            SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3")), {"attention_meta": meta}
+        )
+        is None
+    )
+    monkeypatch.setattr(config.performance_model, "mtp_draft_single_token", False)
+    assert not config.performance_model.is_mtp_draft_single_token("glm5_next_text")
+    assert MtpWrapper._draft_step_rows(stub, {"attention_meta": meta}) is None
+    monkeypatch.setattr(config.performance_model, "mtp_draft_single_token", True)
+    assert config.performance_model.is_mtp_draft_single_token("glm5_next_text")
+    monkeypatch.setattr(config.performance_model, "mtp_draft_single_token_models", ())
+    assert not config.performance_model.is_mtp_draft_single_token("glm5_next_text")
+    assert MtpWrapper._draft_step_rows(stub, {"attention_meta": meta}) is None
+    monkeypatch.setattr(config.performance_model, "mtp_draft_single_token_models", ("glm5_next", "glm5_next_text"))
+
+    packed = torch.arange(8).reshape(1, 4, 2)
+    selected = MtpWrapper._select_draft_rows(packed, rows)
+    assert selected.shape == (1, 2, 2)
+    torch.testing.assert_close(selected, torch.tensor([[[4, 5], [6, 7]]]))
+    already_selected = torch.arange(6).reshape(1, 2, 3)
+    assert MtpWrapper._select_draft_rows(already_selected, rows) is already_selected
+    assert MtpWrapper._select_draft_rows(torch.arange(4), rows).tolist() == [2, 3]
+
+    # Explicit batch layout: two requests of three rows. Selecting their last
+    # rows must produce one token per request, not re-expand into [B, B, ...].
+    explicit_rows = torch.tensor([2, 5])
+    explicit = torch.arange(12).reshape(2, 3, 2)
+    selected_explicit = MtpWrapper._select_draft_rows(explicit, explicit_rows)
+    assert selected_explicit.shape == (2, 1, 2)
+    torch.testing.assert_close(selected_explicit, torch.tensor([[[4, 5]], [[10, 11]]]))
+    explicit_2d = torch.arange(6).reshape(2, 3)
+    selected_explicit_2d = MtpWrapper._select_draft_rows(explicit_2d, explicit_rows)
+    assert selected_explicit_2d.shape == (2, 1)
+    torch.testing.assert_close(selected_explicit_2d, torch.tensor([[2], [5]]))
+    packed_batch = torch.arange(12).reshape(1, 6, 2)
+    selected_packed_batch = MtpWrapper._select_draft_rows(packed_batch, explicit_rows)
+    assert selected_packed_batch.shape == (1, 2, 2)
+    torch.testing.assert_close(selected_packed_batch, torch.tensor([[[4, 5], [10, 11]]]))
+
+    draft_meta = MtpWrapper._build_draft_metadata(stub, meta, rows)
+    assert draft_meta.query_lens.tolist() == [1, 1]
+    assert draft_meta.query_lens_values == [1, 1]
+    assert draft_meta.query_start_loc.tolist() == [0, 1, 2]
+    assert draft_meta.is_decode_values == [True, True]
+    assert draft_meta.seq_lens.tolist() == [11, 12]
+    assert draft_meta.seq_lens_values == [11, 12]
+    assert draft_meta.slot_mapping.tolist() == [2, 3]
+    # Mixed context lengths have different start positions after the rewrite.
+    assert draft_meta.start_pos is None
+    assert draft_meta.max_total_seq_len == 12
+
+    # Five speculative tokens advance four later draft steps: seq_lens grows
+    # 39, 40, 41, 42 from an initial 38 and start_pos follows seq_lens - 1.
+    uniform_meta = SimpleNamespace(
+        query_lens=torch.tensor([6, 6]),
+        query_lens_values=[6, 6],
+        is_decode_values=[True, True],
+        query_start_loc=torch.tensor([0, 6, 12]),
+        seq_lens=torch.tensor([38, 38]),
+        seq_lens_values=[38, 38],
+        slot_mapping=torch.arange(12),
+        start_pos=32,
+        max_total_seq_len=38,
+    )
+    uniform_rows = torch.tensor([5, 11])
+    for step, expected_seq_len in enumerate((39, 40, 41, 42), start=1):
+        step_meta = MtpWrapper._build_draft_metadata(stub, uniform_meta, uniform_rows, step_idx=step)
+        assert step_meta.seq_lens.tolist() == [expected_seq_len, expected_seq_len]
+        assert step_meta.seq_lens_values == [expected_seq_len, expected_seq_len]
+        assert step_meta.start_pos == expected_seq_len - 1
+        assert step_meta.max_total_seq_len == expected_seq_len
+
+    sampling = SamplingMetadata(
+        query_start_loc=torch.tensor([0, 3, 4]),
+        selected_token_indices=torch.tensor([1, 2]),
+        spec_decode_metadata=object(),
+    )
+    draft_sampling = MtpWrapper._build_draft_sampling_metadata(stub, sampling, rows)
+    assert draft_sampling is not sampling
+    assert draft_sampling.query_start_loc.tolist() == [0, 1, 2]
+    assert draft_sampling.selected_token_indices is None
+    assert draft_sampling.spec_decode_metadata is None
+    # The verify-window metadata stays intact for the target/first draft pass.
+    assert sampling.query_start_loc.tolist() == [0, 3, 4]
+    assert sampling.selected_token_indices.tolist() == [1, 2]
+    assert sampling.spec_decode_metadata is not None
+
+
+def test_mtp_shared_target_lm_head_binding(monkeypatch):
+    """Binding the target LM head unregisters the draft head and reuses the target.
+
+    Scenario: the checkpoint omits an MTP-owned vocab head. Direct binding
+    removes ``lm_head`` from the predictor's modules; a fresh predictor bound
+    through the wrapper hook must stay untouched when sharing is disabled and
+    switch to the target model's LM head when the profile requests sharing.
+    """
+    from tensor_cast.layers.mtp import MultiTokenPredictor
+    from tensor_cast.layers.utils import ModelWrapperBase
+
+    hf_config = SimpleNamespace(hidden_size=4, vocab_size=8, rms_norm_eps=1e-5, num_hidden_layers=1)
+    direct = MultiTokenPredictor(hf_config, 1, lambda _idx: torch.nn.Identity())
+    direct_head = torch.nn.Linear(4, 8, bias=False)
+    assert "lm_head" in direct._modules
+    direct.bind_shared_lm_head(direct_head)
+    assert "lm_head" not in direct._modules
+    assert direct._shared_lm_head is direct_head
+
+    predictor = MultiTokenPredictor(hf_config, 1, lambda _idx: torch.nn.Identity())
+    target_head = torch.nn.Linear(4, 8, bias=False)
+    target = SimpleNamespace(embed_tokens=torch.nn.Embedding(8, 4), lm_head=target_head)
+    wrapper = SimpleNamespace(
+        _inner=target,
+        mtp=predictor,
+        mtp_config=SimpleNamespace(share_target_lm_head=False),
+    )
+    wrapper.bind_shared_lm_head = lambda: MtpWrapper.bind_shared_lm_head(wrapper)
+    assert "lm_head" in predictor._modules
+    assert predictor._shared_lm_head is None
+    MtpWrapper.bind_shared_lm_head_if_needed(wrapper)
+    assert "lm_head" in predictor._modules
+    assert predictor._shared_lm_head is None
+    wrapper.mtp_config.share_target_lm_head = True
+    MtpWrapper.bind_shared_lm_head_if_needed(wrapper)
+    assert "lm_head" not in predictor._modules
+    assert predictor._shared_lm_head is target_head
+    ModelWrapperBase(torch.nn.Identity()).bind_shared_lm_head_if_needed()
+
+
 class MtpTestMixin:
     @classmethod
     def setUpClass(cls):

@@ -521,3 +521,66 @@ def test_glm5_mtp_extends_indexer_types(monkeypatch):
         "full",
         "full",
     ]
+
+
+def test_mtp_attention_layer_type_overrides_appended_layer_types(monkeypatch):
+    """A profile-level MTP attention type controls appended MTP blocks.
+
+    Scenario: GLM5Next appends two MTP blocks to a linear-attention target
+    stack. The profile declares ``deepseek_sparse_attention`` for MTP, so both
+    appended layer types use sparse attention regardless of PCP.
+    """
+    captured = {}
+
+    class FakeMtpWrapper:
+        def __init__(self, mtp_config, hf_config, inner):
+            captured["mtp_config"] = mtp_config
+            captured["hf_config"] = hf_config
+            captured["inner"] = inner
+
+    class FakeModel:
+        is_vl_model = False
+        text_config = None
+        _inner = object()
+        hf_config = SimpleNamespace(
+            model_type="glm5_next_text",
+            layer_types=["linear_attention", "linear_attention"],
+            mlp_layer_types=["dense", "sparse"],
+        )
+        model_config = SimpleNamespace(
+            mtp_config=MtpConfig(
+                num_mtp_layers=2,
+                mtp_block_module_name="Glm5NextTextDecoderLayer",
+                mtp_attention_layer_type="deepseek_sparse_attention",
+                share_target_lm_head=True,
+            ),
+            dtype=torch.float32,
+        )
+
+        def unwrap(self):
+            return SimpleNamespace()
+
+    monkeypatch.setattr("tensor_cast.layers.mtp.MtpWrapper", FakeMtpWrapper)
+    maybe_enable_mtp(FakeModel())
+
+    assert captured["hf_config"].layer_types == [
+        "linear_attention",
+        "linear_attention",
+        "deepseek_sparse_attention",
+        "deepseek_sparse_attention",
+    ]
+    assert captured["mtp_config"].share_target_lm_head is True
+
+
+def test_apply_pcp_mtp_layer_types_ignores_zero_mtp_layers():
+    """Zero MTP blocks leave the target layer types unchanged.
+
+    Scenario: a checkpoint with 45 linear-attention layers and no MTP blocks
+    under PCP must not have its trailing target layers rewritten, which a
+    negative Python slice would otherwise do.
+    """
+    from tensor_cast.transformers.transformations import apply_pcp_mtp_layer_types
+
+    config = SimpleNamespace(model_type="glm5_next_text", layer_types=["linear_attention"] * 6)
+    apply_pcp_mtp_layer_types(config, 0, 2)
+    assert config.layer_types == ["linear_attention"] * 6

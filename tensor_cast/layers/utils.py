@@ -159,6 +159,9 @@ class ModelWrapperBase(torch.nn.Module):
             wrapped = wrapped._inner
         return wrapped
 
+    def bind_shared_lm_head_if_needed(self) -> None:
+        """Bind a shared target LM head when the wrapper needs one (default: no-op)."""
+
     def __getattr__(self, item):
         try:
             return super().__getattr__(item)

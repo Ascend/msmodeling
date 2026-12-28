@@ -1668,17 +1668,16 @@ def _get_kv_cache_info(
         pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
         if not isinstance(pcp_size, int):
             pcp_size = 1
-        # Under PCP the MTP blocks are full-attention layers (the measured MTP
-        # step runs MLA), so they must own paged KV cache rather than the KDA
-        # recurrent state that the final target layer type would imply.
-        pcp_mtp_full_attention = pcp_size > 1 and i >= text_layer_count
+        # GLM5Next MTP layers are appended after the target decoder stack and
+        # use sparse MLA (see mtp_attention_layer_type in the model profile).
+        # layer_types only describes target layers, so clamping an MTP index to
+        # its last entry can misclassify an MLA draft layer as KDA.
+        glm5_next_layer_types = getattr(model.text_config, "layer_types", ())
         if (
             not is_draft_layer
-            and not pcp_mtp_full_attention
             and getattr(model.text_config, "model_type", None) == "glm5_next_text"
-            # MTP appends decoder layers using the final target layer type,
-            # while model.text_config still describes only the target layers.
-            and model.text_config.layer_types[min(i, len(model.text_config.layer_types) - 1)] == "linear_attention"
+            and i < len(glm5_next_layer_types)
+            and glm5_next_layer_types[i] == "linear_attention"
         ):
             kv_cache_by_layers[i] = torch.empty(
                 glm5_next_kda_state_shape(

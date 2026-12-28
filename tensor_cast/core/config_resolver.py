@@ -51,6 +51,42 @@ from ..transformers.utils import AutoModelConfigLoader
 logger = logging.getLogger(__name__)
 
 
+def _resolve_native_mtp_layers(hf_config) -> int | None:
+    """Return the checkpoint-native physical MTP block count when declared."""
+    for config in (
+        getattr(hf_config, "text_config", None),
+        getattr(hf_config, "hf_text_config", None),
+        hf_config,
+    ):
+        native_mtp_layers = getattr(config, "num_nextn_predict_layers", None)
+        if isinstance(native_mtp_layers, int) and not isinstance(native_mtp_layers, bool) and native_mtp_layers > 0:
+            return native_mtp_layers
+    return None
+
+
+def _uses_native_mtp_block_count(model_type: str | None) -> bool:
+    """Whether this model profile resolves physical MTP blocks from the checkpoint."""
+    if not model_type:
+        return False
+    profile = get_model_profile(model_type)
+    if profile is None and model_type == "glm5_next_text":
+        profile = get_model_profile("glm5_next")
+    return bool(profile and getattr(profile, "mtp_use_native_block_count", False))
+
+
+def _resolve_effective_mtp_layers(hf_config, model_type: str | None, num_mtp_tokens: int) -> int:
+    """Resolve physical MTP blocks for the quant config and model build.
+
+    Only profiles that explicitly opt in (currently GLM5Next) use the
+    checkpoint-native ``num_nextn_predict_layers``; every other model keeps the
+    previous behavior where physical blocks equal the requested rollout depth.
+    """
+    requested = max(int(num_mtp_tokens or 0), 0)
+    if requested == 0 or not _uses_native_mtp_block_count(model_type):
+        return requested
+    return _resolve_native_mtp_layers(hf_config) or requested
+
+
 def _resolve_model_quant_config(model_type: str | None, quant_config: QuantConfig, hf_config=None) -> QuantConfig:
     """Apply the model profile's quantization overrides, when present."""
     profile = get_model_profile(model_type) if model_type else None
@@ -167,7 +203,14 @@ class ConfigResolver:
         self.user_input = user_input
 
         if user_input is not None:
-            quant_config = user_input.get_quant_config(model_type=getattr(self.hf_config, "model_type", None))
+            model_type = getattr(self.hf_config, "model_type", None)
+            num_mtp_tokens = getattr(user_input, "num_mtp_tokens", 0)
+            quant_kwargs = {"model_type": model_type}
+            if isinstance(num_mtp_tokens, int) and num_mtp_tokens > 0:
+                quant_kwargs["num_mtp_layers"] = _resolve_effective_mtp_layers(
+                    self.hf_config, model_type, num_mtp_tokens
+                )
+            quant_config = user_input.get_quant_config(**quant_kwargs)
             parallel_config = user_input.get_parallel_config()
         else:
             if parallel_config is None or quant_config is None:
@@ -411,12 +454,27 @@ class ConfigResolver:
         """
         if not model_type:
             model_type = self.hf_config.model_type
-        mtp_block_module_name = get_mtp_block_module_name(model_type)
         if num_mtp_tokens > 0:
-            mtp_config = MtpConfig(
-                num_mtp_layers=num_mtp_tokens,
-                mtp_block_module_name=mtp_block_module_name,
+            profile = get_model_profile(model_type)
+            mtp_config = profile.build_mtp_config(num_mtp_tokens) if profile is not None else None
+            if mtp_config is None:
+                mtp_config = MtpConfig(
+                    num_mtp_layers=num_mtp_tokens,
+                    num_speculative_tokens=num_mtp_tokens,
+                    mtp_block_module_name=get_mtp_block_module_name(model_type),
+                )
+            else:
+                mtp_config.num_speculative_tokens = num_mtp_tokens
+
+            # MTP rollout length is a runtime choice; distinct draft block
+            # count is part of the checkpoint architecture. Only profiles that
+            # opt into native block resolution (GLM5Next) use
+            # num_nextn_predict_layers; other models keep rollout == blocks.
+            native_mtp_layers = (
+                _resolve_native_mtp_layers(self.hf_config) if _uses_native_mtp_block_count(model_type) else None
             )
+            if native_mtp_layers is not None:
+                mtp_config.num_mtp_layers = native_mtp_layers
             self.model_config.mtp_config = mtp_config
 
     def _has_dsa_structure(self) -> bool:
