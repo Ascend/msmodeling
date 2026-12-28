@@ -168,3 +168,53 @@ def test_local_model_path_wraps_os_walk_errors(monkeypatch, tmp_path) -> None:
 
     assert isinstance(exc_info.value.__cause__, OSError)
     assert exc_info.value.__cause__.filename == os.fspath(blocked_path)
+
+
+def test_missing_explicit_local_path_raises_instead_of_remote_fallback(tmp_path) -> None:
+    missing = tmp_path / "no_such_model"
+
+    with pytest.raises(FileNotFoundError, match="Local model path does not exist:"):
+        security.normalize_model_source(str(missing), RemoteSource.huggingface)
+
+
+def test_missing_dot_relative_local_path_raises(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(FileNotFoundError, match="Local model path does not exist"):
+        security.normalize_model_source("./no_such_model", RemoteSource.huggingface)
+
+
+def test_bare_org_name_with_existing_prefix_stays_remote(tmp_path, monkeypatch) -> None:
+    """A bare org/name spelling is always a repo id, even if org exists as a cwd dir."""
+    (tmp_path / "models").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    source_info = security.normalize_model_source("models/no_such_model", RemoteSource.huggingface, warn_remote=False)
+    assert source_info.is_local_path is False
+    assert source_info.model_id == "models/no_such_model"
+
+
+def test_tilde_user_path_is_treated_as_local_path() -> None:
+    # Path.expanduser() raises RuntimeError for an unknown ~user on POSIX, so
+    # probe the heuristic directly (os.path.expanduser leaves the string intact).
+    assert security._looks_like_local_path("~no_such_user_xyz/no_such_model") is True
+    with pytest.raises(FileNotFoundError, match="Local model path does not exist"):
+        security.normalize_model_source("~/no_such_model_xyz", RemoteSource.huggingface)
+
+
+def test_pr_example_missing_multilevel_relative_path_raises() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(repo_root)
+        with pytest.raises(FileNotFoundError, match="Local model path does not exist"):
+            security.normalize_model_source("tests/assets/model_config/no_such_model", RemoteSource.huggingface)
+
+
+def test_multilevel_relative_path_with_existing_prefix_raises(tmp_path, monkeypatch) -> None:
+    (tmp_path / "pkg" / "sub").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError, match="Local model path does not exist"):
+        security.normalize_model_source("pkg/sub/no_such_model", RemoteSource.huggingface, warn_remote=False)
+    # Two-part org/name spelling remains a remote repo id even when org exists.
+    info = security.normalize_model_source("pkg/no_such_model", RemoteSource.huggingface, warn_remote=False)
+    assert info.is_local_path is False

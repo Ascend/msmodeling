@@ -56,14 +56,17 @@ def normalize_model_source(
     """Normalize a model source and apply local-mode safety checks.
 
     Existing filesystem paths are treated as local safe-mode inputs and are
-    normalized to absolute real paths. Non-existing inputs are treated as model
+    normalized to absolute real paths. Path-like inputs that do not exist on
+    disk raise ``FileNotFoundError`` instead of silently falling through to a
+    remote repository id lookup; other non-existing inputs are treated as model
     ids for Hugging Face or ModelScope and receive an explicit remote-code risk
     warning.
 
     Raises:
         OSError, ValueError: If an existing local path cannot be resolved or
-            fails safe-mode validation. This is intentional fail-closed
-            behavior; callers must not fall back to the original path.
+            fails safe-mode validation, or if an explicit local path does not
+            exist. This is intentional fail-closed behavior; callers must not
+            fall back to the original path.
 
     Thread Safety:
         This function is thread-safe. Internal locks protect de-duplicated
@@ -77,10 +80,35 @@ def normalize_model_source(
     if candidate.exists() or candidate.is_symlink():
         resolved = validate_local_model_path(candidate) if validate_local else candidate.resolve(strict=True)
         return ModelSourceInfo(model_id=str(resolved), is_local_path=True)
+    if _looks_like_local_path(model_id):
+        raise FileNotFoundError(f"Local model path does not exist: {candidate}")
 
     if warn_remote:
         warn_remote_code_risk(model_id, remote_source)
     return ModelSourceInfo(model_id=model_id, is_local_path=False)
+
+
+def _looks_like_local_path(model_id: str) -> bool:
+    """Whether ``model_id`` uses explicit local-path syntax even if it is missing.
+
+    Explicit spellings (absolute paths, ``~``/``~user``, ``./`` / ``../``) are
+    always local paths; a multi-level relative path whose leading directory
+    exists in the working directory is also treated as local. A bare
+    ``org/name`` identifier stays a remote model id regardless of what exists in
+    the working directory.
+    """
+    expanded = os.path.expanduser(model_id)
+    if os.path.isabs(expanded):
+        return True
+    if expanded.startswith("~"):
+        return True
+    if expanded.startswith(("./", "../", ".\\", "..\\")):
+        return True
+    # A multi-level relative path whose leading directory exists in the working
+    # directory names a local path (e.g. "tests/assets/model_config/missing").
+    # A bare "org/name" stays a remote repo id even if "org" exists locally.
+    parts = [part for part in expanded.replace("\\", "/").split("/") if part]
+    return len(parts) >= 3 and os.path.exists(parts[0])
 
 
 def warn_remote_code_risk(model_id: str, remote_source: str) -> None:
