@@ -1,3 +1,5 @@
+# OptiX Configuration Parameter Reference
+
 <a id="7-configuration-file-description"></a>
 
 ## 1 Configuration File Description

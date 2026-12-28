@@ -50,12 +50,12 @@ ServingCast仿真基于YAML配置，模拟多实例、多请求的端到端服�
 其一般用法如下所示：
 
 ```output
-usage: python -m serving_cast.main [-h] --instance_config_path INSTANCE_CONFIG_PATH [INSTANCE_CONFIG_PATH ...] --common_config_path COMMON_CONFIG_PATH
+usage: python -m serving_cast.main [-h] --instance_config_path INSTANCE_CONFIG_PATH --common_config_path COMMON_CONFIG_PATH
 
 Run a service inference simulation driven by YAML configuration files.
 
 required arguments:
-  --instance_config_path INSTANCE_CONFIG_PATH [INSTANCE_CONFIG_PATH ...]
+  --instance_config_path INSTANCE_CONFIG_PATH
                         Path to a YAML file that declares one or more instance groups.
                         Each group defines a homogeneous pool of nodes (role, count, TP/DP parallelism)
                         and can be mixed-and-matched in a single benchmark run.
@@ -74,7 +74,7 @@ optional arguments:
 
 | 参数 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| `--instance_config_path` | 必选 | 一个或多个实例配置文件路径。格式：YAML文件路径列表。每个文件声明一个或多个实例组，例如角色、实例数量、TP/DP并行方式等。默认值：无。 |
+| `--instance_config_path` | 必选 | 单个YAML文件路径，文件内可声明一个或多个实例组，例如角色、实例数量、TP/DP 并行方式等。格式：YAML文件路径。默认值：无。 |
 | `--common_config_path` | 必选 | 全局配置文件路径。格式：YAML文件路径。用于描述模型结构、请求负载、服务限制与仿真参数。默认值：无。 |
 | `--enable_profiling` | 可选 | 开启 profiling，输出更细粒度的系统性能信息。取值范围：开关参数。默认值：`False`。 |
 | `--profiling_output_path` | 可选 | 指定profiling结果目录。格式：目录路径。默认值：`./profiling_results`。 |

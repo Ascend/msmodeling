@@ -473,7 +473,7 @@ python -m cli.inference.video_generate Wan-AI/Wan2.2-T2V-A14B-Diffusers \
   --device ATLAS_800_A2_280T_32G_PCIE \
   --batch-size 1 \
   --seq-len 128 \
-  --chrome-trace-file trace/video.json
+  --chrome-trace-file <path>/video.json
 ```
 
 生成后可在 Chrome 浏览器打开：
@@ -916,10 +916,6 @@ cd web_ui/frontend && npm install
 # 启动（单命令并发启动前后端）
 python web_ui/main.py
 ```
-
-### 9.4 表单配置开发
-
-表单字段定义在 `web_ui/frontend/src/config/forms/*.ts` 中（source of truth），构建时通过 `npm run gen:schemas` 生成 data-only JSON 供后端 schema_registry 加载。修改字段后需 bump 版本号。
 
 ---
 

@@ -48,12 +48,12 @@ The service simulation relies on two YAML configuration files:
 Its general usage is shown below:
 
 ```text
-usage: python -m serving_cast.main [-h] --instance_config_path INSTANCE_CONFIG_PATH [INSTANCE_CONFIG_PATH ...] --common_config_path COMMON_CONFIG_PATH
+usage: python -m serving_cast.main [-h] --instance_config_path INSTANCE_CONFIG_PATH --common_config_path COMMON_CONFIG_PATH
 
 Run a service inference simulation driven by YAML configuration files.
 
 required arguments:
-  --instance_config_path INSTANCE_CONFIG_PATH [INSTANCE_CONFIG_PATH ...]
+  --instance_config_path INSTANCE_CONFIG_PATH
                         Path to a YAML file that declares one or more instance groups.
                         Each group defines a homogeneous pool of nodes (role, count, TP/DP parallelism)
                         and can be mixed-and-matched in a single benchmark run.
@@ -72,7 +72,7 @@ Parameters:
 
 | Parameter                | Optional/Required | Description |
 | -----------------------  | --- | --- |
-| --instance_config_path   | Required | Paths to one or more instance configuration files. Format: list of YAML file paths. Each file declares one or more instance groups, such as role, number of instances, and TP/DP modes. Default: none. |
+| --instance_config_path   | Required | Path to a single YAML file. The file can declare one or more instance groups, such as role, number of instances, and TP/DP modes. Format: YAML file path. Default: none. |
 | --common_config_path     | Required | Path to the global configuration file. Format: YAML file path. Used to describe model architecture, request workload, serving limits, and simulation parameters. Default: none. |
 | --enable_profiling       | Optional | Enables profiling to output more fine-grained system performance information. Value range: switch parameter. Default: `False`. |
 | --profiling_output_path  | Optional | Specifies the profiling result directory. Format: directory path. Default: `./profiling_results`. |
