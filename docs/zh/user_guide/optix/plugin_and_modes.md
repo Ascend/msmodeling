@@ -27,7 +27,7 @@
 |`multihost_infer`|服务框架（`-e`）|小巧灵突击队|vLLM 多机混合部署插件，基于多节点 DP（Data Parallelism）和 headless 方案，由主节点对外提供 API|[multihost_infer](../../../../contrib/optix/multihost_infer/)|
 |`vllm_pd`|服务框架（`-e`）|小巧灵突击队|vLLM PD（Prefill-Decode）分离部署集群插件，通过 SSH 远程管理多节点启停与健康检查|[vllm_pd_simulator](../../../../contrib/optix/vllm_pd_simulator/)|
 |`evalscopeperf`|测评工具（`-b`）|小巧灵突击队|封装 `evalscope perf` 命令作为测评工具，演示自定义测评工具接入|[evalscopeplugin](../../../../contrib/optix/evalscopeplugin/)|
-|`aisbench_auto`|测评工具（`-b`）|—|调用外部 AISBench 自动化工具，支持前缀预热和重复压测，取最后一次正式压测结果。可用于标准寻优、PD 单侧搜索和完整服务负载微调|[aisbench_auto](../../../../contrib/optix/aisbench_auto/)|
+|`aisbench_auto`|测评工具（`-b`）|—|调用外部 AISBench 自动化工具，支持前缀预热（`--prefix_test`）和多轮重复压测（`--repeat N`），取最后一次正式压测结果。可用于标准寻优、PD 单侧搜索和完整服务负载微调|[aisbench_auto](../../../../contrib/optix/aisbench_auto/)|
 
 扩展插件需安装到运行 OptiX 的同一 Python 环境。以 `aisbench_auto` 为例，在仓库根目录完成 `uv sync` 后，执行 `uv pip install --no-deps -e contrib/optix/aisbench_auto` 安装插件，再用 `uv run --no-sync msmodeling optix --help` 确认 `-b` 的可选值中有 `aisbench_auto`。
 
