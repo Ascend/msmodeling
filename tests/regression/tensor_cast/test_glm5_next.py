@@ -748,6 +748,153 @@ def test_glm_gating_rejects_non_2d_logits_and_bad_bias_shape():
     assert indices.shape == (4, 2)
 
 
+@pytest.mark.parametrize("decode,query_len", [(False, 3), (True, 2)])
+def test_glm5_next_dsa_packed_sparse_prefill_uses_c8_cache(tiny_glm5_next_path, decode, query_len):
+    """Quantized GLM5Next prefill/decode uses packed C8 sparse KV and latent V.
+
+    Scenario: FP8 attention quantization with W8A8 projections on the tiny
+    GLM5Next model. The sparse DSA layer must allocate a packed C8 cache row
+    (latent bytes plus per-128-channel FP32 scale bytes, NoPE), write it via
+    ``sfa_c8_local_cache_write``, dispatch quantized sparse attention without
+    MLAPO, keep V-up unquantized, and avoid materializing the expanded KV
+    projection in both prefill and decode.
+    """
+    from tensor_cast.core.input_generator import generate_inputs
+    from tensor_cast.core.model_runner import ModelRunner
+    from tensor_cast.core.quantization.datatypes import QuantizeAttentionAction, QuantizeLinearAction
+    from tensor_cast.core.user_config import UserInputConfig
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.layers.glm5_next import Glm5NextSparseAttention
+
+    layout = Glm5NextSparseAttention.cache_layout(
+        SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=0), torch.float8_e4m3fn
+    )
+    assert layout.main_bytes_per_token == 528
+    assert layout.indexer_scale_dtype is torch.float32
+    assert (
+        Glm5NextSparseAttention.cache_layout(SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=0), torch.bfloat16)
+        is None
+    )
+
+    user = UserInputConfig(
+        model_id=tiny_glm5_next_path,
+        device=TEST_DEVICE.name,
+        do_compile=False,
+        num_queries=1,
+        decode=decode,
+        query_len=query_len,
+        context_length=32,
+        quantize_linear_action=QuantizeLinearAction.W8A8_DYNAMIC,
+        quantize_attention_action=QuantizeAttentionAction.FP8,
+    )
+    runner = ModelRunner(user)
+    inputs = generate_inputs(runner.model, runner.request_info_default)
+    sparse_cache = inputs["kv_cache_by_layers"][3]
+    assert sparse_cache.dtype == torch.uint8
+    assert sparse_cache.shape[-1] == 20
+    result = runner.run_inference(generate_inputs_func=generate_inputs)
+    names = [event["name"] for event in result.runtime_event_list]
+    assert "tensor_cast.sfa_c8_local_cache_write.default" in names
+    assert "tensor_cast.mla_sparse_attention_quant.default" in names
+    assert not any("mlapo" in name for name in names)
+    assert "tensor_cast.mla_kv_projection.default" not in names
+    assert "tensor_cast.mla_v_up_projection.default" in names
+
+
+def test_glm5_next_packed_cache_writer_handles_padding_pcp_and_missing_slots():
+    """Packed C8 writer rounds groups to 128, gathers PCP rows, and guards slots.
+
+    Scenario: a 200-channel latent needs two 128-padded groups (208-byte cache
+    row); a PCP prefill gathers per-rank components into the global cache write,
+    while already-global MTP rows are written directly; a metadata without slot
+    mapping must be a no-op.
+    """
+    from tensor_cast.layers.glm5_next import Glm5NextSparseAttention
+
+    class FakePcp:
+        world_size = 2
+
+        def all_gather(self, value, dim=0):
+            return torch.cat([value, value], dim=dim)
+
+    layout = Glm5NextSparseAttention.cache_layout(
+        SimpleNamespace(kv_lora_rank=200, qk_rope_head_dim=0), torch.float8_e4m3fn
+    )
+    assert layout.main_bytes_per_token == 208
+    layer = SimpleNamespace(
+        quant_config=SimpleNamespace(get_quant_dtype=lambda: torch.float8_e4m3fn),
+        pcp_group=FakePcp(),
+    )
+    meta = SimpleNamespace(
+        slot_mapping=torch.zeros(2, dtype=torch.long, device="meta"),
+        pcp_slot_mapping=torch.zeros(4, dtype=torch.long, device="meta"),
+    )
+    Glm5NextSparseAttention._write_prefill_mla_cache(
+        layer,
+        torch.empty(2, 16, device="meta"),
+        torch.empty(2, 0, dtype=torch.bfloat16, device="meta"),
+        torch.empty(4, 20, dtype=torch.uint8, device="meta"),
+        meta,
+    )
+    Glm5NextSparseAttention._write_prefill_mla_cache(
+        layer,
+        torch.empty(4, 16, device="meta"),
+        torch.empty(4, 0, dtype=torch.bfloat16, device="meta"),
+        torch.empty(4, 20, dtype=torch.uint8, device="meta"),
+        meta,
+        already_global=True,
+    )
+
+    no_slots = SimpleNamespace(slot_mapping=None, pcp_slot_mapping=None)
+    Glm5NextSparseAttention._write_prefill_mla_cache(
+        layer,
+        torch.empty(2, 16, device="meta"),
+        torch.empty(2, 0, dtype=torch.bfloat16, device="meta"),
+        torch.empty(2, 20, dtype=torch.uint8, device="meta"),
+        no_slots,
+    )
+
+    # Non-128-aligned latent uses two padded groups; the meta cache path skips
+    # the byte write while still exercising the padding and layout checks.
+    layer_meta = SimpleNamespace(
+        quant_config=SimpleNamespace(get_quant_dtype=lambda: torch.float8_e4m3fn),
+        pcp_group=SimpleNamespace(world_size=1),
+    )
+    meta_slots = SimpleNamespace(
+        slot_mapping=torch.zeros(2, dtype=torch.long, device="meta"),
+        pcp_slot_mapping=None,
+    )
+    Glm5NextSparseAttention._write_prefill_mla_cache(
+        layer_meta,
+        torch.empty(2, 200, device="meta"),
+        torch.empty(2, 0, dtype=torch.bfloat16, device="meta"),
+        torch.empty(2, 208, dtype=torch.uint8, device="meta"),
+        meta_slots,
+    )
+
+
+def test_sfa_c8_cache_write_accepts_uint8_byte_cache():
+    """Packed C8 cache write must accept the uint8 byte cache from input_generator.
+
+    Scenario: the input generator allocates packed sparse caches as uint8; the
+    same packed row bytes (latent + empty RoPE + FP32 scales) must land in the
+    selected rows without requiring an int8 cache allocation.
+    """
+    ops = torch.ops.tensor_cast
+    latent = torch.arange(12.0).reshape(3, 4).to(torch.float8_e4m3fn)
+    rope = torch.empty(3, 0, dtype=torch.bfloat16)
+    scales = torch.arange(3.0).reshape(3, 1) + 1
+    cache = torch.zeros(4, 8, dtype=torch.uint8)
+    ops.sfa_c8_local_cache_write(latent, rope, scales, cache, torch.tensor([0, 2, 3]))
+    expected = torch.cat([part.contiguous().view(torch.uint8) for part in (latent, rope, scales)], dim=-1)
+    assert torch.equal(cache[[0, 2, 3]], expected)
+    assert not bool(cache[1].any())
+    with pytest.raises(TypeError, match="int8 or uint8"):
+        ops.sfa_c8_local_cache_write(
+            latent, rope, scales, torch.zeros(4, 8, dtype=torch.float8_e4m3fn), torch.tensor([0])
+        )
+
+
 @pytest.mark.parametrize("do_compile", [False, True])
 def test_glm5_next_mtp_profile_replays_draft_tokens_and_shares_lm_head(tiny_glm5_next_path, do_compile):
     """GLM5Next MTP uses sparse-attention draft blocks and the target LM head.

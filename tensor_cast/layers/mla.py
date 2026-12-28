@@ -315,6 +315,14 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             return False  # Existing MLAPO contracts do not encode HIF8 cache writes.
         return config.compilation.fusion_patterns.enable_mlapo
 
+    def _quantize_attention_query(self) -> bool:
+        """Whether this attention backend quantizes Q before dispatch.
+
+        KV-only quantized sparse attention keeps Q in the model dtype and passes
+        the quantized KV through the packed cache instead.
+        """
+        return True
+
     def _prepare_latent_attention(self, hidden_states, position_embeddings, kv_cache, attention_meta, **kwargs):
         """Return absorbed Q, indexer Q norm (or its MX pair), and optional gathered O weights."""
         return None
@@ -765,12 +773,13 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         elif self.quant_config is not None and prepared is None:
             quant_config = self.quant_config
             out_dtype = self.quant_config.get_quant_dtype()
-            q_states = torch.ops.tensor_cast.quantize(
-                q_states,
-                quant_config.query_scale,
-                quant_config.query_offset,
-                out_dtype,
-            )
+            if self._quantize_attention_query():
+                q_states = torch.ops.tensor_cast.quantize(
+                    q_states,
+                    quant_config.query_scale,
+                    quant_config.query_offset,
+                    out_dtype,
+                )
             if not sfa and not fuse_mlapo:
                 kv_c_normed, k_rot = self._quantize_cache_kv(kv_c_normed, k_rot, quant_config, out_dtype)
 
@@ -809,7 +818,12 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         }
         if latent_prefill:
             extra_backend_kwargs["prefill_latent_kv"] = True
-        if sfa and self.quant_config is not None and kv_cache is not None and kv_cache.dtype == torch.int8:
+        if (
+            sfa
+            and self.quant_config is not None
+            and kv_cache is not None
+            and kv_cache.dtype in (torch.int8, torch.uint8)
+        ):
             extra_backend_kwargs["packed_sparse_kv"] = True
         if hif8_kv:
             attention_backend = partial(

@@ -73,9 +73,14 @@ def _(
 ) -> None:
     """Write the rank-local C8 components into the packed main KV cache."""
     if not kv_cache.is_meta and not isinstance(kv_cache, FakeTensor):
+        if kv_cache.dtype not in (torch.int8, torch.uint8):
+            raise TypeError(f"sfa_c8_local_cache_write requires an int8 or uint8 byte cache, got {kv_cache.dtype}")
         packed = pack_c8_components(latent, rope, scales)
         if kv_cache.shape[-1] != packed.shape[-1]:
             raise ValueError("Packed KV row width does not match cache row width")
+        if kv_cache.dtype != packed.dtype:
+            # Byte caches are allocated as uint8 by the input generator.
+            packed = packed.view(torch.uint8)
         _scatter_cache_rows(packed, kv_cache, slots)
 
 

@@ -41,6 +41,117 @@ class Glm5NextSparseAttention(Glm5SparseAttention):
     compatible GLM5Next configuration expose it in the future.
     """
 
+    # The reference profile keeps V-up and the decomposed kv_b projection in
+    # BF16 while quantizing the attention KV cache path.
+    v_up_projection_quantized = False
+    kv_b_projection_quantized = False
+    use_q_absorb_projection_op = True
+    prefill_uses_latent_kv = True
+
+    @staticmethod
+    def cache_layout(text_config, dtype):
+        """Byte-packed C8 cache row for quantized sparse KV.
+
+        ``dtype`` is the attention quantization format (FP8 or INT8); the
+        input generator stores the packed row in a uint8 byte cache.
+        """
+        if dtype not in (torch.float8_e4m3fn, torch.int8):
+            return None
+        from ..core.cache_layout import AttentionCacheLayout
+
+        latent = int(text_config.kv_lora_rank)
+        extra = int(text_config.qk_rope_head_dim)
+        return AttentionCacheLayout(latent + 2 * extra + 4 * ((latent + 127) // 128), torch.float32)
+
+    def _quantize_attention_query(self) -> bool:
+        """SparseFlashAttention C8 quantizes KV while keeping Q in model dtype."""
+        return False
+
+    def _postprocess_unfused_mla_kv(self, kv_c, k_rope, cos, sin):
+        kv_c = kv_c.reshape(-1, 1, 1, self.kv_lora_rank)
+        kv_c = torch.ops.tensor_cast.rms_norm(
+            kv_c,
+            self.kv_a_layernorm.weight,
+            (
+                getattr(
+                    self.kv_a_layernorm,
+                    "variance_epsilon",
+                    getattr(self.kv_a_layernorm, "eps", None),
+                )
+                or torch.finfo(kv_c.dtype).eps
+            ),
+        )
+        kv_c = kv_c.reshape(-1, self.kv_lora_rank)
+        k_rope = torch.ops.tensor_cast.apply_rope_single(k_rope, cos, sin, True, False)
+        return kv_c, k_rope
+
+    def _compute_sfa_prolog(self, hidden_states_view, cos, sin, *, pcp_sharded, defer_kv_postprocess=False):
+        del pcp_sharded
+        qa = self.q_a_proj(hidden_states_view)
+        # Start KV-A while the independent Q-B projection is still pending.
+        kv = self.kv_a_proj_with_mqa(hidden_states_view)
+        qa_normed = torch.ops.tensor_cast.rms_norm(
+            qa,
+            self.q_a_layernorm.weight,
+            (
+                getattr(
+                    self.q_a_layernorm,
+                    "variance_epsilon",
+                    getattr(self.q_a_layernorm, "eps", None),
+                )
+                or torch.finfo(qa.dtype).eps
+            ),
+        )
+        q = self.q_b_proj(qa_normed)
+        q = q.view(-1, self._num_heads_per_rank, self.qk_head_dim)
+        q_nope, q_rope = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        kv_c, k_rope = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        if not defer_kv_postprocess:
+            kv_c, k_rope = self._postprocess_unfused_mla_kv(kv_c, k_rope, cos, sin)
+        q_rope = torch.ops.tensor_cast.apply_rope_single(q_rope, cos, sin, True, False)
+        return torch.cat((q_nope, q_rope), dim=-1), kv_c, k_rope, qa_normed, None
+
+    def _write_prefill_mla_cache(self, kv, rope, cache, attention_meta, *, already_global=False):
+        quant_config = self.quant_config
+        if (
+            quant_config is None
+            or cache is None
+            or attention_meta is None
+            or cache.dtype not in (torch.int8, torch.uint8)
+        ):
+            return super()._write_prefill_mla_cache(kv, rope, cache, attention_meta, already_global=already_global)
+        rows, width = kv.shape
+        groups = (width + 127) // 128
+        if int(cache.shape[-1]) != width + 2 * rope.shape[-1] + 4 * groups:
+            return super()._write_prefill_mla_cache(kv, rope, cache, attention_meta, already_global=already_global)
+        if width <= 128:
+            grouped = kv.reshape(rows, 1, width)
+        else:
+            padded_width = groups * 128
+            padded = kv
+            if padded_width != width:
+                padded = kv.new_zeros((rows, padded_width))
+                padded[:, :width] = kv
+            grouped = padded.reshape(rows, groups, 128)
+        quantized, scales = torch.ops.tensor_cast.dynamic_quantize_symmetric(
+            grouped, [-1], torch.float32, quant_config.get_quant_dtype()
+        )
+        if width <= 128:
+            quantized = quantized.reshape(rows, width)
+        else:
+            quantized = quantized.reshape(rows, groups * 128)[:, :width]
+        scales = scales.reshape(rows, groups)
+        pcp_slots = getattr(attention_meta, "pcp_slot_mapping", None)
+        pcp = pcp_slots is not None and self.pcp_group.world_size > 1
+        if pcp and not already_global:
+            quantized = self.pcp_group.all_gather(quantized, dim=0)
+            rope = self.pcp_group.all_gather(rope, dim=0)
+            scales = self.pcp_group.all_gather(scales, dim=0)
+        slots = pcp_slots if pcp else attention_meta.slot_mapping
+        if slots is None:
+            return
+        torch.ops.tensor_cast.sfa_c8_local_cache_write(quantized, rope, scales, cache, slots.reshape(-1))
+
     @property
     def indexer_cache_width(self) -> int:
         """Packed k-pool state: key, compression logits, and one valid flag."""
