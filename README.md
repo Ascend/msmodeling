@@ -40,6 +40,7 @@
 <summary><b>Kimi 系列</b></summary>
 
 🔹 [2026.12.03] msModeling 新增 **Kimi-K3.1-Pro** 模型支持（文本输入）<br>
+🔹 Kimi-K3/K3.1 的 MXFP 融合专家路径复用通用 MegaMoE 解析建模<br>
 🔹 [2026.08.27] msModeling 新增 **Kimi-K3** 模型支持<br>
 🔹 [2026.06.11] msModeling 新增 **Kimi-K2.6** 模型支持<br>
 🔹 [2026.05.27] msModeling 新增 **Kimi-K2.5** 模型支持<br>

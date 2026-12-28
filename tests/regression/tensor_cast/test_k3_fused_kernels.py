@@ -28,8 +28,11 @@ from tensor_cast.core.quantization.datatypes import LinearQuantType
 from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.device import TEST_DEVICE, ATLAS_800, A5
 from tensor_cast.performance_model import OpInvokeInfo
+from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
+from tensor_cast.performance_model.op_efficiency import OpEfficiencyProfile
 from tensor_cast.performance_model.op_estimator_registry import get_op_estimator
 from tensor_cast.performance_model.utils import bytes_of_tensor
+from tensor_cast.runtime import Runtime
 from tensor_cast.transformers.builtin_model.kimi_k3_fused_kernels import (
     _mega_moe_ep_split_sizes,
     fused_moe_forward_fused,
@@ -41,6 +44,50 @@ from tensor_cast.utils import DTYPE_FP4, performance_dtype
 _K_LATENT, _N_FFN, _K_GROUPS = 3584, 3072, 112
 # mega_moe only exists after install_k3_fused_kernel_ops() (autouse fixture);
 # resolve it lazily inside helpers/tests, never at module import time.
+
+
+@pytest.mark.parametrize("rank, expected_rows", [(0, 2), (1, 0)])
+def test_kimi_general_mega_moe_routes_and_calibrates(rank, expected_rows):
+    from tensor_cast.layers.moe_layer import _expected_max_z
+
+    device = A5.A950_486T_128G
+    hidden = torch.empty((1, 64), dtype=torch.bfloat16, device="meta")
+    ids = torch.empty((1, 1), dtype=torch.int64, device="meta")
+    scores = torch.empty((1, 1), dtype=torch.float32, device="meta")
+    weight = torch.empty((64, 64), dtype=DTYPE_FP4, device="meta")
+    scale = torch.empty((64, 2), dtype=torch.float8_e8m0fnu, device="meta")
+    down = torch.empty((64, 32), dtype=DTYPE_FP4, device="meta")
+    down_scale = torch.empty((64, 1), dtype=torch.float8_e8m0fnu, device="meta")
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(experts=[object()], _is_module_list=True),
+        ep_group=SimpleNamespace(rank=rank, rank_group=[0, 1]),
+        num_global_experts=2,
+        _expected_max_z=_expected_max_z(2),
+        _global_tp_size=3,
+        _k3_mega_moe_act_dtype=torch.float8_e4m3fn,
+        _k3_mega_moe_weights=([weight], [scale], [down], [down_scale]),
+    )
+    op = torch.ops.tensor_cast.mega_moe.general
+    profile = OpEfficiencyProfile(
+        device.name, {str(op): (0.001, None, 0.02)}, {}, match="operator", includes_static_cost=False
+    )
+
+    def run(efficiency_profile):
+        model = AnalyticPerformanceModel(device, op_efficiency_profile=efficiency_profile)
+        with Runtime(model, device) as runtime:
+            assert fused_moe_forward_fused(moe, hidden, ids, scores).shape == hidden.shape
+        return next(event.perf_results["analytic"] for event in runtime.event_list if event.op_invoke_info.func == op)
+
+    baseline, calibrated = run(None), run(profile)
+    stats = baseline.statistics
+    assert stats["routed_tokens"] == expected_rows
+    assert stats["compute_rows"] == (3 if expected_rows else 0)
+    assert calibrated.execution_time_s > baseline.execution_time_s > 0
+    assert calibrated.statistics["comm_time_s"] > stats["comm_time_s"] > 0
+    if expected_rows == 0:
+        assert stats["dispatch_sent_bytes"] == 66
+        assert stats["combine_sent_bytes"] == 0
+        assert stats["combine_received_bytes"] == 128
 
 
 def _mega_moe_estimator():
@@ -307,7 +354,7 @@ def test_pin_prebuilds_mega_moe_weight_placeholders():
     def _make_proj(out_f, in_f):
         return SimpleNamespace(
             qweight=torch.empty((out_f, in_f), dtype=torch.int4, device="meta"),
-            weight_scale=torch.empty((out_f, 112), dtype=torch.float8_e8m0fnu, device="meta"),
+            weight_scale=torch.empty((out_f, in_f // 32), dtype=torch.float8_e8m0fnu, device="meta"),
             quant_config=SimpleNamespace(quant_type=LinearQuantType.MXFP4),
         )
 
@@ -328,8 +375,8 @@ def test_pin_prebuilds_mega_moe_weight_placeholders():
 
     weights = moe._k3_mega_moe_weights
     assert weights is not None
-    # gate_up (K, 2N) placeholder covering both halves, w2 passthrough.
-    assert weights[0][0].shape == (3584, 2 * 3072)
+    # gate_up (2N, K) placeholder covering both halves, w2 passthrough.
+    assert weights[0][0].shape == (2 * 3072, 3584)
     assert weights[2][0].shape == (3584, 3072)
 
     hidden = torch.empty((6, 3584), dtype=torch.bfloat16, device="meta")
@@ -472,7 +519,7 @@ def test_fused_moe_forward_fused_covers_gate_and_up_weights():
         # TensorCastQuantLinear layout: qweight (out, in), scale (out, K_group).
         return SimpleNamespace(
             qweight=torch.empty((out_features, in_features), dtype=torch.int4, device="meta"),
-            weight_scale=torch.empty((out_features, k_groups), dtype=torch.float8_e8m0fnu, device="meta"),
+            weight_scale=torch.empty((out_features, in_features // 32), dtype=torch.float8_e8m0fnu, device="meta"),
             quant_config=SimpleNamespace(quant_type=quant_type),
         )
 
@@ -503,14 +550,14 @@ def test_fused_moe_forward_fused_covers_gate_and_up_weights():
     assert out.shape == (6, k_latent)
 
     w1, w1_scale, w2, w2_scale = fused_moe._k3_mega_moe_weights
-    # gate_up contract: (K, 2N) per expert, numel == gate + up.
-    assert w1[0].shape == (k_latent, 2 * n_ffn)
+    # gate_up contract: (2N, K) per expert, numel == gate + up.
+    assert w1[0].shape == (2 * n_ffn, k_latent)
     assert w1[0].numel() == 2 * n_ffn * k_latent
     # scale covers both halves: (2N, K_group).
     assert w1_scale[0].shape == (2 * n_ffn, k_groups)
     assert w1_scale[0].numel() == 2 * n_ffn * k_groups
     assert w2[0].shape == (k_latent, n_ffn)
-    assert w2_scale[0].shape == (k_latent, k_groups)
+    assert w2_scale[0].shape == (k_latent, n_ffn // 32)
     # The fused weight views are cached: a second forward must reuse them.
     cached = (w1, w1_scale, w2, w2_scale)
     fused_moe_forward_fused(fused_moe, hidden, ids, weights)

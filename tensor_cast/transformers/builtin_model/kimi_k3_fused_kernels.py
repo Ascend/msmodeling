@@ -335,11 +335,14 @@ def _collect_mega_moe_weights(fused_moe, experts):
                 f"expert (gate/up/down); found mixed: {sorted(str(a) for a in proj_acts)}"
             )
         seen_acts.add(proj_acts.pop())
-        # qweight is (..., out, in); mega_moe gate_up is (..., K, 2N).
+        # qweight is (..., out, in); legacy MegaMoE takes gate_up as (..., K, 2N).
         # Build a shape-only placeholder covering BOTH halves; a
         # gate-only half would halve w1 and mis-align the SiTU halves.
         gate_shape = gate.qweight.shape  # (..., N, K)
-        w1_shape = gate_shape[:-2] + (gate_shape[-1], 2 * gate_shape[-2])  # (..., K, 2N)
+        act_dtype = quant_type_to_dynamic_quant_dtype(gate.quant_config.quant_type)
+        # The general operator takes weights in (out, in) order.
+        dims = (gate_shape[-1], 2 * gate_shape[-2]) if act_dtype == torch.int8 else (2 * gate_shape[-2], gate_shape[-1])
+        w1_shape = gate_shape[:-2] + dims
         w1.append(torch.empty(w1_shape, dtype=gate.qweight.dtype, device=gate.qweight.device))
         if gate.weight_scale.shape != up.weight_scale.shape:
             raise RuntimeError(
@@ -360,7 +363,7 @@ def _collect_mega_moe_weights(fused_moe, experts):
         w2.append(down.qweight)
         w2_scale.append(down.weight_scale)
         if getattr(fused_moe, "_k3_mega_moe_act_dtype", None) is None:
-            fused_moe._k3_mega_moe_act_dtype = quant_type_to_dynamic_quant_dtype(gate.quant_config.quant_type)
+            fused_moe._k3_mega_moe_act_dtype = act_dtype
     if len(seen_acts) != 1:
         raise ValueError(
             "mega_moe fused mode requires one uniform expert quant action "
@@ -396,6 +399,52 @@ def fused_moe_forward_fused(
     ep_group = getattr(fused_moe, "ep_group", None)
     rank = getattr(ep_group, "rank", 0)
     rank_group = list(getattr(ep_group, "rank_group", None) or [rank])
+    act_dtype = getattr(fused_moe, "_k3_mega_moe_act_dtype", None)
+    if act_dtype in (DTYPE_FP4, torch.float8_e4m3fn) and expert_hidden.dtype == torch.bfloat16:
+        from ...layers.moe_layer import assign_experts, moe_routing_splits
+        from ...model_config import MoEConfig
+
+        ep_size = len(rank_group)
+        rank_index = rank_group.index(rank)
+        num_experts = getattr(fused_moe, "num_global_experts", len(w1) * ep_size)
+        send, expert_splits = moe_routing_splits(
+            num_routed_pairs=topk_indices.numel(),
+            top_k=topk_indices.shape[-1],
+            num_global_experts=num_experts,
+            world_size=ep_size,
+            expected_max_z=getattr(fused_moe, "_expected_max_z", None),
+            capacity_weight=getattr(
+                getattr(fused_moe, "moe_config", None), "_expert_capacity_weight", MoEConfig._expert_capacity_weight
+            ),
+        )
+        start, count = assign_experts(num_experts, ep_size, rank_index)
+        recv = [send[rank_index]] * ep_size
+        rows = [load * ep_size for load in expert_splits[start : start + count]]
+        gemm1 = ("mxfp4" if act_dtype == DTYPE_FP4 else "mxfp8_e4m3", "mxfp4", "mx_e8m0", "mx_e8m0")
+        gemm2 = ("mxfp8_e4m3", "mxfp4", "mx_e8m0", "mx_e8m0")
+        return torch.ops.tensor_cast.mega_moe.general(
+            expert_hidden,
+            topk_indices,
+            topk_weights,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            rank,
+            rank_group,
+            send,
+            recv,
+            rows,
+            expert_hidden.shape[-1],
+            w1[0].shape[0] // 2,
+            "ascend",
+            gemm1,
+            gemm2,
+            "internal",
+            expert_tp=getattr(fused_moe, "_global_tp_size", 1),
+        )
+    if act_dtype in (DTYPE_FP4, torch.float8_e4m3fn):
+        w1 = [weight.transpose(-1, -2) for weight in w1]
     return torch.ops.tensor_cast.mega_moe(
         expert_hidden,
         topk_indices,
@@ -407,5 +456,5 @@ def fused_moe_forward_fused(
         rank,
         rank_group,
         expert_hidden.dtype,
-        getattr(fused_moe, "_k3_mega_moe_act_dtype", None),
+        act_dtype,
     )

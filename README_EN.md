@@ -40,6 +40,7 @@ We continue to support mainstream Chinese LLMs, including DeepSeek, Kimi, Qwen, 
 <summary><b>Kimi Series</b></summary>
 
 🔹 **[Dec 3, 2026]**: msModeling adds support for **Kimi-K3.1-Pro** with text input.<br>
+🔹 The MXFP fused expert path for Kimi-K3/K3.1 reuses the general MegaMoE analytical model.<br>
 🔹 **[Aug 27, 2026]**: msModeling adds support for the **Kimi-K3** model.<br>
 🔹 **[Jun 11, 2026]**: msModeling adds support for the **Kimi-K2.6** model.<br>
 🔹 **[May 27, 2026]**: msModeling adds support for the **Kimi-K2.5** model.<br>

@@ -371,7 +371,7 @@ def _validate_mega_moe_weights(args, index, dimensions, experts, device):
     "int[] local_expert_rows, int hidden, int intermediate, str backend, (str, str, str, str) gemm1, "
     "(str, str, str, str) gemm2, str dispatch_mode, Tensor? input_scale=None, Tensor[]? w1_bias=None, "
     "Tensor[]? w2_bias=None, *, ScalarType? out_dtype=None, float? gemm1_mma_rate=None, "
-    "float? gemm2_mma_rate=None) -> Tensor",
+    "float? gemm2_mma_rate=None, int expert_tp=1) -> Tensor",
 )
 def _mega_moe_general_op(*positional, **args) -> torch.Tensor:
     # Torch binds and checks the schema before invoking either kernel.
@@ -415,6 +415,8 @@ def _mega_moe_general_op(*positional, **args) -> torch.Tensor:
     rank, rank_group = args["rank"], args["rank_group"]
     send_splits, recv_splits = args["send_splits"], args["recv_splits"]
     local_expert_rows = args["local_expert_rows"]
+    if args.get("expert_tp", 1) < 1:
+        raise ValueError("MegaMoE expert_tp must be positive")
     if not local_expert_rows or any(rows < 0 for rows in (*local_expert_rows, *send_splits, *recv_splits)):
         raise ValueError("MegaMoE requires nonnegative row counts for each local expert and EP split")
     if (
@@ -521,6 +523,8 @@ def estimate_general_mega_moe(info, device, *, op_efficiency=None):
     x, hidden, intermediate = args["hidden_states"], args["hidden"], args["intermediate"]
     rows = args["local_expert_rows"]
     routed_rows = sum(rows)
+    expert_tp = args.get("expert_tp", 1)
+    compute_rows = sum(((count + expert_tp - 1) // expert_tp) * expert_tp for count in rows)
     input_rows = math.prod(x.shape[:-1])
     efficiency = device.compute_efficiency if op_efficiency is None else op_efficiency.compute_efficiency
     if not math.isfinite(efficiency) or efficiency <= 0:
@@ -528,14 +532,14 @@ def estimate_general_mega_moe(info, device, *, op_efficiency=None):
     costs = []
     for gemm, (stage, n, k) in enumerate(stages, 1):
         rate = args.get(f"gemm{gemm}_mma_rate")
-        costs.append(_mega_moe_mma_cost(device, backend, stage[:2], 2 * routed_rows * k * n, efficiency, rate, gemm))
+        costs.append(_mega_moe_mma_cost(device, backend, stage[:2], 2 * compute_rows * k * n, efficiency, rate, gemm))
     gemm1_ops, gemm1_s = costs[0]
     gemm2_ops, gemm2_s = costs[1]
     dispatch_ops = (
         _mega_moe_quant_ops(gemm1.activation_scale, input_rows, hidden) if args["dispatch_mode"] == "internal" else 0
     )
-    post_activation_ops = _mega_moe_quant_ops(gemm2.activation_scale, routed_rows, intermediate)
-    gp_ops = _SWIGLU_OPS_PER_ELEMENT * routed_rows * intermediate + dispatch_ops + post_activation_ops
+    post_activation_ops = _mega_moe_quant_ops(gemm2.activation_scale, compute_rows, intermediate)
+    gp_ops = _SWIGLU_OPS_PER_ELEMENT * compute_rows * intermediate + dispatch_ops + post_activation_ops
     gp_peak = device.gp_ops.get(torch.bfloat16, 0)
     compute_s = gemm1_s + gemm2_s + (gp_ops / (gp_peak * efficiency) if gp_peak else 0.0)
 
@@ -593,6 +597,7 @@ def estimate_general_mega_moe(info, device, *, op_efficiency=None):
             "memory_access_time_s": memory_s,
             "is_compute_bound": compute_s > memory_s,
             "routed_tokens": routed_rows,
+            "compute_rows": compute_rows,
             "active_experts": len(active),
             "mma_ops": gemm1_ops + gemm2_ops,
             "gemm1_mma_ops": gemm1_ops,

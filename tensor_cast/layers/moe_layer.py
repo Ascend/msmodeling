@@ -199,6 +199,87 @@ def _soft_critical_load(
     return min(total, max(expected_max_load, capacity_weighted_load))
 
 
+def moe_routing_splits(
+    *,
+    num_routed_pairs: int,
+    top_k: int,
+    num_global_experts: int,
+    world_size: int,
+    num_external_shared_experts: int = 0,
+    expected_max_z: float | None = None,
+    capacity_weight: int = MoEConfig._expert_capacity_weight,
+) -> tuple[list[int], list[int]]:
+    """Compute dispatch splits for fused and decomposed MoE paths.
+
+    num_routed_pairs is the original token count multiplied by top_k.
+    world_size is the EP group size. The leading num_external_shared_experts
+    ranks host only shared experts. expected_max_z is derived when omitted.
+
+    Return the splits indexed by EP rank (external shared-expert ranks first),
+    followed by the splits indexed by global routed expert ID.
+    """
+    num_routing_devices = world_size - num_external_shared_experts
+    expert_assignments = [
+        assign_experts(num_global_experts, num_routing_devices, rank) for rank in range(num_routing_devices)
+    ]
+
+    # Use a soft critical-rank load: the
+    # expected maximum captures finite-sample imbalance, while the local
+    # expert capacity prevents GMM from inheriting an idealized tiny
+    # shape. Conserve the remaining pairs across the other EP ranks.
+    routing_ranks_with_experts = [rank for rank, (_, num_experts) in enumerate(expert_assignments) if num_experts > 0]
+    routed_tokens_by_rank = [0] * num_routing_devices
+    if routing_ranks_with_experts:
+        critical_rank = routing_ranks_with_experts[0]
+        if expected_max_z is None:
+            num_active_routing_devices = max(
+                1,
+                min(num_global_experts, len(routing_ranks_with_experts)),
+            )
+            expected_max_z = _expected_max_z(num_active_routing_devices)
+        critical_load = _soft_critical_load(
+            num_routed_pairs,
+            len(routing_ranks_with_experts),
+            num_global_experts,
+            expert_assignments[critical_rank][1],
+            expected_max_z,
+            top_k=top_k,
+            capacity_weight=capacity_weight,
+        )
+        routed_tokens_by_rank[critical_rank] = critical_load
+
+        remaining_ranks = routing_ranks_with_experts[1:]
+        remaining_tokens = num_routed_pairs - critical_load
+        routed_tokens = _balanced_split(remaining_tokens, len(remaining_ranks)) if remaining_ranks else []
+        for rank, rank_tokens in zip(remaining_ranks, routed_tokens):
+            routed_tokens_by_rank[rank] = rank_tokens
+
+        if config.moe_comm.critical_rank_load:
+            num_original_tokens = num_routed_pairs // top_k
+            rank_capacities = [num_original_tokens * num_experts for _, num_experts in expert_assignments]
+            if any(load > capacity for load, capacity in zip(routed_tokens_by_rank, rank_capacities)):
+                logger.warning(
+                    "Approximate MoE rank loads exceed capacity; loads=%s, capacities=%s.",
+                    routed_tokens_by_rank,
+                    rank_capacities,
+                )
+
+    input_split_sizes_by_expert = [0] * num_global_experts
+    input_split_sizes_by_device = []
+    if num_external_shared_experts > 0:
+        num_tokens_per_device = num_routed_pairs // top_k // num_external_shared_experts
+        num_tokens_rest = num_routed_pairs // top_k % num_external_shared_experts
+        for rank in range(num_external_shared_experts):
+            input_split_sizes_by_device.append(num_tokens_per_device + (rank < num_tokens_rest))
+
+    for rank, (start, num_experts) in enumerate(expert_assignments):
+        local_split_sizes = _balanced_split(routed_tokens_by_rank[rank], num_experts) if num_experts else []
+        input_split_sizes_by_expert[start : start + num_experts] = local_split_sizes
+        input_split_sizes_by_device.append(sum(local_split_sizes))
+
+    return input_split_sizes_by_device, input_split_sizes_by_expert
+
+
 class ExpertWrapper(torch.nn.Module):
     """
     A unified wrapper for both ModuleList and fused expert implementations.
@@ -937,71 +1018,17 @@ class FusedMoETensorCast(FusedMoEBase):
         return mark_lane_end(output, role)
 
     def get_split_sizes(self, num_tokens: int, top_k: int):
-        num_routing_devices = self.ep_group.world_size - self.num_external_shared_experts
-        expert_assignments = [
-            assign_experts(self.num_global_experts, num_routing_devices, rank) for rank in range(num_routing_devices)
-        ]
-
-        # ``num_tokens`` is the number of routed (token, expert) pairs, not the
-        # number of original tokens. Use a soft critical-rank load: the
-        # expected maximum captures finite-sample imbalance, while the local
-        # expert capacity prevents GMM from inheriting an idealized tiny
-        # shape. Conserve the remaining pairs across the other EP ranks.
-        routing_ranks_with_experts = [
-            rank for rank, (_, num_experts) in enumerate(expert_assignments) if num_experts > 0
-        ]
-        routed_tokens_by_rank = [0] * num_routing_devices
-        if routing_ranks_with_experts:
-            critical_rank = routing_ranks_with_experts[0]
-            expected_max_z = getattr(self, "_expected_max_z", None)
-            if expected_max_z is None:
-                num_active_routing_devices = max(
-                    1,
-                    min(self.num_global_experts, len(routing_ranks_with_experts)),
-                )
-                expected_max_z = _expected_max_z(num_active_routing_devices)
-            critical_load = _soft_critical_load(
-                num_tokens,
-                len(routing_ranks_with_experts),
-                self.num_global_experts,
-                expert_assignments[critical_rank][1],
-                expected_max_z,
-                top_k=top_k,
-                capacity_weight=getattr(
-                    getattr(self, "moe_config", None), "_expert_capacity_weight", MoEConfig._expert_capacity_weight
-                ),
-            )
-            routed_tokens_by_rank[critical_rank] = critical_load
-
-            remaining_ranks = routing_ranks_with_experts[1:]
-            remaining_tokens = num_tokens - critical_load
-            routed_tokens = _balanced_split(remaining_tokens, len(remaining_ranks)) if remaining_ranks else []
-            for rank, rank_tokens in zip(remaining_ranks, routed_tokens):
-                routed_tokens_by_rank[rank] = rank_tokens
-
-            if config.moe_comm.critical_rank_load:
-                num_original_tokens = num_tokens // top_k
-                rank_capacities = [num_original_tokens * num_experts for _, num_experts in expert_assignments]
-                if any(load > capacity for load, capacity in zip(routed_tokens_by_rank, rank_capacities)):
-                    logger.warning(
-                        "Approximate MoE rank loads exceed capacity; loads=%s, capacities=%s.",
-                        routed_tokens_by_rank,
-                        rank_capacities,
-                    )
-
-        input_split_sizes_by_expert = [0] * self.num_global_experts
-        input_split_sizes_by_device = []
-        if self.num_external_shared_experts > 0:
-            num_tokens_per_device = num_tokens // top_k // self.num_external_shared_experts
-            num_tokens_rest = num_tokens // top_k % self.num_external_shared_experts
-            for rank in range(self.num_external_shared_experts):
-                input_split_sizes_by_device.append(num_tokens_per_device + (rank < num_tokens_rest))
-
-        for rank, (start, num_experts) in enumerate(expert_assignments):
-            local_split_sizes = _balanced_split(routed_tokens_by_rank[rank], num_experts) if num_experts else []
-            input_split_sizes_by_expert[start : start + num_experts] = local_split_sizes
-            input_split_sizes_by_device.append(sum(local_split_sizes))
-
+        input_split_sizes_by_device, input_split_sizes_by_expert = moe_routing_splits(
+            num_routed_pairs=num_tokens,
+            top_k=top_k,
+            num_global_experts=self.num_global_experts,
+            world_size=self.ep_group.world_size,
+            num_external_shared_experts=self.num_external_shared_experts,
+            expected_max_z=getattr(self, "_expected_max_z", None),
+            capacity_weight=getattr(
+                getattr(self, "moe_config", None), "_expert_capacity_weight", MoEConfig._expert_capacity_weight
+            ),
+        )
         output_split_sizes_by_device = [
             input_split_sizes_by_device[self.ep_group.rank_in_group]
         ] * self.ep_group.world_size
