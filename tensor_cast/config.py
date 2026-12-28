@@ -86,8 +86,8 @@ class compilation:
         # chrome trace lane name.
         role = "shared_expert"
         stream_id = 2
-        # None = auto ("staged" when the router-output anchor is locatable,
-        # otherwise "whole"); "staged"/"whole" forces a mode for debugging.
+        # None = staged overlap when supported, otherwise whole-region overlap.
+        # "whole" skips stage planning; both modes require safe stream boundaries.
         force_mode = None
         # False (default) = yield to dispatch_ffn_combine fusion: when a fused
         # routing op is present this feature stays off. True keeps the feature

@@ -59,6 +59,17 @@ def _set(node, value):
     return node
 
 
+def _quantize(graph, value):
+    quantized = _set(
+        graph.call_function(torch.ops.tensor_cast.dynamic_quantize_symmetric.default, args=(value, [1])),
+        (_value(16, 32, dtype=torch.int8), _value(16, 1)),
+    )
+    return tuple(
+        _set(graph.call_function(operator.getitem, args=(quantized, index)), tensor)
+        for index, tensor in enumerate(quantized.meta["val"])
+    )
+
+
 def _count(gm, target):
     return sum(1 for node in gm.graph.nodes if node.target == target)
 
@@ -172,14 +183,11 @@ def _build_moe_graph(
         inner_begin = graph.call_function(_LANE_BEGIN, args=(lane, "shared_expert"))
         inner_end = graph.call_function(_LANE_END, args=(inner_begin, "shared_expert"))
         lane = inner_end
-    if quantized:
-        quantized_out = graph.call_function(torch.ops.tensor_cast.dynamic_quantize_symmetric.default, args=(lane, [1]))
-        quantized_out.meta["val"] = (_value(16, 32, dtype=torch.int8), _value(16, 1))
-        lane = quantized_out
+    lane, scale = _quantize(graph, lane) if quantized else (lane, None)
     gate_up = _set(
         graph.call_function(
             torch.ops.tensor_cast.static_quant_linear.default,
-            args=(lane, w_up, w_scale, None, None, None, None, torch.bfloat16),
+            args=(lane, w_up, w_scale, scale, None, None, None, torch.bfloat16),
         ),
         _value(16, 64),
     )
@@ -193,17 +201,11 @@ def _build_moe_graph(
         )
     else:
         activated = _set(graph.call_function(torch.ops.tensor_cast.swiglu.default, args=(gate, up)), _value(16, 32))
-    lane = activated
-    if quantized:
-        quantized_act = graph.call_function(
-            torch.ops.tensor_cast.dynamic_quantize_symmetric.default, args=(activated, [1])
-        )
-        quantized_act.meta["val"] = (_value(16, 32, dtype=torch.int8), _value(16, 1))
-        lane = quantized_act
+    lane, scale = _quantize(graph, activated) if quantized else (activated, None)
     down = _set(
         graph.call_function(
             torch.ops.tensor_cast.static_quant_linear.default,
-            args=(lane, w_down, w_scale, None, None, None, None, torch.bfloat16),
+            args=(lane, w_down, w_scale, scale, None, None, None, torch.bfloat16),
         ),
         _value(16, 64),
     )
@@ -283,12 +285,11 @@ def _build_two_region_graph():
         routed_out = _set(graph.call_function(torch.ops.aten.sum.dim_IntList, args=(unpermuted, [-2])), _value(16, 64))
 
         begin = graph.call_function(_LANE_BEGIN, args=(hidden, "shared_expert"))
-        quantized = graph.call_function(torch.ops.tensor_cast.dynamic_quantize_symmetric.default, args=(begin, [1]))
-        quantized.meta["val"] = (_value(16, 32, dtype=torch.int8), _value(16, 1))
+        quantized, scale = _quantize(graph, begin)
         gate_up = _set(
             graph.call_function(
                 torch.ops.tensor_cast.static_quant_linear.default,
-                args=(quantized, w_up, w_scale, None, None, None, None, torch.bfloat16),
+                args=(quantized, w_up, w_scale, scale, None, None, None, torch.bfloat16),
             ),
             _value(16, 64),
         )
@@ -470,12 +471,49 @@ class SharedExpertLanePassTest(unittest.TestCase):
         # no all_to_all -> down binds the last routed op before the region instead
         self.assertEqual(routed[0].args[0].target, torch.ops.aten.sum.dim_IntList)
 
-    def test_whole_mode_when_router_missing(self):
-        gm = _apply(_build_moe_graph(router=False))
-        # one concurrent block + the join wait, and no stage anchors
+    def _assert_whole_overlap(self, gm):
         self.assertEqual(_count(gm, _WAIT), 2)
         self.assertEqual(_count(gm, _SPILL), 0)
-        self.assertEqual(len(_stage_records(gm)), 1)
+        self.assertEqual(set(_stage_pairs(gm)), {"mixed"})
+        entry, end = _stage_pairs(gm)["mixed"]
+        self.assertTrue(entry.args[2])
+        add = _nodes(gm, torch.ops.aten.add.Tensor)[-1]
+        wait = next(node for node in add.all_input_nodes if node.target == _WAIT)
+        self.assertEqual(wait.args[1], 0)
+        self.assertEqual(wait.args[2], [end])
+
+    def test_missing_router_uses_whole_overlap(self):
+        self._assert_whole_overlap(_apply(_build_moe_graph(router=False)))
+
+    def test_collective_between_gemms_uses_whole_overlap(self):
+        gm = _build_moe_graph()
+        activation = _nodes(gm, torch.ops.tensor_cast.swiglu.default)[0]
+        user = next(iter(activation.users))
+        with gm.graph.inserting_after(activation):
+            collective = _set(
+                gm.graph.call_function(torch.ops.tensor_cast.all_gather.default, args=(activation, 0, 0, [0, 1])),
+                _value(32, 32),
+            )
+        user.replace_input_with(activation, collective)
+        with self.assertLogs("tensor_cast.compilation.passes.shared_expert_lane_pass", "WARNING") as logs:
+            _apply(gm)
+        self.assertIn("unsupported GEMM/collective order", logs.output[0])
+        self._assert_whole_overlap(gm)
+
+    def test_fallback_requires_a_synchronizable_consumer(self):
+        gm = _apply(_build_moe_graph(router=False, join=False))
+        self.assertEqual(_count(gm, _WAIT), 0)
+        self.assertEqual(_count(gm, _RECORD), 0)
+
+    def test_spill_before_its_stage_input_uses_whole_overlap(self):
+        gm = _build_moe_graph()
+        unpermuted = _nodes(gm, torch.ops.tensor_cast.unpermute_tokens.default)[0]
+        begin = _nodes(gm, _LANE_BEGIN)[0]
+        begin.replace_input_with(begin.args[0], unpermuted)
+        with self.assertLogs("tensor_cast.compilation.passes.shared_expert_lane_pass", "WARNING") as logs:
+            _apply(gm)
+        self.assertIn("spill would wait on a later routed dependency", logs.output[0])
+        self._assert_whole_overlap(gm)
 
     def test_force_mode_staged_and_whole(self):
         gm_whole = _apply(_build_moe_graph(), force_mode="whole")
@@ -555,15 +593,6 @@ class SharedExpertLanePassTest(unittest.TestCase):
         _apply(gm, force_mode="whole")
         self.assertEqual(len(list(gm.graph.nodes)), nodes_after_first)
         self.assertEqual(_count(gm, _WAIT), waits_after_first)
-
-    def test_idempotent_with_single_mixed_stage(self):
-        # Without a router the region collapses to one concurrent block, whose only
-        # wait sits in front of the begin marker instead of a compute op.
-        gm = _apply(_build_moe_graph(router=False))
-        nodes_after_first = len(list(gm.graph.nodes))
-        self.assertEqual(len([n for n in _nodes(gm, _RECORD) if len(n.args) == 3]), 1)
-        _apply(gm)
-        self.assertEqual(len(list(gm.graph.nodes)), nodes_after_first)
 
     def test_window_tokens_are_kept_alive(self):
         """Window records only feed the overrun metric; the join wait must consume them."""

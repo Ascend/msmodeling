@@ -21,10 +21,11 @@ model-side marking (see ``layers/internal.py``):
 
 1. collect lane regions from the ``_internal_mark_lane_begin/end`` pair, merging
    nested markers into the outermost region;
-2. split the region into 4~5 stages by operator *class* and position;
+2. split the region into stages by operator *class* and position;
 3. locate the anchors that decide how early each stage may start;
-4. pick a mode (``staged`` / ``whole``) and lower each stage with one
-   ``_internal_wait_and_bind`` + one ``_internal_record``;
+4. validate the plan before inserting stream control ops. If stage-specific
+   overlap cannot be modeled, overlap the whole region and keep the entry and
+   join waits. Leave the original schedule only if those waits cannot be represented;
 5. emit one ``_internal_spill`` per stage that has an overlap window, so a stage
    longer than its window serializes the routed branch instead of silently
    over-claiming parallelism.
@@ -155,6 +156,7 @@ _STAGED_DEPENDENCIES: Dict[str, Tuple[str, ...]] = {
 }
 
 _KIND_UNIT = {
+    "comm_in": "comm",
     "prep": "vector",
     "act": "vector",
     "gate_up": "cube",
@@ -238,19 +240,29 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
         self._has_foreign_anchors = any(
             node.op == "call_function" and node.target in {_WAIT_AND_BIND, _RECORD} for node in nodes_in_order
         )
+        preferred_mode = self._select_mode(cfg.force_mode)
         applied = 0
         boundary = 0
         for region in regions:
-            stages = self._split_stages(region)
-            anchors = self._locate_anchors(region, graph, boundary)
-            # The next region may live in a later layer: never look before this
-            # region when resolving its anchors.
-            boundary = self._order[region.end]
-            mode = self._select_mode(anchors, cfg.force_mode)
-            if mode is None:
+            previous_boundary, boundary = boundary, self._order[region.end]
+            problem = self._boundary_problem(region)
+            if problem is not None:
+                self._log_skipped_region(region, problem)
                 continue
+            mode = preferred_mode
+            anchors = _Anchors()
+            if mode == "staged":
+                anchors = self._locate_anchors(region, graph, previous_boundary)
+                stages = self._split_stages(region)
+                problem = self._staged_problem(region, stages, anchors)
+                if problem is not None:
+                    logger.warning(
+                        "Shared-expert lane %s: using whole-region overlap (%s); per-stage contention is not modeled.",
+                        region.begin.name,
+                        problem,
+                    )
+                    mode = "whole"
             if mode == "whole":
-                # Conservative fallback: one concurrent block, no per-stage anchors.
                 stages = (self._stage("mixed", region.owned),)
             if not self._lower_region(graph, region, stages, anchors, mode, cfg.stream_id):
                 continue
@@ -373,51 +385,31 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
 
     # ------------------------------------------------------------------ stages
     def _split_stages(self, region: _LaneRegion) -> Tuple[_Stage, ...]:
-        """Split by operator class and position; unpack ops follow their producer."""
-        nodes = list(region.owned)
-        comm_idx = [i for i, node in enumerate(nodes) if node.target in _COMM_TARGETS]
-        head = nodes[: comm_idx[0]] if comm_idx else nodes
-        tail = nodes[comm_idx[0] :] if comm_idx else []
-
-        gemm = [i for i, node in enumerate(head) if node.target in _GEMM_TARGETS]
+        """Split known MLP layouts; an empty tuple means staged overlap is unsupported."""
+        nodes = region.owned
+        gemm = [i for i, node in enumerate(nodes) if node.target in _GEMM_TARGETS]
         if len(gemm) < 2:
-            return (self._stage("mixed", head),)
+            return ()
 
-        act = [i for i, node in enumerate(head) if node.target in _ACTIVATION_TARGETS]
-        last_gemm = gemm[-1]
-        buckets: List[Tuple[str, int, int]] = []  # (kind, start, end) over ``head``
-        if gemm[0] > 0:
-            buckets.append(("prep", 0, gemm[0]))
-        if not act or act[0] >= last_gemm:
-            buckets.append(("gate_up", gemm[0], last_gemm))
-            buckets.append(("down", last_gemm, len(head)))
-        else:
-            buckets.append(("gate_up", gemm[0], act[0]))
-            buckets.append(("act", act[0], last_gemm))
-            buckets.append(("down", last_gemm, len(head)))
-
-        stage_nodes: Dict[str, List[fx.Node]] = {kind: [] for kind, _, _ in buckets}
-        for index, node in enumerate(head):
-            kind = self._bucket_of(index, buckets, stage_nodes)
-            if kind is not None:
-                stage_nodes[kind].append(node)
-        stages = [self._stage(kind, stage_nodes[kind]) for kind, _, _ in buckets if stage_nodes[kind]]
-        if tail:
-            stages.append(self._stage("comm", tail))
-        return tuple(stages)
-
-    @staticmethod
-    def _bucket_of(
-        index: int, buckets: Sequence[Tuple[str, int, int]], assigned: Dict[str, List[fx.Node]]
-    ) -> Optional[str]:
-        """Bucket an index, attaching unpack ops to the stage that produced them."""
-        for kind, start, end in buckets:
-            if start <= index < end:
-                return kind
-        # Outside every bucket (cannot happen for the head slice) -> last non-empty.
-        for kind, _, _ in reversed(buckets):
-            return kind
-        return None
+        first_gemm, last_gemm = gemm[0], gemm[-1]
+        if any(node.target in _COMM_TARGETS for node in nodes[first_gemm + 1 : last_gemm]):
+            return ()  # No staged model for communication inside the MLP.
+        # Local TP gathers owner tokens before the MLP, then reduce-scatters
+        # the result. Keep the input collective ahead of any quantization.
+        comm_in_end = next((i + 1 for i in range(first_gemm - 1, -1, -1) if nodes[i].target in _COMM_TARGETS), 0)
+        comm_start = next((i for i in range(last_gemm + 1, len(nodes)) if nodes[i].target in _COMM_TARGETS), len(nodes))
+        act_start = next(
+            (i for i in range(first_gemm + 1, last_gemm) if nodes[i].target in _ACTIVATION_TARGETS), last_gemm
+        )
+        buckets = (
+            ("comm_in", 0, comm_in_end),
+            ("prep", comm_in_end, first_gemm),
+            ("gate_up", first_gemm, act_start),
+            ("act", act_start, last_gemm),
+            ("down", last_gemm, comm_start),
+            ("comm", comm_start, len(nodes)),
+        )
+        return tuple(self._stage(kind, nodes[start:end]) for kind, start, end in buckets if start < end)
 
     @staticmethod
     def _stage(kind: str, nodes: Sequence[fx.Node]) -> _Stage:
@@ -541,16 +533,70 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
 
     # ------------------------------------------------------------------- modes
     @staticmethod
-    def _select_mode(anchors: _Anchors, force_mode: Optional[str]) -> Optional[str]:
+    def _select_mode(force_mode: Optional[str]) -> str:
         if force_mode is not None:
             if force_mode in ("staged", "whole"):
                 logger.info("shared-expert lane: force_mode=%s", force_mode)
                 return force_mode
             logger.warning("Unknown force_mode=%r ignored; falling back to auto.", force_mode)
-        if anchors.A_up is None:
-            logger.info("shared-expert lane: router-output anchor missing; using whole-region overlap.")
-            return "whole"
         return "staged"
+
+    def _boundary_problem(self, region: _LaneRegion) -> Optional[str]:
+        """The entry and exit waits must cover every cross-stream data edge."""
+        begin_idx, end_idx = self._order[region.begin], self._order[region.end]
+        if not isinstance(region.owned[-1].meta.get("val"), torch.Tensor):
+            return "region has no tensor completion value"
+        if any(self._order[node] >= begin_idx for node in region.external_inputs):
+            return "input produced after the begin marker"
+
+        inner = set(region.owned)
+        consumers = self._external_consumers(region)
+        if not consumers:
+            return "no downstream consumer to synchronize"
+        for consumer in consumers:
+            if self._order[consumer] <= end_idx or consumer.op != "call_function":
+                return "consumer cannot wait after the end marker"
+            for arg in consumer.all_input_nodes:
+                region_output = self._is_region_output(arg, inner)
+                if (region_output and arg not in consumer.args) or (
+                    not region_output and (arg in inner or arg is region.end)
+                ):
+                    return "unsupported output edge"
+        return None
+
+    def _staged_problem(self, region: _LaneRegion, stages: Sequence[_Stage], anchors: _Anchors) -> Optional[str]:
+        if anchors.A_up is None:
+            return "router GEMM not found"
+        if (
+            any(not stage.nodes for stage in stages)
+            or tuple(node for stage in stages for node in stage.nodes) != region.owned
+        ):
+            return "unsupported GEMM/collective order or incomplete stage plan"
+        if any(not isinstance(stage.nodes[-1].meta.get("val"), torch.Tensor) for stage in stages) or any(
+            self._first_tensor_input(stage.nodes[0]) is None for stage in stages[1:]
+        ):
+            return "stage has no tensor input or completion value"
+        if self._has_spill_feedback(region, stages, anchors):
+            return "spill would wait on a later routed dependency"
+        return None
+
+    def _has_spill_feedback(self, region: _LaneRegion, stages: Sequence[_Stage], anchors: _Anchors) -> bool:
+        """A routed stream must reach each dependency before it can wait for the stage."""
+        latest = max((self._order[node] for node in region.external_inputs), default=-1)
+        for stage in stages:
+            dep = anchors.get(self._anchor_name_for(stage.kind, anchors, "staged"))
+            if dep is not None:
+                latest = max(latest, self._order[dep])
+            if stage.unit in ("comm", "mixed"):
+                continue
+            target = self._spill_target(stage, anchors)
+            if target is not None and self._first_tensor_input(target) is not None and self._order[target] <= latest:
+                return True
+        return False
+
+    @staticmethod
+    def _log_skipped_region(region: _LaneRegion, problem: str) -> None:
+        logger.warning("Shared-expert lane %s: leaving region on its original stream (%s).", region.begin.name, problem)
 
     @staticmethod
     def _anchor_name_for(kind: str, anchors: _Anchors, mode: str) -> str:
@@ -621,7 +667,10 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
             return False
 
         spill_roles: Dict[str, str] = {}
-        spill_tokens = self._insert_spills(graph, region, stages, anchors, stage_tickets, spill_roles)
+        self._window_tickets = []
+        spill_tokens = (
+            self._insert_spills(graph, region, stages, anchors, stage_tickets, spill_roles) if mode == "staged" else []
+        )
         self._lower_join(graph, region, previous_ticket, spill_tokens)
         if spill_roles:
             logger.info("shared-expert lane spills: %s", spill_roles)
@@ -760,7 +809,7 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
         spills: List[fx.Node] = []
         window_tickets: List[fx.Node] = []
         for stage, ticket in zip(stages, stage_tickets):
-            if ticket is None or stage.kind in ("comm", "mixed"):
+            if ticket is None or stage.unit in ("comm", "mixed"):
                 continue
             target = self._spill_target(stage, anchors)
             if target is None:

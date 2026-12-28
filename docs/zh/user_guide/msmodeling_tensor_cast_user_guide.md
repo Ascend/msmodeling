@@ -427,6 +427,10 @@ Local TP collective 的形状按组内 rank 具有相同 token 数建模。当�
 
 迁移旧命令时，删除 `--enable-shared-expert-tp`。设备内共享专家默认使用全局 TP，单独设置的 dense MLP TP 只用于 dense FFN。
 
+共享专家启用 Local TP 和 `--compile --compilation-config multistream_overlap_shared_expert` 时，共享专家流先执行 `all_gather` 收集 token，再执行 MLP 和 `reduce_scatter`，最后与路由分支合流。可同时指定 `--dump-input-shapes --chrome-trace-file trace.json`，查看各算子的输入形状和 `Stream 2 (shared_expert)` 的时间线。
+
+编译器在插入跨流同步前检查共享专家区间的分段和依赖。如果找不到路由矩阵乘、算子顺序不受支持或阶段等待可能形成循环，日志会说明原因，并改用整段重叠：共享专家仍在独立流执行，保留输入就绪和输出合流等待，不再模拟各阶段的资源竞争。只有无法表达入口或出口同步时才跳过该区间的多流重叠。未开启本特性时不运行此检查。
+
 FP8、MXFP4 和 MXFP8 线性层量化按 `DeviceProfile.mma_ops` 中的计算能力校验：FP8 和 MXFP8 需要有效且为正的 `DTYPE_FP8` 峰值，MXFP4 需要有效且为正的 `DTYPE_FP4` 峰值。内置 A5 profile 已配置对应峰值；自定义或派生 profile 只需配置相应计算能力。MXFP8 固定使用 32 元素分组。
 
 `W4A4_MXFP` 表示权重、激活均为 MXFP4。正式参数值为 `W4A4_MXFP`；`MXFP4` 仍被接受并视为同一动作。

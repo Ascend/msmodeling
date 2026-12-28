@@ -575,9 +575,12 @@ class ParallelMoELayer(ModelWrapperBase):
         role = "shared_expert"
         hidden_states = mark_lane_begin(hidden_states, role)
         if self.shared_expert_local_tp:
-            hidden_states = self.shared_expert_tp_group.all_gather(hidden_states, dim=0)
-            shared_output = self._inner.fused_moe._run_shared_experts(hidden_states)
+            # Keep the layout changes inside the markers so the lane can start
+            # from the common input and see the add with the routed branch as its join.
+            gathered = self.shared_expert_tp_group.all_gather(hidden_states.flatten(0, -2), dim=0)
+            shared_output = self._inner.fused_moe._run_shared_experts(gathered)
             reduced = self.shared_expert_tp_group.reduce_scatter(shared_output, dim=0)
+            reduced = reduced.reshape_as(hidden_states)
         else:
             shared_output = self._inner.fused_moe._run_shared_experts(hidden_states)
             reduced = self.shared_expert_tp_group.all_reduce(shared_output)
@@ -730,8 +733,8 @@ class ParallelMoELayer(ModelWrapperBase):
             routed = self._forward_default(
                 hidden_states, input_ids, skip_shared_experts=True, use_bf16_router=use_bf16_router
             )
-            shared = self._run_shared_experts(hidden_states.flatten(0, -2))
-            return routed + shared.reshape_as(routed)
+            shared = self._run_shared_experts(hidden_states)
+            return routed + shared
         if self.shared_expert_tp_enabled:
             router_kwargs = _bf16_router_kwargs(use_bf16_router)
             origin_shape = hidden_states.shape

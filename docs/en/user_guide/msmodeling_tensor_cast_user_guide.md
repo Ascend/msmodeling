@@ -435,6 +435,10 @@ When a target device profile is specified, initialization fails if the device de
 
 Remove the old flag `--enable-shared-expert-tp` from existing commands. In-device shared experts use global TP by default. A separately configured dense MLP TP size applies only to dense FFNs.
 
+With `--compile --compilation-config multistream_overlap_shared_expert` and shared expert local TP, the shared expert stream gathers tokens before the MLP and reduce-scatters the result before it joins the routed branch. Use `--dump-input-shapes --chrome-trace-file trace.json` together to inspect the per-operator input shapes and the `Stream 2 (shared_expert)` timeline.
+
+The compiler checks stage boundaries and dependencies before adding cross-stream synchronization. If the router matrix multiplication is missing, the operator order is unsupported, or a stage wait could form a cycle, it logs the reason and overlaps the region as a single block. Shared experts still run on their own stream and synchronize at entry and join, but per-stage resource contention is omitted. The region keeps its original schedule only if the entry or exit synchronization cannot be represented. The checks run only when this feature is enabled.
+
 FP8, MXFP4 and MXFP8 linear quantization is validated using `DeviceProfile.mma_ops`: FP8 and MXFP8 require a finite, positive `DTYPE_FP8` peak rate; MXFP4 requires a finite, positive `DTYPE_FP4` peak rate. Built-in A5 profiles provide these rates. Custom and derived profiles only need the corresponding compute capability. MXFP8 uses fixed groups of 32 elements.
 
 `W4A4_MXFP` means both weights and activations are MXFP4. The names MXFP4 and MXFP8 remain accepted as aliases for W4A4_MXFP and W8A8_MXFP.
