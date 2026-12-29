@@ -129,7 +129,11 @@ def test_glm5_next_kda_patch_preserves_state_head_layout(tp_size, projection_tp_
     assert output.shape == hidden.shape
     events = [e.op_invoke_info for e in runtime.event_list]
     core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda.default)
+    conv_event = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda_conv.default)
     assert core.args[0].shape == (1, 2, 4 // tp_size, 8)
+    assert conv_event.args[0].shape == (1, 2, 4 // tp_size, 8)
+    assert conv_event.args[3].shape[:2] == (3, (4 // tp_size) * 8)
+    assert core.args[6].shape == (1, 2, 3, 4 // tp_size, 8)
     props = core.get_perf_properties()
     assert props.memory_read_bytes >= state.numel()
     assert props.memory_write_bytes >= state.numel()
@@ -300,7 +304,8 @@ def test_kda_single_token_phase_and_state_io(decode):
         q,
         q.new_empty((1, 1, 4)),
         q,
-        q.new_empty((3, 32, 4)),
+        # conv output of the three Q/K/V streams (its own kernel now)
+        q.new_empty((1, 1, 3, 4, 8)),
         q.new_empty(4),
         q.new_empty(32),
         q.new_empty(8),
@@ -317,6 +322,7 @@ def test_kda_single_token_phase_and_state_io(decode):
     assert props.compute_ops[torch.float32].mma_ops == expected_mma
     assert props.compute_ops[torch.bfloat16].gp_ops >= expected_hidden_gp
     assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp
+    # The conv kernel now owns the intermediate write; KDA writes state + output.
     assert props.memory_write_bytes == state.numel() + q.numel() * 2
     assert props.memory_readwrite_bytes > 0
 
@@ -335,7 +341,8 @@ def test_kda_mtp_decode_uses_chunk_path_for_multiple_query_tokens():
         q,
         q.new_empty((1, 2, 4)),
         q,
-        q.new_empty((3, 32, 4)),
+        # conv output of the three Q/K/V streams (its own kernel now)
+        q.new_empty((1, 2, 3, 4, 8)),
         q.new_empty(4),
         q.new_empty(32),
         q.new_empty(8),
@@ -353,6 +360,117 @@ def test_kda_mtp_decode_uses_chunk_path_for_multiple_query_tokens():
     assert props.compute_ops[torch.float32].mma_ops == expected_mma
     assert props.memory_read_bytes >= state.numel()
     assert props.memory_write_bytes >= state.numel()
+
+
+def test_kda_conv_emits_separate_kernel_cost():
+    """The causal convolution is a separate kernel with its own IO and compute.
+
+    Scenario: a one-token decode batch with four heads and head_dim eight runs
+    the KDA convolution for the three Q/K/V streams. The op must return the
+    packed [B, S, 3, H, D] layout and charge depthwise convolution plus SiLU
+    elementwise work instead of hiding it inside the KDA composite.
+    """
+    from tensor_cast.performance_model import OpInvokeInfo
+
+    q = torch.empty((1, 1, 4, 8), device="meta", dtype=torch.bfloat16)
+    conv_weight = torch.empty((3, 32, 4), device="meta", dtype=torch.bfloat16)
+    args = (q, q, q, conv_weight, torch.tensor([1]), torch.tensor([100]))
+    op = torch.ops.tensor_cast.glm5_next_kda_conv.default
+    out = op(*args)
+    assert out.shape == (1, 1, 3, 4, 8)
+    props = OpInvokeInfo(op, args, {}, out).get_perf_properties()
+    expected_gp = 1 * 3 * 4 * 8 * (2 * 4 + 2)  # kernel taps + SiLU budget
+    assert props.compute_ops[torch.bfloat16].gp_ops >= expected_gp
+    assert props.memory_read_bytes > 0 and props.memory_write_bytes > 0
+    with pytest.raises(ValueError, match="conv weight"):
+        op(q, q, q, torch.empty((3, 31, 4), device="meta", dtype=torch.bfloat16), torch.tensor([1]), torch.tensor([1]))
+    with pytest.raises(ValueError, match="query/seq"):
+        op(q, q, q, conv_weight, torch.tensor([1, 2]), torch.tensor([100]))
+
+
+def test_kda_op_rejects_bad_conv_out_and_models_softplus_gate():
+    """KDA validates the separate conv output and keeps the no-lower-bound path.
+
+    Scenario: the composite consumes the conv output in place of conv weights;
+    a malformed conv output must be rejected, and a missing gate lower bound
+    must use the softplus gate cost instead of the clamped-sigmoid cost.
+    """
+    from tensor_cast.performance_model import OpInvokeInfo
+
+    q = torch.empty((1, 1, 4, 8), device="meta", dtype=torch.bfloat16)
+    state = torch.empty((1, 1792), device="meta", dtype=torch.uint8)
+    args = (
+        q,
+        q,
+        q,
+        q,
+        q.new_empty((1, 1, 4)),
+        q,
+        q.new_empty((1, 1, 3, 4, 8)),
+        q.new_empty(4),
+        q.new_empty(32),
+        q.new_empty(8),
+        state,
+        torch.tensor([1]),
+        torch.tensor([100]),
+        [True],
+        -5.0,
+        1e-5,
+    )
+    op = torch.ops.tensor_cast.glm5_next_kda.default
+    bad = list(args)
+    bad[6] = q.new_empty((1, 1, 4, 8))
+    with pytest.raises(ValueError, match="three Q/K/V"):
+        op(*bad)
+    softplus_args = list(args)
+    softplus_args[14] = None
+    props = OpInvokeInfo(op, tuple(softplus_args), {}, op(*softplus_args)).get_perf_properties()
+    assert props.compute_ops[torch.float32].gp_ops > 0
+
+
+def test_glm5_next_quantization_scope_keeps_bf16_projections(tiny_glm5_next_path):
+    """Measured GLM5Next quantization keeps KDA Q/K/V/O and MLA Q-LoRA BF16.
+
+    Scenario: W8A8 dynamic quantization on the tiny GLM5Next model. The KDA
+    layer's q/k/v/o projections and the MLA layer's q_a/q_b projections must
+    stay ordinary linear modules, while KDA b_proj and MLA KV-A remain
+    quantized per the measured reference scope.
+    """
+    from tensor_cast.core.model_runner import ModelRunner
+    from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
+    from tensor_cast.core.user_config import UserInputConfig
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.layers.quant_linear import TensorCastQuantLinear
+
+    user = UserInputConfig(
+        model_id=tiny_glm5_next_path,
+        device=TEST_DEVICE.name,
+        do_compile=False,
+        num_queries=1,
+        query_len=1,
+        context_length=32,
+        quantize_linear_action=QuantizeLinearAction.W8A8_DYNAMIC,
+    )
+    runner = ModelRunner(user)
+    layers = runner.model.unwrap().language_model.layers
+    kda = layers[0].self_attn
+    mla = layers[3].self_attn
+
+    def is_quantized(module):
+        return isinstance(getattr(module, "_inner", module), TensorCastQuantLinear)
+
+    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        assert not is_quantized(getattr(kda, name)), name
+    for name in ("q_a_proj", "q_b_proj", "q_proj"):
+        module = getattr(mla, name, None)
+        if module is not None:
+            assert not is_quantized(module), name
+    assert is_quantized(kda.b_proj)
+    assert is_quantized(mla.kv_a_proj_with_mqa)
+
+    from tensor_cast.transformers.builtin_model.glm5_next import _exclude_unquantized_glm5_next_projections
+
+    _exclude_unquantized_glm5_next_projections(SimpleNamespace(model_config=SimpleNamespace(quant_config=None)))
 
 
 def test_kpool_scores_pools_and_preserves_tail_width():

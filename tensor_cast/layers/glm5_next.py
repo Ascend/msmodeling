@@ -257,6 +257,16 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
     # local Q/K/V head partition without applying a global-group Conv1d.
     start, end = rank * heads * dim, (rank + 1) * heads * dim
     conv = self.conv1d.weight.view(3, self.num_heads * dim, self.conv_kernel_size)[:, start:end]
+    # The reference profile runs ``causal_conv1d`` as its own kernel before the
+    # KDA composite, so the convolution is emitted separately.
+    conv_out = torch.ops.tensor_cast.glm5_next_kda_conv(
+        q,
+        k,
+        v,
+        conv.contiguous(),
+        metadata.query_lens,
+        metadata.seq_lens,
+    )
     output = torch.ops.tensor_cast.glm5_next_kda(
         q,
         k,
@@ -264,7 +274,7 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
         forget,
         beta,
         gate,
-        conv.contiguous(),
+        conv_out,
         self.forget_gate.A_log[rank * heads : (rank + 1) * heads],
         self.forget_gate.dt_bias[start:end],
         self.o_norm.weight,

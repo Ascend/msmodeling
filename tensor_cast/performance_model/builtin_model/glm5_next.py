@@ -71,29 +71,37 @@ def router_gating_properties(info):
     return props
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.glm5_next_kda_conv.default)
+def kda_conv_properties(info):
+    """Model the depthwise causal convolution of the concatenated Q|K|V streams."""
+    q, _k, _v, conv_weight, _qlens, _slens = info.args
+    heads, dim = q.shape[-2:]
+    tokens = q.numel() // (heads * dim)
+    props = info.get_memory_access_properties()
+    # Three streams, H*D channels per stream, and T output positions per channel.
+    conv_elements = tokens * 3 * heads * dim
+    # Reuse the common SiLU budget used by other analytic operators. GLM5Next
+    # configures hidden_act="silu" for this causal depthwise convolution.
+    conv_gp = conv_elements * 2 * conv_weight.shape[-1] + _elementwise_silu_ops(conv_elements)
+    _accumulate_compute_ops(props, q.dtype, gp_ops=conv_gp)
+    return props
+
+
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.glm5_next_kda.default)
 def kda_properties(info):
-    q, _k, _v, forget, beta, gate, conv, a_log, _dt, _norm, state, qlens, slens, phases, lower, _eps = info.args
+    q, _k, _v, forget, beta, gate, _conv_out, a_log, _dt, _norm, state, qlens, slens, phases, lower, _eps = info.args
     heads, dim = q.shape[-2:]
     tokens = q.numel() // (heads * dim)
     requests = _requests(qlens, slens, tokens)
     if len(phases) != len(requests) or state.shape[0] != len(requests):
         raise ValueError("KDA state and phase metadata must have one entry per request")
-    # state (10) is a preallocated mutation buffer; qlens/slens (11/12) are host
-    # metadata.  Account state traffic below per active request instead of charging
-    # the entire batch allocation through the generic tensor-IO helper.
-    props = info.get_memory_access_properties(exclude_input_ids={10, 11, 12})
-    # The base op plus conv, forget/beta preparation, KDA rule and gated RMSNorm
-    # form four logical boundaries, hence three *extra* static-cost charges.
+    # q/k/v (0/1/2) are consumed by the separate conv kernel, and state (10) is
+    # a preallocated mutation buffer while qlens/slens (11/12) are host metadata.
+    # The conv output (6) and the gate tensors stay charged here.
+    props = info.get_memory_access_properties(exclude_input_ids={0, 1, 2, 10, 11, 12})
+    # The base op plus forget/beta preparation, KDA rule and gated RMSNorm form
+    # four logical boundaries, hence three *extra* static-cost charges.
     props.extra_static_cost_count = 3
-
-    # q, k and v are concatenated before the reference depthwise Conv1d: three
-    # streams, H*D channels per stream, and T output positions per channel.
-    conv_elements = tokens * 3 * heads * dim
-    # Reuse the common SiLU budget used by other analytic operators.  GLM5Next
-    # configures hidden_act="silu" for this causal depthwise convolution.
-    conv_gp = conv_elements * 2 * conv.shape[-1] + _elementwise_silu_ops(conv_elements)
-    _accumulate_compute_ops(props, q.dtype, gp_ops=conv_gp)
 
     # Forget gate always adds dt_bias per channel.  exp(A_log) is once per head,
     # not once per token/channel.  Reuse the shared sigmoid/softplus budgets;
@@ -111,10 +119,9 @@ def kda_properties(info):
     norm_ops += gate.numel() + _elementwise_sigmoid_ops(gate.numel()) + gate.numel()
     _accumulate_compute_ops(props, torch.float32, gp_ops=gate_ops + beta_ops + norm_ops)
 
-    # The conv output is activation dtype; post-gate forget and beta are FP32.
-    # Each intermediate is materialized once then consumed once, so the factor 2
-    # is write + later read.  The factor 4 is the FP32 byte width.
-    props.memory_readwrite_bytes += 2 * (conv_elements * q.element_size() + (forget.numel() + beta.numel()) * 4)
+    # Post-gate forget and beta are FP32; each intermediate is materialized once
+    # then consumed once, so the factor 2 is write + later read.
+    props.memory_readwrite_bytes += 2 * (forget.numel() + beta.numel()) * 4
     per_request_state = state.shape[1]
     hidden_rule_gp = 0
     fp32_rule_mma = 0

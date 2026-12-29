@@ -72,6 +72,49 @@ class Glm5NextMoeExpertMLP(torch.nn.Module):
         )
 
 
+def _exclude_unquantized_glm5_next_projections(model) -> None:
+    """Keep the projections BF16 that the reference profile leaves unquantized.
+
+    The measured vllm-ascend graph runs the KDA Q/K/V/O projections and the MLA
+    Q-LoRA pair in BF16; only the KDA b/f_a/g_a (and f_b/g_b) projections and the
+    MLA KV path are quantized. Name patterns cannot express that because
+    q_proj/o_proj exist on both attention classes, so resolve the exact module
+    names from the layer type before quantize_model runs.
+    """
+    quant_config = getattr(getattr(model, "model_config", None), "quant_config", None)
+    if quant_config is None:
+        return
+    from transformers.models.glm5_next.modeling_glm5_next import (
+        Glm5NextTextAttention,
+        Glm5NextTextLinearAttention,
+    )
+
+    excluded = list(quant_config.modules_to_not_convert or [])
+    for name, module in model._inner.named_modules():
+        is_mla = False
+        if isinstance(module, Glm5NextTextLinearAttention):
+            keep_bf16 = ("q_proj", "k_proj", "v_proj", "o_proj")
+        elif isinstance(module, Glm5NextTextAttention):
+            # MLA quantizes the KV path only; the Q-LoRA projections stay BF16.
+            keep_bf16 = ("q_a_proj", "q_b_proj", "q_proj")
+            is_mla = True
+        else:
+            continue
+        for attribute in keep_bf16:
+            if getattr(module, attribute, None) is None:
+                continue
+            qualified = f"{name}.{attribute}" if name else attribute
+            candidates = [qualified]
+            if is_mla and ".self_attn." in qualified:
+                # MLA attention is wrapped by patch_mla after patch_model, which
+                # inserts an ``_inner`` segment before the HF module attributes.
+                candidates.append(qualified.replace(".self_attn.", ".self_attn._inner."))
+            for candidate in candidates:
+                if candidate not in excluded:
+                    excluded.append(candidate)
+    quant_config.modules_to_not_convert = excluded
+
+
 def patch_method_for_glm5_next(_model) -> None:
     """Bridge GLM5Next's NoPE MLA and KDA calls to TensorCast wrappers."""
     from transformers.models.glm5_next.modeling_glm5_next import (
@@ -173,6 +216,7 @@ def patch_method_for_glm5_next(_model) -> None:
             # step, one replicated token afterwards), so it needs the PCP group
             # to place that domain before handing rows to its sublayers.
             module.tensor_cast_pcp_group = pcp_group
+    _exclude_unquantized_glm5_next_projections(_model)
 
 
 GLM5_NEXT_VISUAL_CONFIG = resolve_visual_config(

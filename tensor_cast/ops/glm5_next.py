@@ -71,6 +71,30 @@ def _(
     return weights * route_scale, indices
 
 
+@register_tensor_cast_op("glm5_next_kda_conv")
+def _(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    conv_weight: torch.Tensor,
+    query_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> torch.Tensor:
+    """Depthwise causal convolution over the concatenated Q|K|V streams.
+
+    The reference runs ``causal_conv1d`` on ``cat(q, k, v)`` before the KDA rule,
+    so it is a kernel of its own instead of part of the recurrent composite.
+    """
+    del k, v
+    heads, dim = q.shape[-2:]
+    if conv_weight.dim() != 3 or int(conv_weight.shape[1]) != heads * dim:
+        raise ValueError("KDA conv weight must be [3, heads * head_dim, kernel]")
+    if query_lens.numel() != seq_lens.numel():
+        raise ValueError("KDA conv requires one query/seq length per request")
+    batch, seq = q.shape[:2]
+    return torch.empty(batch, seq, 3, heads, dim, dtype=q.dtype, device=q.device)
+
+
 @register_tensor_cast_op("glm5_next_kda", mutates_args=("state",))
 def _(
     q: torch.Tensor,
@@ -79,7 +103,7 @@ def _(
     forget: torch.Tensor,
     beta: torch.Tensor,
     gate: torch.Tensor,
-    conv_weight: torch.Tensor,
+    conv_out: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -90,12 +114,15 @@ def _(
     lower_bound: float | None,
     eps: float,
 ) -> torch.Tensor:
-    """Convolution, channel-wise KDA gates/rule and sigmoid-gated RMSNorm.
+    """Channel-wise KDA gates/rule and sigmoid-gated RMSNorm.
 
-    Projections remain outside this composite. State is packed as one uint8 row
-    per request (FP32 recurrent matrix plus activation-dtype convolution state).
-    The estimator accounts for the constituent kernels and scratch traffic.
+    Projections and the causal convolution remain outside this composite.
+    ``q``/``k``/``v`` are shape carriers for the consumed conv output. State is
+    packed as one uint8 row per request (FP32 recurrent matrix plus
+    activation-dtype convolution state).
     """
+    if conv_out.shape[-3:] != (3, *v.shape[-2:]):
+        raise ValueError("KDA conv output must carry the three Q/K/V streams")
     return torch.empty_like(v).contiguous()
 
 
