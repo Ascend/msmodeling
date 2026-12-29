@@ -149,3 +149,15 @@ PD Agent 每个 OptiX 进程执行一个指定轮次。搜索轮成功后，结�
 1. 按[环境准备与安装](#4-环境准备与安装)完成安装，并确认部署栈可用；
 2. 安装并启动 AI Agent 工具，推荐使用 [msAgent](https://gitcode.com/Ascend/msagent)，或按 [OpenCode官方文档](https://dev.opencode.ai/v2/docs)安装 OpenCode 并配置模型服务。进入 msModeling 仓库目录后，在 Agent 对话中输入“请读取本仓库的 `.agents/skills/optix-assistant/SKILL.md`，使用 optix-assistant 进行 Agent 模式寻优”，然后按提示选择全自动或交互式执行方式；
 3. 完成配置预检与上下文采集后，agent 按目标路由读取方法卡；基础配置通过 `config_writer` 登记到 TOML，每轮更新 `context.search_space`，候选 `params` 只写取值。校验后执行实测；每轮进程退出后，将 context.json 复制为 context.round-N.json，再准备下一轮。收敛后按最佳结果所属轮次的 context 归档导出配置，归档缺失或损坏时拒绝导出。
+
+<a id="external-deployment"></a>
+
+### 使用已有启动脚本或部署平台
+
+如果服务由现场脚本、容器或平台管理，可让 Agent 沿用现有方式启停服务，无需为每种启动方式编写服务插件。下面是一条示例指令。
+
+> 请用现有 start.sh 启动服务，只调整 conf/server.json 中的 batch_tokens，范围为 4096 到 8192。先测基线，再按相同负载验证候选。只允许停止本次创建的实例。
+
+Agent 将允许修改的文件和参数范围写入试验配置，保留原件。每次部署前登记资源归属、句柄和停止方式，压测前后核对真实实例和生效参数。Agent 在现场确认停止或交还后提交证据，才可进入下一次部署。仅提供已有服务地址时可核验和测量基线。
+
+详见[外部部署操作示例](../../../../.agents/skills/optix-assistant/workflows/external-deployment.md)。该流程独立保存 `external-agent-v1` 结果，仅按本次试验指定的目标和约束选出候选。原有插件模式仍使用上文的 `config.toml` 和结果格式。

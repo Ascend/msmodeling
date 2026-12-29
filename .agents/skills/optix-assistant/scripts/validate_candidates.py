@@ -81,18 +81,25 @@ SCAN_FIELDS = (
 )
 
 
+def resolve_skill_file(root: Path, rel: str) -> Path:
+    """Resolve one concrete file under a trusted reference root."""
+    target = (root / rel).resolve()
+    if not target.is_relative_to(root.resolve()):
+        raise ValueError(f"skill 路径越出 skill 根目录: {rel}（路径穿越或指向外部的符号链接，一律拒绝）")
+    if not target.exists():
+        raise ValueError(f"skill 路径不存在: {rel}（SKILL_ROOT={root.name}）")
+    if not target.is_file():
+        raise ValueError(f"引用的是目录而非具体文件: {rel}（目录不可溯源，须指到具体卡/文件）")
+    return target
+
+
 def check_ref(text: str, run_dir: Path) -> list[str]:
     errs: list[str] = []
-    skill_root = SKILL_ROOT.resolve()
     for m in SKILL_PATH_RE.finditer(text):
-        rel = m.group(0).rstrip("/.")
-        target = (SKILL_ROOT / rel).resolve()
-        if not target.is_relative_to(skill_root):
-            errs.append(f"skill 路径越出 skill 根目录: {rel}（路径穿越或指向外部的符号链接，一律拒绝）")
-        elif not target.exists():
-            errs.append(f"skill 路径不存在: {rel}（SKILL_ROOT={SKILL_ROOT.name}）")
-        elif target.is_dir():
-            errs.append(f"引用的是目录而非具体文件: {rel}（目录不可溯源，须指到具体卡/文件）")
+        try:
+            resolve_skill_file(SKILL_ROOT, m.group(0).rstrip("/."))
+        except ValueError as exc:
+            errs.append(str(exc))
     for m in RUN_PATH_RE.finditer(text):
         rel = m.group(0).rstrip("/.")
         if not (run_dir / rel).exists():

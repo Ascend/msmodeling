@@ -21,6 +21,12 @@
 
 | 脚本 | 归属 | 用途 | 消费文档 |
 |---|---|---|---|
+| `external_trial.py` | agent | 外部部署的基线、可编辑草稿、候选差异、幂等提交、恢复及导出 | workflows/external-deployment.md |
+| `trial_deployment.py` | agent | 登记资源归属、核对实例、记录释放和归档中断的复测 | 同上 |
+| `trial_inputs.py` | agent | 核验压测输入与知识卡片摘要，检查用户指定的参数范围 | 同上 |
+| `trial_bench.py` | agent | 实例核验、真实请求探测、进度监控、独立压测及角色指标采集 | 同上 |
+| `trial_process.py` | agent | 压测进程组与 Windows 作业对象的管理和退出核验 | 同上 |
+| `trial_metrics.py` | agent | 原始指标校验、单位转换、目标与约束判优 | 同上 |
 | `config_preflight.py` | agent | config.toml 发现 / **agent 模式配置就绪门禁**（strategy=agent、run-id 对齐、calibration=false）+ `[agent_optimizer]` 回填 | SKILL.md、workflows/agent.md |
 | `collect_context.py` | shared-precheck | run 目录环境与负载事实采集（含 `--input-len/--output-len/--num-requests` + 并发旗标 `--concurrency` 固定 / `--concurrency-min/--concurrency-max` 可调 登记 `benchmark_spec`） | SKILL.md、workflows/agent.md |
 | `check_search_space.py` | shared-precheck | 直接检查 TOML 基础参数和资源可行性，不要求 context 已有搜索空间 | SKILL.md、workflows/agent.md |

@@ -154,6 +154,7 @@
 
 🔹 服务框架实测寻优（PSO + Early Rejection）与 AI Agent 闭环寻优<br>
 🔹 AI Agent 支持多机混部和 PD 分离实测寻优，支持在异构多机集群中搜索 Prefill 与 Decode 的实例配比<br>
+🔹 Agent 可[沿用现场启动脚本](./docs/zh/user_guide/optix/plugin_and_modes.md#external-deployment)调整服务参数，核验实际实例并独立复测<br>
 🔹 [PD 配比测量与计算](./docs/zh/quick_start/optix_agent_pd_disaggregation.md#measure-pd-ratio)支持通过 `optix-assistant` 实测 1P1D 单组容量，也可按已有容量计算 P:D 实例数<br>
 🔹 OptiX 在 vLLM 多机混部和完整 PD 分离集群的 PSO 与 FineTune 寻优中支持评测早停<br>
 🔹 多引擎支持（vLLM、MindIE）与评测策略<br>

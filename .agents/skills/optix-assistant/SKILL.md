@@ -1,8 +1,8 @@
 ---
 name: optix-assistant
-description: optix 寻优统一入口。支持独立 PD 配比、1P1D 容量测量、纯 P/D 压测与配比推荐。当用户需要初始化或修改 config.toml、推荐 MindIE/vLLM 寻优参数与搜索范围、执行 PSO 参数寻优、或使用 agent 模式闭环调优时使用。agent 模式的候选生成与失败恢复必须结合 knowledge 知识库（方法卡路由 + 组合合法性校验）。触发词：寻优、参数推荐、生成寻优范围、配置 config.toml、config_writer、agent 模式寻优、推荐 optix 参数、上机测 PD 配比、测量 PD 配比、按已有实测容量算配比、测 1P1D 容量、测纯 P/D 容量、测纯 P 容量、测纯 D 容量。
+description: optix 寻优统一入口。支持独立 PD 配比、1P1D 容量测量、纯 P/D 压测与配比推荐。支持按用户现有启动脚本或自定义部署命令调优。当用户需要初始化或修改 config.toml、推荐 MindIE/vLLM 寻优参数与搜索范围、执行 PSO 参数寻优、或使用 agent 模式闭环调优时使用。agent 模式的候选生成与失败恢复必须结合 knowledge 知识库（方法卡路由 + 组合合法性校验）。触发词：寻优、参数推荐、生成寻优范围、配置 config.toml、config_writer、agent 模式寻优、推荐 optix 参数、上机测 PD 配比、测量 PD 配比、按已有实测容量算配比、测 1P1D 容量、测纯 P/D 容量、测纯 P 容量、测纯 D 容量。
 metadata:
-  version: 0.2.0
+  version: 0.3.0
   source: https://gitcode.com/Ascend/msmodeling/pull/778
   status: active
 ---
@@ -17,14 +17,20 @@ msmodeling optix 寻优的唯一用户入口，覆盖四种意图：
 |---|---|---|
 | **config 模式** | 只想初始化/修改 config.toml，不跑寻优 | 本节「入口」→ config 分支（流程内联，无独立文档） |
 | **PSO 模式** | 用 optix 内置 PSO 做参数寻优 | 共享前置 → `references/pso-mode.md` |
-| **agent 模式** | AI agent 逐轮生成候选的闭环调优 | 共享前置 → `workflows/agent.md`（执行按 workflows/ 下阶段流程文件编排） |
+| **agent 模式** | AI agent 逐轮生成候选的闭环调优 | 先识别部署来源，再进入对应工作流 |
 | **PD 配比模式** | 测量 1P1D 容量或按已有容量计算 P:D 实例数 | [PD 配比](workflows/pd-ratio.md) |
 
 PD 配比模式在意图识别后直接进入独立流程。缺少部署模板时可查 `case-knowledge`。下述部署约束、寻优决策规则和共享前置流程仅适用于原有模式。
 
-agent 多机混部使用原 `multihost_infer` 插件；进入该场景先读 [多机约定](references/multihost.md)。
+**先识别 Agent 的部署来源**。用户指定已有启动脚本、容器命令、自有平台拉起服务或外部 endpoint 调优时，
+按 [Agent 模式选择](workflows/agent.md#启动模式选择) 确定交互方式，直接进入
+[外部部署流程](workflows/external-deployment.md)。新任务优先让 Agent 直接修改脚本和配置的草稿，用户只需说明启动方式和可调范围。已有外部运行目录按 `run.json` 和 `trials/` 识别。
+该路径单独完成环境采集、方法卡核对、候选验证、测量和交付，跳过下文引擎插件及 TOML 前置流程。
+明确要求原插件或以 OptiX TOML 续跑时走下文原路径。
 
-agent PD 分离先读 [PD 部署搜索约定](references/pd.md)，使用原 `vllm_pd` 插件。
+插件路径的 agent 多机混部使用原 `multihost_infer` 插件；进入该场景先读 [多机约定](references/multihost.md)。
+
+插件路径的 agent PD 分离先读 [PD 部署搜索约定](references/pd.md)，使用原 `vllm_pd` 插件。
 
 **PD 分离部署的强制约束（违反会导致预检失败或运行期死锁；细则与逐条恢复见 references/pd.md「故障恢复手册」）**：
 
@@ -39,7 +45,7 @@ agent PD 分离先读 [PD 部署搜索约定](references/pd.md)，使用原 `vll
    `context.round-N.attempt-M.json` 覆盖回写，并换新 attempt。
 5. 运行目录不得建在 msmodeling 源码树内（runner 与配置生成器都会拒绝）。
 
-config、PSO 和 agent 模式共享同一条前置链（见下「共享前置流程」），差异只在执行分支。
+下文 TOML 配置、候选和轮次文件约定适用于 config、PSO 和插件部署 Agent。外部部署 Agent 按专属工作流保留知识路由和组合校验。
 
 ## Agent 决策与参数来源
 
@@ -86,12 +92,13 @@ config、PSO 和 agent 模式共享同一条前置链（见下「共享前置流
    - "改下 config.toml / 加个搜索参数 / 配置 benchmark" → config 模式
      （流程：0a 确认 benchmark（如涉及）→ `config_writer.py --set/--target-field` 字段操作
      写后 `--check-only` 复检退出 0 → 结束）
+   - 按现有启动脚本、自定义部署命令或外部 endpoint 寻优 → Agent 外部部署流程
    - "寻优 / 跑一轮参数优化" → 先问 PSO 还是 agent（用户不了解区别时给一句话对比：PSO 快、全自动、无 agent 成本；agent 慢、可解释、能吸收经验做方向决策）
    - "推荐参数/范围"（明确不跑）→ 按 PSO 分支只输出推荐，不启动 optix
 2. 意图模糊（如"帮我调优服务"）→ 列出四种模式让用户选。
 3. 选定 agent 模式后，再按 `workflows/agent.md` 选择"全自动/交互式"。
 
-## 共享前置流程（两种寻优模式强制，config 模式跳过采集）
+## 共享前置流程（PSO 和插件部署 Agent 强制，config 模式跳过采集）
 
 > 本文件只维护**共享骨架**（步骤链与归属边界）。每步的完整命令、问询清单、回填细则由
 > 对应分支文档与脚本 `--help` 承担，不在本文件展开——避免同一信息三处维护（#17/#18）。
@@ -128,4 +135,5 @@ config、PSO 和 agent 模式共享同一条前置链（见下「共享前置流
 - PD 配比模式：交付配比结果或待补项。实测时归档测量证据，单侧任务交付该侧容量结果。
 - config 模式：config.toml 通过 TOML 校验 + config_writer --check-only 退出 0（preflight 为 agent 模式门禁，config 模式不执行）
 - PSO 模式：optix 正常启动且消费写入的搜索空间
-- agent 模式：optix agent 模式跑通至少一轮并写回 results
+- 插件部署 Agent 模式：跑通至少一轮并写回 results
+- 外部部署 Agent 模式：按外部部署流程核实测量证据、预算与资源归属，导出已验证的最佳脚本并说明目标达成情况。
