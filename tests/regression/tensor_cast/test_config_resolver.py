@@ -148,6 +148,24 @@ class ValidateMoeParallelConfigTestCase(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "G projection local TP requires Kimi K3.1"):
             resolver.validate_projection_parallel_config()
 
+    def test_glm5_next_kda_rejects_verification_window_over_eight_tokens(self):
+        def resolver(num_mtp_tokens=0, draft_block=0):
+            candidate = _make_resolver()
+            candidate.hf_config = SimpleNamespace(model_type="glm5_next")
+            candidate.user_input = SimpleNamespace(
+                num_mtp_tokens=num_mtp_tokens,
+                draft_block_size=lambda: draft_block,
+            )
+            return candidate
+
+        resolver(num_mtp_tokens=7).validate_glm5_next_kda_config()
+        with self.assertRaisesRegex(ValueError, "num_spec=8"):
+            resolver(num_mtp_tokens=8).validate_glm5_next_kda_config()
+        # DFlash/DSpark draft_block_size is the full window (num_spec + 1).
+        resolver(draft_block=8).validate_glm5_next_kda_config()
+        with self.assertRaisesRegex(ValueError, "num_spec=8"):
+            resolver(draft_block=9).validate_glm5_next_kda_config()
+
     def test_projection_local_tp_rejects_non_kda_model_and_uneven_heads(self):
         resolver = _make_resolver()
         resolver.model_config.parallel_config.qkv_iproj_tp_size = 2

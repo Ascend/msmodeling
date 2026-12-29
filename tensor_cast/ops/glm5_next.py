@@ -102,24 +102,23 @@ def _(
     v: torch.Tensor,
     forget: torch.Tensor,
     beta: torch.Tensor,
-    gate: torch.Tensor,
     conv_out: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
-    norm_weight: torch.Tensor,
     state: torch.Tensor,
     query_lens: torch.Tensor,
     seq_lens: torch.Tensor,
     is_decode: list[bool],
     lower_bound: float | None,
-    eps: float,
+    num_spec: int = 0,
 ) -> torch.Tensor:
-    """Channel-wise KDA gates/rule and sigmoid-gated RMSNorm.
+    """Channel-wise KDA gates and recurrent/chunk rule.
 
-    Projections and the causal convolution remain outside this composite.
-    ``q``/``k``/``v`` are shape carriers for the consumed conv output. State is
-    packed as one uint8 row per request (FP32 recurrent matrix plus
-    activation-dtype convolution state).
+    Projections, the causal convolution and the final gated RMSNorm remain
+    outside this composite. ``q``/``k``/``v`` are shape carriers for the
+    consumed conv output. State is packed as one uint8 row per request (FP32
+    recurrent matrix slots for the ``num_spec + 1`` verification columns plus
+    activation-dtype convolution history).
     """
     if conv_out.shape[-3:] != (3, *v.shape[-2:]):
         raise ValueError("KDA conv output must carry the three Q/K/V streams")

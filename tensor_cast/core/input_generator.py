@@ -336,6 +336,7 @@ def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
         seq_lens_values=[seq_len] * batch_size,
         query_lens_values=[query_len] * batch_size,
         is_decode_values=[is_decode] * batch_size,
+        num_spec=max(speculative_tail - 1, 0),
         block_table_tensor=block_table_tensor,
         slot_mapping=slot_mapping,
         max_total_seq_len=int(seq_len),
@@ -1448,21 +1449,28 @@ _DTYPE_BYTE_WIDTHS = {
 }
 
 
-def glm5_next_kda_state_shape(text_config, dtype, tp_size, batch_size, pcp_size=1) -> tuple[int, int]:
+def glm5_next_kda_state_shape(
+    text_config, dtype, tp_size, batch_size, pcp_size=1, *, num_spec: int = 0
+) -> tuple[int, int]:
     """Packed per-request state; capacity is independent of context length.
 
     KDA head partitioning follows vllm-ascend's ``get_kda_parallel_size`` =
     ``TP x PCP``: each rank holds ``H / (TP * PCP)`` heads, so the recurrent and
     short-convolution state scale with the same partition as the projections.
+    The recurrent state keeps ``num_spec + 1`` matrix slots per speculative
+    request, while the short convolution retains ``kernel_size - 1`` history
+    rows (the current position is part of the projection output) plus one column
+    per speculative lookahead token.
     """
     heads = exact_division(text_config.linear_num_heads, tp_size * pcp_size)
     dim = text_config.linear_head_dim
-    recurrent_bytes = heads * dim * dim * 4
-    # HF keeps kernel_size entries, including the current convolution position.
+    spec_tokens = max(0, int(num_spec))
+    recurrent_bytes = (spec_tokens + 1) * heads * dim * dim * 4
     dtype_bytes = _DTYPE_BYTE_WIDTHS.get(dtype)
     if dtype_bytes is None:
         raise ValueError(f"Unsupported GLM5Next KDA state dtype: {dtype}")
-    conv_bytes = 3 * heads * dim * text_config.linear_conv_kernel_dim * dtype_bytes
+    conv_rows = max(1, int(text_config.linear_conv_kernel_dim) - 1) + spec_tokens
+    conv_bytes = 3 * heads * dim * conv_rows * dtype_bytes
     return int(batch_size or 1), recurrent_bytes + conv_bytes
 
 
@@ -1685,6 +1693,9 @@ def _get_kv_cache_info(
                     model_config.dtype,
                     parallel_config.tensor_parallel_size,
                     batch_size,
+                    # ``draft_tail_tokens`` is the verification window length
+                    # (speculative lookahead + one anchor column).
+                    num_spec=max(draft_tail_tokens - 1, 0),
                     pcp_size=getattr(parallel_config, "prefill_context_parallel_size", 1),
                 ),
                 dtype=torch.uint8,
@@ -2615,6 +2626,7 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
         query_lens_values=list(query_lens),
         seq_lens_values=list(seq_lens),
         is_decode_values=list(is_decode_list),
+        num_spec=max(speculative_tail - 1, 0),
         block_table_tensor=block_table_tensor,
         slot_mapping=slot_mapping,
         max_total_seq_len=max_total_seq_len,

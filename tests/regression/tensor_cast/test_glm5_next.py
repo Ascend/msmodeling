@@ -122,7 +122,9 @@ def test_glm5_next_kda_patch_preserves_state_head_layout(tp_size, projection_tp_
         query_lens=torch.tensor([1, 1]), seq_lens=torch.tensor([20, 100]), is_decode_values=[True, True]
     )
     state = torch.empty(glm5_next_kda_state_shape(cfg, torch.bfloat16, tp_size, 2), device="meta", dtype=torch.uint8)
-    assert state.shape == (2, 1792 // tp_size)
+    # FP32 recurrent matrix plus kernel-1 (not kernel) convolution rows: the
+    # current position is part of the projection output.
+    assert state.shape == (2, 1600 // tp_size)
     hidden = torch.empty((1, 2, 32), device="meta", dtype=torch.bfloat16)
     with torch.no_grad(), Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
         output = glm5_next_kda_forward(module, hidden, attention_meta=metadata, kv_cache_by_layers={0: state})
@@ -130,15 +132,20 @@ def test_glm5_next_kda_patch_preserves_state_head_layout(tp_size, projection_tp_
     events = [e.op_invoke_info for e in runtime.event_list]
     core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda.default)
     conv_event = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda_conv.default)
+    norm = next(info for info in events if info.func == torch.ops.tensor_cast.linear_attn_gated_rmsnorm.default)
+    assert events.index(norm) > events.index(core)
+    assert norm.args[4] == "sigmoid"
     assert core.args[0].shape == (1, 2, 4 // tp_size, 8)
     assert conv_event.args[0].shape == (1, 2, 4 // tp_size, 8)
     assert conv_event.args[3].shape[:2] == (3, (4 // tp_size) * 8)
-    assert core.args[6].shape == (1, 2, 3, 4 // tp_size, 8)
+    assert core.args[5].shape == (1, 2, 3, 4 // tp_size, 8)
     props = core.get_perf_properties()
     assert props.memory_read_bytes >= state.numel()
     assert props.memory_write_bytes >= state.numel()
-    expected_mma, _, _ = gated_delta_rule_ops(1, 1, 4 // tp_size, 8, 8, use_recurrent=True)
-    assert props.compute_ops[torch.float32].mma_ops == 2 * expected_mma
+    expected_mma, _, expected_fp32_gp = gated_delta_rule_ops(1, 1, 4 // tp_size, 8, 8, use_recurrent=True)
+    # Recurrent KDA runs on AIV: its contraction is FP32 vector work, not MMA.
+    assert props.compute_ops[torch.float32].mma_ops == 0
+    assert props.compute_ops[torch.float32].gp_ops >= 2 * (expected_mma + expected_fp32_gp)
     assert any("all_reduce" in str(info.func) for info in events) == (tp_size > 1)
     for collective in ("all_gather", "all_to_all"):
         assert sum(collective in str(info.func) for info in events) == (projection_tp_size > 1)
@@ -193,8 +200,8 @@ def test_glm5_next_kda_pcp_gathers_tokens_and_shards_heads(pcp_size):
     core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda.default)
     assert core.args[0].shape == (1, global_tokens, 4 // pcp_size, 8)
     assert core.args[4].shape == (1, global_tokens, 4 // pcp_size)
-    assert core.args[11].tolist() == [global_tokens]
-    assert core.args[12].tolist() == [global_tokens]
+    assert core.args[9].tolist() == [global_tokens]
+    assert core.args[10].tolist() == [global_tokens]
     gather = next(info for info in events if info.func == torch.ops.tensor_cast.all_gather.default)
     assert gather.args[0].shape == (1, local_tokens, 32)
     assert gather.args[1] == 1  # token dimension
@@ -292,74 +299,144 @@ def test_glm5_next_kda_pcp_shards_heads_over_tp_pcp():
 
 @pytest.mark.parametrize("decode", [False, True])
 def test_kda_single_token_phase_and_state_io(decode):
+    """Decode recurrence is AIV vector work; prefill keeps Cube work and pool IO."""
     from tensor_cast.performance_model import OpInvokeInfo
     from tensor_cast.performance_model.linear_attention import gated_delta_rule_ops
 
     q = torch.empty((1, 1, 4, 8), device="meta", dtype=torch.bfloat16)
-    state = torch.empty((1, 1792), device="meta", dtype=torch.uint8)
+    state = torch.empty((1, 1600), device="meta", dtype=torch.uint8)
     args = (
         q,
         q,
         q,
         q,
         q.new_empty((1, 1, 4)),
-        q,
         # conv output of the three Q/K/V streams (its own kernel now)
         q.new_empty((1, 1, 3, 4, 8)),
         q.new_empty(4),
         q.new_empty(32),
-        q.new_empty(8),
         state,
         torch.tensor([1]),
         torch.tensor([100 if decode else 1]),
         [decode],
         -5.0,
-        1e-5,
     )
     op = torch.ops.tensor_cast.glm5_next_kda.default
     props = OpInvokeInfo(op, args, {}, op(*args)).get_perf_properties()
     expected_mma, expected_hidden_gp, expected_fp32_gp = gated_delta_rule_ops(1, 1, 4, 8, 8, use_recurrent=decode)
-    assert props.compute_ops[torch.float32].mma_ops == expected_mma
+    assert props.compute_ops[torch.float32].mma_ops == 0
+    assert props.compute_ops[torch.bfloat16].mma_ops == (0 if decode else expected_mma)
     assert props.compute_ops[torch.bfloat16].gp_ops >= expected_hidden_gp
-    assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp
-    # The conv kernel now owns the intermediate write; KDA writes state + output.
+    assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp + (expected_mma if decode else 0)
+    # The conv kernel owns the intermediate write; KDA writes state + output.
     assert props.memory_write_bytes == state.numel() + q.numel() * 2
-    assert props.memory_readwrite_bytes > 0
+    assert (props.memory_readwrite_bytes == 0) == decode
 
 
-def test_kda_mtp_decode_uses_chunk_path_for_multiple_query_tokens():
-    """HF routes MTP decode (Q>1) through chunk KDA, not the recurrent kernel."""
+@pytest.mark.parametrize("decode", [False, True])
+def test_kda_multi_token_dispatch_follows_phase(decode):
+    """MTP decode uses vector recurrent KDA; prefill keeps Cube chunk work."""
     from tensor_cast.performance_model import OpInvokeInfo
-    from tensor_cast.performance_model.linear_attention import gated_delta_rule_ops
+    from tensor_cast.performance_model.linear_attention import CHUNK_EXTRA_STATIC_KERNELS, gated_delta_rule_ops
 
-    q = torch.empty((1, 2, 4, 8), device="meta", dtype=torch.bfloat16)
-    state = torch.empty((1, 1792), device="meta", dtype=torch.uint8)
+    q = torch.empty((1, 6, 4, 8), device="meta", dtype=torch.bfloat16)
+    # num_spec=5: six recurrent slots (5 draft + anchor) plus 8 conv history rows.
+    state = torch.empty((1, 7680), device="meta", dtype=torch.uint8)
     args = (
         q,
         q,
         q,
         q,
-        q.new_empty((1, 2, 4)),
-        q,
+        q.new_empty((1, 6, 4)),
         # conv output of the three Q/K/V streams (its own kernel now)
-        q.new_empty((1, 2, 3, 4, 8)),
+        q.new_empty((1, 6, 3, 4, 8)),
         q.new_empty(4),
         q.new_empty(32),
-        q.new_empty(8),
         state,
-        torch.tensor([2]),
-        torch.tensor([102]),
-        [True],
+        torch.tensor([6]),
+        torch.tensor([106 if decode else 6]),
+        [decode],
         -5.0,
-        1e-5,
+        5,
     )
     op = torch.ops.tensor_cast.glm5_next_kda.default
     props = OpInvokeInfo(op, args, {}, op(*args)).get_perf_properties()
 
-    expected_mma, _, _ = gated_delta_rule_ops(1, 2, 4, 8, 8, use_recurrent=False)
-    assert props.compute_ops[torch.float32].mma_ops == expected_mma
-    assert props.memory_read_bytes >= state.numel()
-    assert props.memory_write_bytes >= state.numel()
+    expected_mma, _, expected_fp32_gp = gated_delta_rule_ops(1, 6, 4, 8, 8, use_recurrent=decode)
+    assert props.compute_ops[torch.float32].mma_ops == 0
+    assert props.compute_ops[torch.bfloat16].mma_ops == (0 if decode else expected_mma)
+    assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp + (expected_mma if decode else 0)
+    assert props.extra_static_cost_count == (1 if decode else 2 + CHUNK_EXTRA_STATIC_KERNELS)
+    # Decode writes all six verify slots but reads only one initial matrix slot
+    # (CopyStateIn) plus the conv history; prefill updates one recurrent slot.
+    recurrent_matrix_bytes = 4 * 8 * 8 * 4
+    conv_bytes = state.shape[1] - 6 * recurrent_matrix_bytes
+    expected_state_write = (
+        (6 * recurrent_matrix_bytes + conv_bytes) if decode else (recurrent_matrix_bytes + conv_bytes)
+    )
+    assert props.memory_write_bytes == expected_state_write + q.numel() * q.element_size()
+    generic_read_bytes = sum(
+        tensor.numel() * tensor.element_size() for tensor in (args[3], args[4], args[5], args[6], args[7])
+    )
+    expected_state_read = (recurrent_matrix_bytes + conv_bytes) if decode else 0
+    assert props.memory_read_bytes == generic_read_bytes + expected_state_read
+
+
+def test_glm5_next_kda_state_shape_tracks_spec_columns():
+    """The state row reserves recurrent slots and conv history for speculation.
+
+    Scenario: a four-head, head_dim-eight GLM5Next layer keeps one recurrent
+    matrix slot per verify token plus the anchor (``num_spec + 1``), kernel-1
+    conv history rows plus one per draft token, and keeps the legacy positional
+    ``pcp_size`` argument meaning.
+    """
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
+    from tensor_cast.core.input_generator import glm5_next_kda_state_shape
+
+    cfg = Glm5NextTextConfig(hidden_size=32, linear_num_heads=4, linear_head_dim=8)
+    heads, dim = 4, 8
+    recurrent = heads * dim * dim * 4
+    conv_row = 3 * heads * dim * 2
+    assert glm5_next_kda_state_shape(cfg, torch.bfloat16, 1, 2) == (2, recurrent + 3 * conv_row)
+    # num_spec=2: three recurrent slots and kernel-1 + 2 conv history rows.
+    assert glm5_next_kda_state_shape(cfg, torch.bfloat16, 1, 2, num_spec=2) == (2, 3 * recurrent + 5 * conv_row)
+    # MTP 7: eight recurrent slots and ten conv history rows fit the kernel.
+    assert glm5_next_kda_state_shape(cfg, torch.bfloat16, 1, 2, num_spec=7) == (2, 8 * recurrent + 10 * conv_row)
+    # The trailing positional argument still selects PCP, not speculative depth.
+    assert glm5_next_kda_state_shape(cfg, torch.bfloat16, 1, 4, 4) == glm5_next_kda_state_shape(
+        cfg, torch.bfloat16, 1, 4, pcp_size=4
+    )
+
+
+def test_kda_state_pool_accepts_preallocated_rows():
+    """Decode may use a state pool with more rows than active requests.
+
+    Scenario: a two-row paged pool serves one active request. The KDA cost model
+    must accept the larger allocation and charge only the active row's traffic.
+    """
+    from tensor_cast.performance_model import OpInvokeInfo
+
+    q = torch.empty((1, 1, 4, 8), device="meta", dtype=torch.bfloat16)
+    state = torch.empty((2, 1600), device="meta", dtype=torch.uint8)
+    args = (
+        q,
+        q,
+        q,
+        q,
+        q.new_empty((1, 1, 4)),
+        q.new_empty((1, 1, 3, 4, 8)),
+        q.new_empty(4),
+        q.new_empty(32),
+        state,
+        torch.tensor([1]),
+        torch.tensor([100]),
+        [True],
+        -5.0,
+    )
+    op = torch.ops.tensor_cast.glm5_next_kda.default
+    props = OpInvokeInfo(op, args, {}, op(*args)).get_perf_properties()
+    assert props.memory_write_bytes == state.shape[1] + q.numel() * 2
+    assert props.memory_read_bytes < state.numel()
 
 
 def test_kda_conv_emits_separate_kernel_cost():
@@ -398,32 +475,29 @@ def test_kda_op_rejects_bad_conv_out_and_models_softplus_gate():
     from tensor_cast.performance_model import OpInvokeInfo
 
     q = torch.empty((1, 1, 4, 8), device="meta", dtype=torch.bfloat16)
-    state = torch.empty((1, 1792), device="meta", dtype=torch.uint8)
+    state = torch.empty((1, 1600), device="meta", dtype=torch.uint8)
     args = (
         q,
         q,
         q,
         q,
         q.new_empty((1, 1, 4)),
-        q,
         q.new_empty((1, 1, 3, 4, 8)),
         q.new_empty(4),
         q.new_empty(32),
-        q.new_empty(8),
         state,
         torch.tensor([1]),
         torch.tensor([100]),
         [True],
         -5.0,
-        1e-5,
     )
     op = torch.ops.tensor_cast.glm5_next_kda.default
     bad = list(args)
-    bad[6] = q.new_empty((1, 1, 4, 8))
+    bad[5] = q.new_empty((1, 1, 4, 8))
     with pytest.raises(ValueError, match="three Q/K/V"):
         op(*bad)
     softplus_args = list(args)
-    softplus_args[14] = None
+    softplus_args[12] = None
     props = OpInvokeInfo(op, tuple(softplus_args), {}, op(*softplus_args)).get_perf_properties()
     assert props.compute_ops[torch.float32].gp_ops > 0
 

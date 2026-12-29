@@ -273,17 +273,19 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
         v,
         forget,
         beta,
-        gate,
         conv_out,
         self.forget_gate.A_log[rank * heads : (rank + 1) * heads],
         self.forget_gate.dt_bias[start:end],
-        self.o_norm.weight,
         caches[self.layer_idx],
         query_lens,
         seq_lens,
         metadata.is_decode_values,
         self.forget_gate.safe_gate_lower_bound,
-        self.o_norm.variance_epsilon,
+        max(int(getattr(metadata, "num_spec", 0)), 0),
+    )
+    # The reference runs gated RMSNorm as its own kernel after the KDA rule.
+    output = torch.ops.tensor_cast.linear_attn_gated_rmsnorm(
+        output, gate, self.o_norm.weight, self.o_norm.variance_epsilon, "sigmoid"
     )
     output = self.o_proj(output.flatten(-2))
     if restore_pcp_batch:

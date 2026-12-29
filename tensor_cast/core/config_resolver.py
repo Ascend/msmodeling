@@ -50,6 +50,10 @@ from ..transformers.utils import AutoModelConfigLoader
 
 logger = logging.getLogger(__name__)
 
+# vLLM-Ascend's GLM5Next initializer rejects a verification window wider than
+# the AscendC recurrent KDA kernel can hold (num_spec + 1 <= 8).
+_GLM5_NEXT_KDA_MAX_RECURRENT_TOKENS = 8
+
 
 def _resolve_native_mtp_layers(hf_config) -> int | None:
     """Return the checkpoint-native physical MTP block count when declared."""
@@ -324,6 +328,7 @@ class ConfigResolver:
         self.validate_shared_expert_parallel_config()
         self.validate_projection_parallel_config()
         self.validate_moe_parallel_config()
+        self.validate_glm5_next_kda_config()
         # Apply remote source configuration
         self.model_config.remote_source = self.user_input.remote_source
         return self.model_config
@@ -752,3 +757,32 @@ class ConfigResolver:
                     "omitted) or scale --ep-sizes/--moe-dp-sizes together so that EP x MOE-DP = TP x DP x PCP; "
                     "e.g. with TP=2 and DP=4, use EP=8 with MOE-DP=1, or EP=4 with MOE-DP=2."
                 )
+
+    def validate_glm5_next_kda_config(self):
+        """Reject speculative windows the AscendC recurrent KDA kernel cannot hold.
+
+        vLLM-Ascend's GLM5Next initializer requires ``num_spec + 1`` to fit
+        ``KDA_MAX_RECURRENT_TOKENS`` (8): the recurrent state keeps one matrix
+        slot per verify token plus the anchor. MTP rollout depth and the
+        DFlash/DSpark draft block both feed this window.
+        """
+        model_types = {str(getattr(self.hf_config, "model_type", ""))}
+        text_config = getattr(self.hf_config, "text_config", None)
+        if text_config is not None:
+            model_types.add(str(getattr(text_config, "model_type", "")))
+        if not model_types & {"glm5_next", "glm5_next_text"}:
+            return
+        user = getattr(self, "user_input", None)
+        if user is None:
+            return
+        num_mtp = int(getattr(user, "num_mtp_tokens", 0) or 0)
+        draft_block = 0
+        draft_block_size = getattr(user, "draft_block_size", None)
+        if callable(draft_block_size):
+            draft_block = int(draft_block_size())
+        num_spec = max(num_mtp, max(draft_block - 1, 0))
+        if num_spec + 1 > _GLM5_NEXT_KDA_MAX_RECURRENT_TOKENS:
+            raise ValueError(
+                f"GLM5Next AscendC KDA supports at most {_GLM5_NEXT_KDA_MAX_RECURRENT_TOKENS} "
+                f"recurrent tokens (num_spec + 1), got num_spec={num_spec}"
+            )

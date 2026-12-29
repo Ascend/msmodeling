@@ -167,8 +167,9 @@ class TestPcpKdaStateSharding:
             FakeTextConfig(), torch.bfloat16, tp_size=1, batch_size=4, pcp_size=1
         )
         assert rows == 4
-        # heads=8, dim=64: recurrent = 8*64*64*4 = 131072, conv = 3*8*64*4*2 = 12288
-        assert bytes_per_row == 131072 + 12288
+        # heads=8, dim=64: recurrent = 8*64*64*4 = 131072,
+        # conv = 3*8*64*(kernel-1)*2 = 3*8*64*3*2 = 9216.
+        assert bytes_per_row == 131072 + 9216
 
     def test_kda_state_tp1_pcp4(self):
         import torch
@@ -183,8 +184,9 @@ class TestPcpKdaStateSharding:
             FakeTextConfig(), torch.bfloat16, tp_size=1, batch_size=4, pcp_size=4
         )
         assert rows == 4
-        # heads=8/4=2, dim=64: recurrent = 2*64*64*4 = 32768, conv = 3*2*64*4*2 = 3072
-        assert bytes_per_row == 32768 + 3072
+        # heads=8/4=2, dim=64: recurrent = 2*64*64*4 = 32768,
+        # conv = 3*2*64*(kernel-1)*2 = 2304.
+        assert bytes_per_row == 32768 + 2304
 
     def test_kda_state_tp2_pcp4_shards_over_the_combined_grid(self):
         import torch
@@ -201,8 +203,9 @@ class TestPcpKdaStateSharding:
             FakeTextConfig(), torch.bfloat16, tp_size=2, batch_size=4, pcp_size=4
         )
         assert rows == 4
-        # heads=8/(2*4)=1, dim=64: recurrent = 1*64*64*4 = 16384, conv = 3*1*64*4*2 = 1536
-        assert bytes_per_row == 16384 + 1536
+        # heads=8/(2*4)=1, dim=64: recurrent = 1*64*64*4 = 16384,
+        # conv = 3*1*64*(kernel-1)*2 = 1152.
+        assert bytes_per_row == 16384 + 1152
 
 
 class TestPcpMoeSearchDomain:
@@ -687,7 +690,7 @@ class TestPcpGatherLayerPaths:
             torch.zeros(1, local, heads * dim, device="meta"),
             None,
             attention_meta=meta,
-            kv_cache_by_layers={0: torch.empty((2, 64), dtype=torch.uint8, device="meta")},
+            kv_cache_by_layers={0: torch.empty((2, 800), dtype=torch.uint8, device="meta")},
         )
         # The PCP all-reduce keeps the gathered rows; the layer then selects
         # this rank's own DualChunkSwap rows.

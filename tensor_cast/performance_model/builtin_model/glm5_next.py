@@ -30,7 +30,6 @@ from .. import (
     _elementwise_sigmoid_ops,
     _elementwise_silu_ops,
     _elementwise_softplus_ops,
-    _rmsnorm_ops,
 )
 from ..linear_attention import (
     CHUNK_EXTRA_STATIC_KERNELS,
@@ -89,19 +88,21 @@ def kda_conv_properties(info):
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.glm5_next_kda.default)
 def kda_properties(info):
-    q, _k, _v, forget, beta, gate, _conv_out, a_log, _dt, _norm, state, qlens, slens, phases, lower, _eps = info.args
+    q, _k, _v, forget, beta, _conv_out, a_log, _dt, state, qlens, slens, phases, lower = info.args[:13]
+    num_spec = max(int(info.args[13]), 0) if len(info.args) > 13 else 0
     heads, dim = q.shape[-2:]
     tokens = q.numel() // (heads * dim)
     requests = _requests(qlens, slens, tokens)
-    if len(phases) != len(requests) or state.shape[0] != len(requests):
-        raise ValueError("KDA state and phase metadata must have one entry per request")
-    # q/k/v (0/1/2) are consumed by the separate conv kernel, and state (10) is
-    # a preallocated mutation buffer while qlens/slens (11/12) are host metadata.
-    # The conv output (6) and the gate tensors stay charged here.
-    props = info.get_memory_access_properties(exclude_input_ids={0, 1, 2, 10, 11, 12})
-    # The base op plus forget/beta preparation, KDA rule and gated RMSNorm form
-    # four logical boundaries, hence three *extra* static-cost charges.
-    props.extra_static_cost_count = 3
+    # The cache tensor is the paged state pool: it holds at least one row per
+    # request, so an allocated pool may be larger than the active batch.
+    if len(phases) != len(requests) or state.shape[0] < len(requests):
+        raise ValueError("KDA state pool must hold at least one row per request")
+    # q/k/v (0/1/2) are consumed by the separate conv kernel, and state (8) is
+    # a preallocated mutation buffer while qlens/slens (9/10) are host metadata.
+    # Gated RMSNorm consumes the KDA output in its own op after this one.
+    props = info.get_memory_access_properties(exclude_input_ids={0, 1, 2, 8, 9, 10})
+    # The base op plus speculative output writeback are two logical boundaries.
+    props.extra_static_cost_count = 1
 
     # Forget gate always adds dt_bias per channel.  exp(A_log) is once per head,
     # not once per token/channel.  Reuse the shared sigmoid/softplus budgets;
@@ -113,29 +114,36 @@ def kda_properties(info):
     gate_ops = forget.numel() * forget_gate_gp_per_element + a_log.numel()
     # beta is sigmoid(b_proj), using the same sigmoid accounting as other ops.
     beta_ops = _elementwise_sigmoid_ops(beta.numel())
-    # Reuse the common RMSNorm accounting, then add this module's affine weight,
-    # sigmoid(gate), and final gated multiplication.
-    norm_ops = _rmsnorm_ops(tokens * heads, dim)
-    norm_ops += gate.numel() + _elementwise_sigmoid_ops(gate.numel()) + gate.numel()
-    _accumulate_compute_ops(props, torch.float32, gp_ops=gate_ops + beta_ops + norm_ops)
+    _accumulate_compute_ops(props, torch.float32, gp_ops=gate_ops + beta_ops)
 
-    # Post-gate forget and beta are FP32; each intermediate is materialized once
-    # then consumed once, so the factor 2 is write + later read.
-    props.memory_readwrite_bytes += 2 * (forget.numel() + beta.numel()) * 4
-    per_request_state = state.shape[1]
+    recurrent_matrix_bytes = heads * dim * dim * torch.empty((), dtype=torch.float32).element_size()
+    capacity_slots = num_spec + 1
+    conv_bytes = state.shape[1] - capacity_slots * recurrent_matrix_bytes
+    if conv_bytes < 0:
+        raise ValueError(
+            "KDA state row is smaller than the recurrent slot capacity: "
+            f"row={state.shape[1]} bytes, capacity={capacity_slots} x {recurrent_matrix_bytes} bytes"
+        )
+    chunk_rule_mma = 0
     hidden_rule_gp = 0
-    fp32_rule_mma = 0
     fp32_rule_gp = 0
     for (query_len, seq_len), decode in zip(requests, phases):
         if query_len == 0:
             continue
-        # Every active request produces an updated conv history and recurrent
-        # matrix.  It needs the previous packed state only when history exists.
-        props.memory_write_bytes += per_request_state
+        # vLLM-Ascend dispatches every decode group, including an MTP verify
+        # window with multiple tokens, to recurrent_kda. Only prefill uses
+        # chunk_kda; query length alone cannot select the kernel.
+        use_recurrent = bool(decode)
+        # The allocated state row holds num_spec + 1 recurrent slots, but a
+        # single step touches only the verify columns it writes; prefill updates
+        # one recurrent slot. recurrent_kda loads one initial matrix slot before
+        # the token loop (CopyStateIn) and writes one snapshot per verify token
+        # (CopyStateOut); conv history is read/written once per request.
+        state_slots = min(query_len, capacity_slots) if use_recurrent else 1
+        props.memory_write_bytes += state_slots * recurrent_matrix_bytes + conv_bytes
         if seq_len > query_len:
-            props.memory_read_bytes += per_request_state
-        use_recurrent = bool(decode) and query_len == 1
-        mma_ops, hidden_gp_ops, fp32_gp_ops = gated_delta_rule_ops(
+            props.memory_read_bytes += recurrent_matrix_bytes + conv_bytes
+        contraction_ops, hidden_gp_ops, fp32_gp_ops = gated_delta_rule_ops(
             1,
             query_len,
             heads,
@@ -144,9 +152,27 @@ def kda_properties(info):
             use_recurrent=use_recurrent,
         )
         hidden_rule_gp += hidden_gp_ops
-        fp32_rule_mma += mma_ops
-        fp32_rule_gp += fp32_gp_ops
-        if not use_recurrent:
+        if use_recurrent:
+            # AscendC recurrent_kda is AIV-only: its matrix-vector and outer
+            # product arithmetic is FP32 vector work, not Cube MMA, and both
+            # forget and beta are prepared inline inside the kernel, so there is
+            # no separate FP32 materialization before launch. Each verify token
+            # writes its own recurrent slot, already charged in the write bytes
+            # above; only one initial slot is read.
+            fp32_rule_gp += contraction_ops + fp32_gp_ops
+        else:
+            # AscendC chunk_kda uses activation-dtype Cube operands with FP32
+            # accumulation, followed by FP32 vector preparation and updates.
+            chunk_rule_mma += contraction_ops
+            fp32_rule_gp += fp32_gp_ops
+            # Chunk prefill runs Cube operands, so raw beta is cast and
+            # sigmoid'd by the wrapper before launch (write + later read);
+            # forget is prepared inside the kernel and has no separate
+            # materialization.
+            props.memory_readwrite_bytes += 2 * query_len * heads * 4
+            # The prefill wrapper gathers selected state rows and scatters the
+            # updated rows back through the paged state pool.
+            props.memory_readwrite_bytes += 4 * recurrent_matrix_bytes
             # Keep GLM's packed state accounting above, but share the chunk
             # workspace and launch-boundary model with other KDA families.
             props.memory_readwrite_bytes += chunk_gated_delta_rule_scratch_bytes(
@@ -158,9 +184,9 @@ def kda_properties(info):
                 64,
                 q.dtype,
             )
-            props.extra_static_cost_count = max(props.extra_static_cost_count, 3 + CHUNK_EXTRA_STATIC_KERNELS)
-    _accumulate_compute_ops(props, q.dtype, gp_ops=hidden_rule_gp)
-    _accumulate_compute_ops(props, torch.float32, mma_ops=fp32_rule_mma, gp_ops=fp32_rule_gp)
+            props.extra_static_cost_count = max(props.extra_static_cost_count, 2 + CHUNK_EXTRA_STATIC_KERNELS)
+    _accumulate_compute_ops(props, q.dtype, mma_ops=chunk_rule_mma, gp_ops=hidden_rule_gp)
+    _accumulate_compute_ops(props, torch.float32, gp_ops=fp32_rule_gp)
     return props
 
 

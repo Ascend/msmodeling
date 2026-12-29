@@ -115,6 +115,14 @@ class AttentionMetadataBase:
     is_decode_values: Optional[list[bool]] = None
     """Per-request phase retained for model-specific decode/prefill Roofline paths."""
 
+    num_spec: int = 0
+    """Speculative draft tokens in this batch's verification window.
+
+    KDA state pools reserve ``num_spec + 1`` recurrent-matrix slots per request;
+    layers pass this to their cost model so per-step traffic counts only the
+    slots actually accessed instead of the whole allocated row.
+    """
+
     max_total_seq_len: Optional[int] = None
     """Python scalar equal to ``max(seq_lens)`` for this metadata batch.
 
