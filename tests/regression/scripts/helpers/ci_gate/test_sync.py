@@ -20,12 +20,15 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from _pytest.monkeypatch import MonkeyPatch
 
 from scripts.helpers._config import Config, ConfigError
@@ -260,6 +263,43 @@ class _FakeTargetCheckout:
 
     def __exit__(self, *_args: object) -> None:
         return None
+
+
+@pytest.mark.parametrize("suffix", [".json", ".sqlite"])
+def test_incremental_sync_prunes_against_target_checkout(tmp_path: Path, monkeypatch: MonkeyPatch, suffix: str) -> None:
+    monkeypatch.setattr("scripts.helpers.common.build_test_map.REPO_ROOT", tmp_path)
+    monkeypatch.setattr("scripts.helpers.common.test_map_sqlite.REPO_ROOT", tmp_path)
+    original = tmp_path / "cli/original.py"
+    target = tmp_path / "cli/target.py"
+    original.parent.mkdir()
+    original.touch()
+    (tmp_path / "cli/shared.py").touch()
+
+    @contextmanager
+    def checkout(_root: Path, _branch: str) -> Iterator[str]:
+        original.rename(target)
+        try:
+            yield "new"
+        finally:
+            target.rename(original)
+
+    # Only an unrelated test changed. Pruning must still use the target's source tree.
+    changed = Path(__file__).relative_to(sync.REPO_ROOT).as_posix()
+    kept = {"tests/smoke/test_a.py::test_a": {"cli/target.py": ["run"]}}
+    stale = {"tests/smoke/test_b.py::test_b": {"cli/original.py": ["old"]}}
+    fresh = {f"{changed}::test_new": {"cli/shared.py": ["new"]}}
+    path = tmp_path / f"test_map{suffix}"
+    sync.write_test_map(path, kept | stale, built_from_commit="old")
+    cfg = Config(test_map_path=str(path))
+    monkeypatch.setattr(sync, "resolve_target_head", lambda *_: "new")
+    monkeypatch.setattr(sync, "can_incremental_sync", lambda *_: True)
+    monkeypatch.setattr(sync, "fetch_changed_paths", lambda *_: frozenset({changed}))
+    monkeypatch.setattr(sync, "ephemeral_target_checkout", checkout)
+    monkeypatch.setattr(sync, "_run_pytest_and_collect_fresh_map", lambda *_: fresh)
+
+    assert sync.sync_test_map_once(cfg, target_branch="master", logger=logging.getLogger("test")) == 0
+    assert original.is_file() and not target.exists()
+    assert sync.load_test_map_with_commit(cfg, roots=("cli/",)) == (kept | fresh, "new")
 
 
 def _prepare_incremental_once_fallback(
@@ -561,3 +601,46 @@ def test_main_once_runs_sync(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("MSMODELING_TEST_MAP_PATH", str(map_path))
     monkeypatch.setattr(sync, "sync_test_map_once", lambda *_a, **_k: 0)
     assert sync.main(["--once", "--target-branch", "master"]) == 0
+
+
+@pytest.mark.parametrize("failure", ["missing", "truncated", "corrupt", "diverged"])
+def test_sqlite_sync_recovers(tmp_path: Path, monkeypatch: MonkeyPatch, failure: str) -> None:
+    path = tmp_path / "test_map.sqlite"
+    mapping = {"tests/a.py::test_a": {"cli/a.py": ["run"]}}
+    if failure == "diverged":
+        sync.write_test_map(path, mapping, built_from_commit="unrelated")
+    elif failure == "truncated":
+        sync.write_test_map(path, mapping, built_from_commit="target")
+        path.write_bytes(path.read_bytes()[:512])
+    elif failure == "corrupt":
+        path.write_bytes(b"unreadable")
+    cfg = Config(test_map_path=str(path))
+    monkeypatch.setattr(sync, "resolve_target_head", lambda *_: "target")
+    monkeypatch.setattr(sync, "can_incremental_sync", lambda *_: False)
+    monkeypatch.setattr(sync, "ephemeral_target_checkout", lambda *_: nullcontext("target"))
+    monkeypatch.setattr(sync, "_run_pytest_and_collect_fresh_map", lambda *_: mapping)
+    assert sync.sync_test_map_once(cfg, target_branch="master", logger=logging.getLogger("test")) == 0
+    assert sync.load_test_map_with_commit(cfg, roots=("cli/",)) == (mapping, "target")
+    before = path.stat().st_mtime_ns, path.read_bytes()
+    assert sync.sync_test_map_once(cfg, target_branch="master", logger=logging.getLogger("test")) == 0
+    assert (path.stat().st_mtime_ns, path.read_bytes()) == before
+
+
+def test_watch_retries_after_sqlite_contention(monkeypatch: MonkeyPatch) -> None:
+    attempts = []
+    monkeypatch.setattr(sync, "_register_shutdown_handlers", lambda: None)
+    monkeypatch.setattr(sync, "_shutdown_flag", [False])
+
+    def cycle(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise sync.MapBusyError("database is locked")
+        sync._shutdown_flag[0] = True
+        return 0
+
+    monkeypatch.setattr(sync, "sync_test_map_once", cycle)
+    assert (
+        sync.sync_test_map_watch(_DEFAULT_CFG, target_branch="master", interval_seconds=0, logger=logging.getLogger())
+        == 0
+    )
+    assert len(attempts) == 2

@@ -23,13 +23,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from scripts.helpers.ci_gate.models import CiGatePolicy
 
 from scripts.helpers.ci_gate.gate_policy import is_config_path, is_source_path, is_test_path
 
+from scripts.helpers.common.test_map_sqlite import SQLiteTestMap
+
 TestMap = dict[str, dict[str, list[str]]]
+MapInput = TestMap | SQLiteTestMap
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,11 @@ class TestMapIndex:
 
     _source_watchers: dict[str, frozenset[str]]
     _symbol_watchers: dict[tuple[str, str], frozenset[str]]
+
+    def has_watchers(self, source_file: str, symbol: str | None = None) -> bool:
+        if symbol is None:
+            return bool(self.source_watchers(source_file))
+        return bool(self.symbol_watchers(source_file, symbol))
 
     def source_watchers(self, source_file: str) -> frozenset[str]:
         return self._source_watchers.get(source_file, frozenset())
@@ -70,6 +78,18 @@ def build_test_map_index(test_map: TestMap) -> TestMapIndex:
     )
 
 
+def watcher_index(test_map: MapInput) -> TestMapIndex | SQLiteTestMap:
+    if isinstance(test_map, SQLiteTestMap):
+        return test_map
+    return build_test_map_index(test_map)
+
+
+def node_sources(test_map: MapInput, node: str) -> dict[str, list[str]]:
+    if isinstance(test_map, SQLiteTestMap):
+        return test_map.sources_for(node)
+    return test_map.get(node, {})
+
+
 def classify_touched_paths(paths: Iterable[str], policy: CiGatePolicy) -> TouchedPaths:
     """Classify changed paths using the same policy as the PR CI gate."""
     touched = frozenset(paths)
@@ -81,13 +101,13 @@ def classify_touched_paths(paths: Iterable[str], policy: CiGatePolicy) -> Touche
 
 
 def select_resync_targets(
-    test_map: TestMap,
+    test_map: MapInput,
     touched: TouchedPaths,
     *,
     repo_root: Path,
 ) -> tuple[str, ...]:
     """Return existing changed test files and nodes watching changed sources."""
-    index = build_test_map_index(test_map)
+    index = watcher_index(test_map)
     targets = {path for path in touched.tests if (repo_root / path).is_file()}
     for source_file in touched.sources:
         if (repo_root / source_file).is_file():
@@ -96,36 +116,40 @@ def select_resync_targets(
 
 
 def has_unmapped_existing_source(
-    test_map: TestMap,
+    test_map: MapInput,
     touched: TouchedPaths,
     *,
     repo_root: Path,
 ) -> bool:
     """Return whether a changed, still-existing source has no old-map watcher."""
-    index = build_test_map_index(test_map)
+    index = watcher_index(test_map)
+
     return any(
-        (repo_root / source_file).is_file() and not index.source_watchers(source_file)
-        for source_file in touched.sources
+        (repo_root / source_file).is_file() and not index.has_watchers(source_file) for source_file in touched.sources
     )
 
 
-def nodes_for_test_file(test_map: TestMap, test_file: str) -> frozenset[str]:
+def nodes_for_test_file(test_map: MapInput, test_file: str) -> frozenset[str]:
+    if isinstance(test_map, SQLiteTestMap):
+        return test_map.nodes_for_test_file(test_file)
     prefix = f"{test_file}::"
     return frozenset(node for node in test_map if node.startswith(prefix))
 
 
 def symbol_watchers(
-    test_map: TestMap,
+    test_map: MapInput,
     source_file: str,
     symbol: str,
     *,
-    index: TestMapIndex | None = None,
+    index: TestMapIndex | SQLiteTestMap | None = None,
 ) -> frozenset[str]:
     """Return test nodes watching *symbol* on *source_file*.
 
     When *index* is omitted, scans the full map (O(N) per call). Pass a
     :class:`TestMapIndex` from :func:`build_test_map_index` when querying repeatedly.
     """
+    if isinstance(test_map, SQLiteTestMap):
+        index = test_map
     if index is not None:
         return index.symbol_watchers(source_file, symbol)
     watchers: set[str] = set()
@@ -136,38 +160,71 @@ def symbol_watchers(
 
 
 def source_watchers(
-    test_map: TestMap,
+    test_map: MapInput,
     source_file: str,
     *,
-    index: TestMapIndex | None = None,
+    index: TestMapIndex | SQLiteTestMap | None = None,
 ) -> frozenset[str]:
     """Return test nodes that reference *source_file*.
 
     When *index* is omitted, scans the full map (O(N) per call). Pass a
     :class:`TestMapIndex` from :func:`build_test_map_index` when querying repeatedly.
     """
+    if isinstance(test_map, SQLiteTestMap):
+        index = test_map
     if index is not None:
         return index.source_watchers(source_file)
     watchers: set[str] = set()
     for node, sources in test_map.items():
-        if sources.get(source_file):
+        if source_file in sources:
             watchers.add(node)
     return frozenset(watchers)
 
 
-def is_source_file_mapped(test_map: TestMap, source_file: str) -> bool:
+def is_source_file_mapped(test_map: MapInput, source_file: str) -> bool:
+    if isinstance(test_map, SQLiteTestMap):
+        return test_map.has_watchers(source_file)
     return bool(source_watchers(test_map, source_file))
 
 
-def is_symbol_mapped(test_map: TestMap, source_file: str, symbol: str) -> bool:
+def is_symbol_mapped(test_map: MapInput, source_file: str, symbol: str) -> bool:
+    if isinstance(test_map, SQLiteTestMap):
+        return test_map.has_watchers(source_file, symbol)
     return bool(symbol_watchers(test_map, source_file, symbol))
 
 
-def symbols_mapped_for_source(test_map: TestMap, source_file: str) -> frozenset[str]:
+def symbols_mapped_for_source(test_map: MapInput, source_file: str) -> frozenset[str]:
+    if isinstance(test_map, SQLiteTestMap):
+        return test_map.symbols_for_source(source_file)
     symbols: set[str] = set()
     for sources in test_map.values():
         symbols.update(sources.get(source_file, ()))
     return frozenset(symbols)
+
+
+def sole_dependencies(
+    test_map: MapInput, test_file: str, index: TestMapIndex | SQLiteTestMap
+) -> frozenset[tuple[str, str]]:
+    if isinstance(test_map, SQLiteTestMap):
+        return test_map.sole_dependencies(test_file)
+    return frozenset(
+        (source, symbol)
+        for node in nodes_for_test_file(test_map, test_file)
+        for source, symbols in test_map[node].items()
+        for symbol in symbols
+        if len(index.symbol_watchers(source, symbol)) == 1
+    )
+
+
+def source_dependencies(
+    test_map: MapInput, source_file: str, index: TestMapIndex | SQLiteTestMap
+) -> Iterator[tuple[str, str | None]]:
+    if isinstance(test_map, SQLiteTestMap):
+        yield from test_map.source_dependencies(source_file)
+        return
+    for node in index.source_watchers(source_file):
+        for symbol in test_map[node][source_file] or [None]:
+            yield node, symbol
 
 
 def prune_deleted_sources(test_map: TestMap, deleted: Iterable[str]) -> TestMap:

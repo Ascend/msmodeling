@@ -22,9 +22,11 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from scripts.helpers._paths import REPO_ROOT
+from scripts.helpers.common.test_map_sqlite import write_sqlite_test_map
 
 _SCRIPT = REPO_ROOT / "scripts" / "run_test_map_sync.sh"
 _BASH = shutil.which("bash") or "bash"
@@ -105,6 +107,7 @@ def _run(
     omit_map: bool = False,
     isolated_path: bool = False,
     python_fallback: bool = False,
+    script: Path = _SCRIPT,
 ) -> subprocess.CompletedProcess[str]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     map_path = tmp_path / "test_map.json"
@@ -156,8 +159,8 @@ def _run(
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        [_BASH, "--noprofile", "--norc", str(_SCRIPT), *args],
-        cwd=REPO_ROOT,
+        [_BASH, "--noprofile", "--norc", str(script), *args],
+        cwd=script.parent.parent,
         env=env,
         capture_output=True,
         text=True,
@@ -371,3 +374,66 @@ def test_watch_installs_even_when_commit_matches(tmp_path: Path) -> None:
         log = _assert_continued(result, case)
         assert "--watch" in log
         assert not (case / "git.log").exists()
+
+
+def test_sqlite_skip_requires_valid_product_roots(tmp_path: Path) -> None:
+    path = tmp_path / "test_map.sqlite"
+    env = {"MSMODELING_TEST_MAP_PATH": str(path)}
+    for source, expected in (("cli/a.py", _assert_skipped), ("outside/a.py", _assert_continued)):
+        work = tmp_path / source.split("/")[0]
+        write_sqlite_test_map(path, {"tests/a.py::test_a": {source: []}}, built_from_commit=_HEAD)
+        work.mkdir()
+        python = work / "stdlib-python"
+        python.write_text(
+            f'#!/bin/bash\nif [[ "$1" == "-c" ]]; then exec "{sys.executable}" -S "$@"; fi\n'
+            'exec "$(dirname "$0")/bin/python-stub" "$@"\n',
+            encoding="utf-8",
+        )
+        python.chmod(0o755)
+        result = _run(work, ["--once"], python=str(python), extra_env=env, isolated_path=True)
+        expected(result, work)
+
+
+def test_unsupported_map_extension_fails_before_sync(tmp_path: Path) -> None:
+    path = tmp_path / "test_map.db"
+    result = _run(tmp_path, ["--once"], extra_env={"MSMODELING_TEST_MAP_PATH": str(path)})
+    assert result.returncode != 0
+    assert "must end in .json or .sqlite" in result.stderr
+    assert not path.exists()
+    assert not (tmp_path / "git.log").exists()
+    assert not (tmp_path / "uv.log").exists()
+
+
+def test_sqlite_unfamiliar_roots_warns_and_runs_normal_sync(tmp_path: Path) -> None:
+    checkout = tmp_path / "checkout"
+    for name in (
+        "scripts/run_test_map_sync.sh",
+        "scripts/lib/common.sh",
+        "scripts/helpers/__init__.py",
+        "scripts/helpers/common/__init__.py",
+        "scripts/helpers/_paths.py",
+        "scripts/helpers/_errors.py",
+        "scripts/helpers/common/test_map_sqlite.py",
+    ):
+        target = checkout / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / name, target)
+    policy = checkout / "tests/.ci/gate_policy.yaml"
+    policy.parent.mkdir(parents=True)
+    policy.write_text("# valid YAML with a leading comment\nroots:\n  - cli/\n", encoding="utf-8")
+    runner = checkout / "scripts/helpers/ci_gate/sync.py"
+    runner.parent.mkdir()
+    runner.write_text('print("normal sync reached")\n', encoding="utf-8")
+    path = tmp_path / "test_map.sqlite"
+    write_sqlite_test_map(path, {"tests/a.py::test_a": {"cli/a.py": []}}, built_from_commit=_HEAD)
+    result = _run(
+        tmp_path,
+        ["--once"],
+        script=checkout / "scripts/run_test_map_sync.sh",
+        python=sys.executable,
+        extra_env={"MSMODELING_TEST_MAP_PATH": str(path)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: unrecognized gate_policy.yaml roots format" in result.stderr
+    assert "normal sync reached" in result.stdout
+    assert not (tmp_path / "git.log").exists()

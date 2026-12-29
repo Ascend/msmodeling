@@ -41,6 +41,30 @@ from tensor_cast.model_config import WordEmbeddingTPMode
 from tests.helpers.model_assets import vendored_model_config_path
 
 
+def _model_case_name(func, index, case):
+    """Keep local config paths out of pytest IDs while passing the full path to the test."""
+    model_id = case.args[0]
+    path = Path(model_id)
+    label = path.name if path.is_absolute() else model_id
+    return f"{func.__name__}_{index}_{parameterized.to_safe_name(label)}"
+
+
+def test_model_case_name_is_checkout_independent(tmp_path):
+    def example():
+        pass
+
+    for root in ("first", "second"):
+        config = tmp_path / root / "model_config" / "local-model"
+        case = SimpleNamespace(args=(str(config),))
+        assert _model_case_name(example, "2", case) == "example_2_local_model"
+    # Cases from different directories may have the same final component.
+    first = SimpleNamespace(args=(str(tmp_path / "first" / "model"),))
+    second = SimpleNamespace(args=(str(tmp_path / "second" / "model"),))
+    assert _model_case_name(example, "0", first) != _model_case_name(example, "1", second)
+    hub = SimpleNamespace(args=("org/model-v1",))
+    assert _model_case_name(example, "3", hub) == "example_3_org_model_v1"
+
+
 class TextGenerateTestMixin:
     def setUp(self):
         """Set up test fixtures."""
@@ -669,7 +693,8 @@ class TestTextGenerate(TextGenerateTestMixin, unittest.TestCase):
             ["Qwen/Qwen3-235B-A22B"],
             [vendored_model_config_path("Qwen/Qwen3-Next-80B-A3B-Instruct")],
             ["Qwen/Qwen3-VL-30B-A3B-Instruct"],
-        ]
+        ],
+        name_func=_model_case_name,
     )
     def test_gate_returns_precomputed_topk(self, model_id):
         self._run_test_gate_returns_precomputed_topk(model_id)
@@ -1712,7 +1737,8 @@ class TestTextGenerateNightly(TextGenerateTestMixin, unittest.TestCase):
             [vendored_model_config_path("Qwen/Qwen3.5-397B-A17B")],
             ["Qwen/Qwen3-235B-A22B"],
             [vendored_model_config_path("Qwen/Qwen3-Next-80B-A3B-Instruct")],
-        ]
+        ],
+        name_func=_model_case_name,
     )
     def test_gate_returns_precomputed_topk(self, model_id):
         TestTextGenerate._run_test_gate_returns_precomputed_topk(self, model_id)
@@ -1721,7 +1747,8 @@ class TestTextGenerateNightly(TextGenerateTestMixin, unittest.TestCase):
         [
             [vendored_model_config_path("Qwen/Qwen3.5-397B-A17B")],
             [vendored_model_config_path("Qwen/Qwen3-Next-80B-A3B-Instruct")],
-        ]
+        ],
+        name_func=_model_case_name,
     )
     def test_single_token_prefill_vs_decode(self, model_id):
         """Develop guard: huge MoE models; too slow for non-nightly regression."""

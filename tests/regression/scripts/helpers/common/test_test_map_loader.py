@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from pathlib import Path
 
@@ -134,7 +135,7 @@ def test_load_test_map_invalid_json_raises_config_error_with_path(
 ) -> None:
     map_path = tmp_path / "map.json"
     map_path.write_text("{invalid", encoding="utf-8")
-    with pytest.raises(ConfigError, match=f"invalid JSON at {map_path}:"):
+    with pytest.raises(ConfigError, match=f"invalid JSON at {re.escape(str(map_path))}:"):
         load_test_map(_cfg_with_path(str(map_path)))
 
 
@@ -175,11 +176,21 @@ def test_assess_test_map_freshness_warns_when_map_is_ancestor_of_merge_base(
     assert result.warn_message is not None
 
 
-def test_load_baseline_assembles_test_map_and_policy(tmp_path: Path) -> None:
+def test_gate_rejects_json_in_sqlite_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("scripts.helpers.defaults.TEST_MAP_GATE_FORMAT", "sqlite")
+    path = tmp_path / "map.json"
+    path.write_text(_NODE_MAP_JSON, encoding="utf-8")
+    write_gate_policy(tmp_path, approvers=("reviewer",))
+    with pytest.raises(ConfigError, match="requires a .sqlite"):
+        load_baseline(tmp_path, _cfg_with_path(str(path)))
+
+
+def test_load_baseline_assembles_test_map_and_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("scripts.helpers.defaults.TEST_MAP_GATE_FORMAT", "json")
     map_path = tmp_path / "map.json"
     map_path.write_text(_NODE_MAP_JSON, encoding="utf-8")
     repo = tmp_path / "repo"
-    write_gate_policy(repo, approvers=("fangkai",))
+    write_gate_policy(repo, approvers=("reviewer",))
     baseline, commit = load_baseline(repo, _cfg_with_path(str(map_path)))
     assert commit == "abc123"
     assert baseline.test_map["tests/regression/cli/test_run.py::test_run"]["cli/main.py"] == ["run"]
@@ -194,7 +205,7 @@ def test_is_exempt_matching_file_and_symbol_returns_true() -> None:
             symbol="fn",
             reason="",
             applicant="",
-            approver="fangkai",
+            approver="reviewer",
             deadline=date(2099, 12, 31),
         ),
     )

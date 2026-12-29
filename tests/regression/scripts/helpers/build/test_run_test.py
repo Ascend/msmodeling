@@ -31,6 +31,7 @@ from scripts.helpers._paths import REPO_ROOT
 from scripts.helpers.build import run_test as run_test_mod
 from scripts.helpers.build.argv import BuildSuite
 from scripts.helpers.build.main import main
+from scripts.helpers.common.test_map_sqlite import write_sqlite_test_map
 from scripts.helpers.build.run_test import run_test
 from scripts.helpers.defaults import PYTEST_XDIST_ARGS
 from tests.helpers.cli_runner import run_cli_main
@@ -51,11 +52,11 @@ def test_run_test_ci_gate_downloads_when_map_unset(
     """Normal: unset map → download then CI gate."""
     monkeypatch.delenv("MSMODELING_TEST_MAP_PATH", raising=False)
     monkeypatch.delenv("UV_NO_SYNC", raising=False)
-    dest = repo_root / ".msmodeling_cache" / "test_map" / "master" / "test_map.json"
+    dest = repo_root / ".msmodeling_cache" / "test_map" / "master" / "test_map.sqlite"
 
     def fake_resolve(**_kwargs: Any) -> Path:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("{}", encoding="utf-8")
+        write_sqlite_test_map(dest, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
         return dest
 
     monkeypatch.setattr(run_test_mod, "resolve_test_map_path", fake_resolve)
@@ -156,8 +157,8 @@ def test_run_test_delegates_env_and_tee(
     repo_root: Path,
     subprocess_capture: SubprocessRunCapture,
 ) -> None:
-    map_file = repo_root / "map.json"
-    map_file.write_text("{}", encoding="utf-8")
+    map_file = repo_root / "map.sqlite"
+    write_sqlite_test_map(map_file, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
 
     options = build_options(
         is_test=True,
@@ -187,8 +188,8 @@ def test_run_test_uses_env_test_map_path(
     monkeypatch: pytest.MonkeyPatch,
     subprocess_capture: SubprocessRunCapture,
 ) -> None:
-    map_file = repo_root / "env_map.json"
-    map_file.write_text("{}", encoding="utf-8")
+    map_file = repo_root / "env_map.sqlite"
+    write_sqlite_test_map(map_file, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
     monkeypatch.setenv("MSMODELING_TEST_MAP_PATH", str(map_file))
 
     assert run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE)) == 0
@@ -201,8 +202,8 @@ def test_run_test_propagates_subprocess_exit_code(
     monkeypatch: pytest.MonkeyPatch,
     subprocess_capture: SubprocessRunCapture,
 ) -> None:
-    map_file = repo_root / "map.json"
-    map_file.write_text("{}", encoding="utf-8")
+    map_file = repo_root / "map.sqlite"
+    write_sqlite_test_map(map_file, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
 
     def fail_gate(_cmd: list[str], **_kwargs: Any) -> int:
         return 17
@@ -251,7 +252,7 @@ def test_run_test_ci_gate_fail_fast_before_test_map_download(
 
     def record_resolve(**_kwargs: Any) -> Path:
         order.append("resolve")
-        return Path("/tmp/should-not-be-used.json")
+        return Path("/tmp/should-not-be-used.sqlite")
 
     monkeypatch.setattr(run_test_mod, "fail_fast", record_fail_fast)
     monkeypatch.setattr(run_test_mod, "resolve_test_map_path", record_resolve)
@@ -268,8 +269,8 @@ def test_run_test_ci_gate_orders_fail_fast_then_download_then_bootstrap(
     subprocess_capture: SubprocessRunCapture,
 ) -> None:
     order: list[str] = []
-    dest = repo_root / "map.json"
-    dest.write_text("{}", encoding="utf-8")
+    dest = repo_root / "map.sqlite"
+    write_sqlite_test_map(dest, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
 
     def record_fail_fast(*, mode: str) -> None:
         order.append(f"fail_fast:{mode}")
@@ -425,8 +426,8 @@ def test_run_test_without_uv_install_failure_returns_1(
 ) -> None:
     from scripts.helpers.build import bootstrap as bootstrap_mod
 
-    map_file = repo_root / "x.json"
-    map_file.write_text("{}", encoding="utf-8")
+    map_file = repo_root / "x.sqlite"
+    write_sqlite_test_map(map_file, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
     patch_uv_in_path(monkeypatch, uv_path=None)
 
     def fail_install(*_args: Any, **_kwargs: Any) -> None:
@@ -453,8 +454,8 @@ def test_run_test_syncs_ci_group_not_build(
 ) -> None:
     from scripts.helpers.build import bootstrap as bootstrap_mod
 
-    map_file = repo_root / "map.json"
-    map_file.write_text("{}", encoding="utf-8")
+    map_file = repo_root / "map.sqlite"
+    write_sqlite_test_map(map_file, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
     patch_uv_in_path(monkeypatch, uv_path="/fake/uv")
     capture = SubprocessRunCapture()
     patch_subprocess_run(monkeypatch, capture)

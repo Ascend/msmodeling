@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -29,6 +31,8 @@ from scripts.helpers.ci_gate.models import Baseline
 from scripts.helpers.ci_gate.policy import load_gate_policy
 from scripts.helpers.common.coverage_config import product_roots
 from scripts.helpers.common.test_map_config import resolve_test_map_path
+from scripts.helpers.common.test_map_sqlite import SQLiteTestMap, read_sqlite_snapshot
+from scripts.helpers.defaults import gate_requires_sqlite
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -84,7 +88,7 @@ def _validate_map_payload(
             _validate_source_entry_types(test_node, source_file, symbols)
             assert isinstance(source_file, str)
             assert isinstance(symbols, list)
-            if not any(source_file.startswith(prefix) for prefix in roots):
+            if not source_file.startswith(roots) or ".." in source_file.split("/"):
                 raise ConfigError(
                     f"test_map: source file must start with a product root ({', '.join(roots)}): {source_file!r}"
                 )
@@ -143,6 +147,11 @@ def load_test_map_with_commit(
 ) -> tuple[TestMap, str | None]:
     resolved_roots = roots if roots is not None else product_roots()
     map_path = resolve_test_map_path(cfg, must_exist=True)
+    if "MSMODELING_TEST_MAP_SQLITE_SHA256" in os.environ and map_path.suffix != ".sqlite":
+        raise ConfigError("a pinned SQLite map requires a .sqlite path")
+    if map_path.suffix == ".sqlite":
+        mapping, commit = read_sqlite_snapshot(map_path)
+        return parse_test_map_map_object(mapping, roots=resolved_roots), commit
     try:
         data = json.loads(map_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -195,9 +204,15 @@ def validate_test_map_freshness(
         logger.warning("%s", freshness.warn_message)
 
 
-def load_baseline(repo_root: Path, cfg: Config) -> tuple[Baseline, str | None]:
+def load_baseline(repo_root: Path, cfg: Config, stack: ExitStack | None = None) -> tuple[Baseline, str | None]:
     """Load full gate baseline: test_map + gate policy."""
     policy = load_gate_policy(repo_root)
+    path = resolve_test_map_path(cfg, must_exist=True)
+    if gate_requires_sqlite() and path.suffix != ".sqlite":
+        raise ConfigError("ci_gate requires a .sqlite test map")
+    if stack is not None and path.suffix == ".sqlite":
+        store = SQLiteTestMap(path, roots=policy.roots, stack=stack)
+        return Baseline(test_map=store, policy=policy), store.built_from_commit
     test_map, built_from_commit = load_test_map_with_commit(cfg, roots=policy.roots)
     baseline = Baseline(test_map=test_map, policy=policy)
     return baseline, built_from_commit

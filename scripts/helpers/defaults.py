@@ -32,18 +32,19 @@ at runtime; see :func:`build_test_map_url`.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import quote, urlsplit
 
 _DEFAULTS_ENV: Final = Path(__file__).resolve().parent.parent / "defaults.env"
 _PYTEST_XDIST_ARGS: Final = ("-n", "auto", "--dist", "worksteal")
 
 # Not env vars — internal layout. ``{branch}`` is the source branch name.
-_TEST_MAP_FILENAME: Final = "test_map.json"
-_TEST_MAP_URL_TEMPLATE: Final = (
-    "https://gitcode.com/api/v5/repos/eveyin1/msmodeling_pr/raw/test_map.json?ref=test-map/{branch}"
-)
+TEST_MAP_SUFFIXES: Final = (".json", ".sqlite")
+_DEFAULT_TEST_MAP_REPOSITORY: Final = "eveyin1/msmodeling_pr"
+TEST_MAP_GATE_FORMAT: Final[Literal["json", "sqlite"]] = "json"
+_TEST_MAP_URL_TEMPLATE: Final = "https://gitcode.com/api/v5/repos/{repository}/raw/{filename}?ref=test-map/{branch}"
 _TEST_MAP_ALLOWED_HOSTS: Final = frozenset({"gitcode.com"})
 
 # Keys applied as process env defaults (setdefault). Keep in sync with common.sh.
@@ -121,22 +122,50 @@ def _allowed_test_map_hosts() -> frozenset[str]:
     return hosts
 
 
-def build_test_map_url(base_branch: str) -> str:
+def gate_requires_sqlite() -> bool:
+    """A pinned digest also forbids JSON, including during the compatibility phase."""
+    return TEST_MAP_GATE_FORMAT == "sqlite" or "MSMODELING_TEST_MAP_SQLITE_SHA256" in os.environ
+
+
+def _gate_filename() -> str:
+    return "test_map.sqlite" if gate_requires_sqlite() else "test_map.json"
+
+
+def build_test_map_url(base_branch: str, *, sqlite: bool = False) -> str:
     """Return the validated test_map download URL for *base_branch*."""
+    return resolve_test_map_download(base_branch, sqlite=sqlite)[0]
+
+
+def resolve_test_map_download(base_branch: str, *, sqlite: bool = False) -> tuple[str, str]:
+    """Return the validated URL and the expected local artifact suffix."""
     branch = base_branch.strip().lstrip("/")
     if not branch:
         raise ValueError("base_branch must be non-empty")
-    template = os.environ.get("MSMODELING_TEST_MAP_URL_TEMPLATE", _TEST_MAP_URL_TEMPLATE).strip()
+    template = os.environ.get("MSMODELING_TEST_MAP_URL_TEMPLATE")
+    if template is None:
+        repository = os.environ.get("MSMODELING_TEST_MAP_REPOSITORY", "").strip() or _DEFAULT_TEST_MAP_REPOSITORY
+        if not re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", repository, re.ASCII):
+            raise ValueError("set MSMODELING_TEST_MAP_REPOSITORY to owner/repo or use MSMODELING_TEST_MAP_URL_TEMPLATE")
+        template = _TEST_MAP_URL_TEMPLATE.replace("{repository}", repository)
+        template = template.replace("{filename}", "test_map.sqlite" if sqlite else _gate_filename())
+    template = template.strip()
     _validate_test_map_template(template)
     url = template.format(branch=quote(branch, safe="/"))
     hostname = urlsplit(url).hostname
     if hostname is None or hostname.lower() not in _allowed_test_map_hosts():
         raise ValueError(f"test_map URL host {hostname!r} is not allowed")
-    return url
+    # A branch like release/26.1.0 is data, never an artifact extension.
+    # Legacy JSON endpoints can put the branch last or use only a query.
+    suffix = Path(urlsplit(template).path).suffix or ".json"
+    if gate_requires_sqlite() and suffix != ".sqlite":
+        raise ValueError("test_map URL path must end in .sqlite")
+    if suffix not in TEST_MAP_SUFFIXES:
+        raise ValueError("test_map URL path must end in .json or .sqlite")
+    return url, suffix
 
 
 def default_test_map_path(*, cache_dir: str | Path | None = None, base_branch: str) -> Path:
-    """Return ``{cache}/test_map/{base_branch}/test_map.json``.
+    """Return the branch cache path for the configured gate format.
 
     Branch is kept as path segments (e.g. ``poc/AiClusterHub``) so different
     base branches never share one cached file.
@@ -145,4 +174,4 @@ def default_test_map_path(*, cache_dir: str | Path | None = None, base_branch: s
     branch = base_branch.strip().lstrip("/")
     if not branch:
         raise ValueError("base_branch must be non-empty")
-    return root / "test_map" / branch / _TEST_MAP_FILENAME
+    return root / "test_map" / branch / _gate_filename()

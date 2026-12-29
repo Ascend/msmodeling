@@ -19,7 +19,7 @@
 # Maintain authoritative test_map against a target branch HEAD.
 #
 # Required:
-#   MSMODELING_TEST_MAP_PATH           Path to test_map JSON file (read/write)
+#   MSMODELING_TEST_MAP_PATH           Path to test_map.sqlite (legacy .json supported) (read/write)
 #
 # Optional (defaults below):
 #   MSMODELING_TEST_BASE_BRANCH        fallback target branch (default: master)
@@ -44,6 +44,11 @@ if [[ -z "${MSMODELING_TEST_MAP_PATH:-}" ]]; then
   exit 1
 fi
 
+case "$MSMODELING_TEST_MAP_PATH" in
+  *.json|*.sqlite) ;;
+  *) echo "Error: MSMODELING_TEST_MAP_PATH must end in .json or .sqlite" >&2; exit 1 ;;
+esac
+
 export MSMODELING_TEST_WEIGHTS_PRUNE="${MSMODELING_TEST_WEIGHTS_PRUNE:-0}"
 export MSMODELING_OFFLINE="${MSMODELING_OFFLINE:-0}"
 export MSMODELING_TEST_BASE_BRANCH="${MSMODELING_TEST_BASE_BRANCH:-master}"
@@ -59,18 +64,43 @@ _trim() {
 
 _read_built_from_commit() {
   local py
-  if command -v python3 >/dev/null 2>&1; then
+  if [[ -n "${PYTHON:-}" && "$MSMODELING_TEST_MAP_PATH" == *.sqlite ]]; then
+    py="$PYTHON"
+  elif command -v python3 >/dev/null 2>&1; then
     py=python3
   elif command -v python >/dev/null 2>&1; then
     py=python
   else
     return 1
   fi
-  "$py" -c '
+  PYTHONPATH="${SCRIPT_DIR}/.." "$py" -c '
 import json
+from pathlib import Path
 import sys
 
 path = sys.argv[1]
+if Path(path).suffix == ".sqlite":
+    from scripts.helpers._errors import ConfigError
+    from scripts.helpers.common.test_map_sqlite import SQLiteTestMap
+
+    try:
+        # Before uv sync, only accept the simple roots block used by gate_policy.yaml.
+        # Unfamiliar YAML must fall through to the full policy loader in sync.py.
+        import re
+        from scripts.helpers._paths import REPO_ROOT
+        policy = (REPO_ROOT / "tests/.ci/gate_policy.yaml").read_text(encoding="utf-8")
+        block = policy.partition("\n\n")[0]
+        if not re.fullmatch(r"roots:\n(?:  - [a-zA-Z0-9_-]+/\n)+", block + "\n"):
+            print("WARNING: unrecognized gate_policy.yaml roots format; running normal sync", file=sys.stderr)
+            raise SystemExit(1)
+        roots = tuple(line[4:] for line in block.splitlines()[1:])
+        print(SQLiteTestMap(Path(path), check=True, roots=roots).built_from_commit)
+    except (OSError, UnicodeError):
+        print("WARNING: cannot read gate_policy.yaml; running normal sync", file=sys.stderr)
+        raise SystemExit(1)
+    except (ConfigError, ImportError):
+        raise SystemExit(1)
+    raise SystemExit(0)
 try:
     with open(path, encoding="utf-8") as handle:
         payload = json.load(handle)

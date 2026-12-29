@@ -25,6 +25,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -71,7 +72,7 @@ from scripts.helpers.ci_gate.rules import (
     gate_new_source,
     gate_new_tests,
 )
-from scripts.helpers.ci_gate.test_map_query import prune_deleted_sources
+from scripts.helpers.ci_gate.test_map_query import MapInput, prune_deleted_sources
 from scripts.helpers.common._logging import log_env_audit, setup_logger
 from scripts.helpers.common.ast_utils import ShadowWarning, collect_shadow_warnings
 from scripts.helpers.common.coverage_config import corrupt_coverage_files, cov_pytest_args
@@ -120,7 +121,7 @@ class _PreparedInputs:
 
 def build_hard_blocking_plan(
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     policy: CiGatePolicy,
     rename_pairs: tuple[tuple[str, str], ...] = (),
     *,
@@ -169,7 +170,7 @@ def collect_product_shadow_warnings(
 def build_coverage_mapping_errors(
     repo_root: Path,
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     exemptions: tuple[SourceExemption, ...],
     roots: tuple[str, ...],
     *,
@@ -182,7 +183,7 @@ def build_coverage_mapping_errors(
     has_new_source = bool(_product_paths(changes.new_source, roots))
     if has_new_source:
         effective_map = test_map
-        if _product_paths(changes.del_source, roots):
+        if isinstance(test_map, dict) and _product_paths(changes.del_source, roots):
             effective_map = prune_deleted_sources(test_map, changes.del_source)
         blocking.extend(
             gate_new_source(
@@ -726,6 +727,7 @@ def _incremental_coverage_exit_code(
 
 
 def _prepare_gate_inputs(
+    stack: ExitStack,
     cfg: Config,
     logger: logging.Logger,
 ) -> _PreparedInputs | _PrepareFailure:
@@ -740,7 +742,7 @@ def _prepare_gate_inputs(
     freshness_issue: str | None = None
     try:
         validate_gate_policy_if_changed(REPO_ROOT, merge_base)
-        baseline, test_map_commit = load_baseline(REPO_ROOT, cfg)
+        baseline, test_map_commit = load_baseline(REPO_ROOT, cfg, stack)
         freshness = assess_test_map_freshness(REPO_ROOT, test_map_commit, merge_base)
         freshness_issue = freshness.block_message or freshness.warn_message
     except ConfigError as exc:
@@ -889,7 +891,16 @@ def main() -> int:
         cfg.base_branch,
     )
 
-    prepared = _prepare_gate_inputs(cfg, logger)
+    try:
+        with ExitStack() as stack:
+            return _run_with_baseline(cfg, logger, stack)
+    except ConfigError as exc:
+        logger.error("%s", exc)
+        return 1
+
+
+def _run_with_baseline(cfg: Config, logger: logging.Logger, stack: ExitStack) -> int:
+    prepared = _prepare_gate_inputs(stack, cfg, logger)
     if isinstance(prepared, _PrepareFailure):
         print(prepared.message)
         return prepared.code

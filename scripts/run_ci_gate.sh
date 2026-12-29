@@ -19,7 +19,7 @@
 # CI PR gate (compile): incremental smoke+regression selection via external test_map.
 #
 # Required:
-#   MSMODELING_TEST_MAP_PATH           Path to test_map JSON file on CI (must exist)
+#   MSMODELING_TEST_MAP_PATH           Path to test_map.sqlite or test_map.json (must exist)
 #
 # Optional (defaults below):
 #   MSMODELING_TEST_WEIGHTS_PRUNE      session weight cleanup (default: 0)

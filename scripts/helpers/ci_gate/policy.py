@@ -29,6 +29,7 @@ from typing import Any, Final
 import yaml
 
 from scripts.helpers._config import ConfigError
+from scripts.helpers._paths import REPO_ROOT
 from scripts.helpers.ci_gate.models import (
     CiGatePolicy,
     ExpiredExemptionReport,
@@ -469,6 +470,11 @@ def _load_policy_doc(policy_path: Path) -> GatePolicyDoc:
         return GatePolicyDoc.model_validate(raw)
     except ValidationError as exc:
         raise ConfigError(_format_pydantic_error(policy_path, exc)) from exc
+
+
+def load_product_roots(repo_root: Path = REPO_ROOT) -> tuple[str, ...]:
+    """Read validated roots for artifact checks without collecting pytest targets."""
+    return tuple(_load_policy_doc(repo_root / GATE_POLICY_REL).roots)
 
 
 def _validate_approvers(doc: GatePolicyDoc, approvers: frozenset[str], policy_label: str) -> None:

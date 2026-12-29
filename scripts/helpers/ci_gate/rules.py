@@ -30,14 +30,15 @@ from scripts.helpers.ci_gate.models import (
 )
 from scripts.helpers.ci_gate.policy import is_exempt, is_test_exempt
 from scripts.helpers.ci_gate.test_map_query import (
+    MapInput,
     TestMapIndex,
-    build_test_map_index,
+    watcher_index,
     is_symbol_mapped,
-    nodes_for_test_file,
-    source_watchers,
-    symbol_watchers,
+    sole_dependencies,
+    source_dependencies,
 )
 from scripts.helpers.common import ast_utils
+from scripts.helpers.common.test_map_sqlite import SQLiteTestMap
 from scripts.helpers.common.ast_utils import (
     MODULE_SYMBOL,
     CoverageChecks,
@@ -247,7 +248,7 @@ def _symbol_error_for_unmapped_source(
 def _new_source_errors_for_path(
     repo_root: Path,
     path: str,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     exemptions: tuple[SourceExemption, ...],
     roots: tuple[str, ...],
     *,
@@ -284,7 +285,7 @@ def _new_source_errors_for_path(
 def gate_new_source(
     repo_root: Path,
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     exemptions: tuple[SourceExemption, ...],
     roots: tuple[str, ...],
     *,
@@ -337,28 +338,25 @@ def gate_new_tests(
 
 def gate_deleted_source(
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     roots: tuple[str, ...],
 ) -> GateStepResult:
     tests: set[str] = set()
     errors: list[GateError] = []
     deleted_test_files = set(changes.del_test)
-    index = build_test_map_index(test_map)
+    index = watcher_index(test_map)
     for path in changes.del_source:
         if not is_product_source(path, roots):
             continue
-        sole_coverage: list[str] = []
-        guard_tests: set[str] = set()
-        for node in source_watchers(test_map, path, index=index):
+        # A duplicate symbol on one node does not count as a second test.
+        owners: dict[str, str | None] = {}
+        for node, symbol in source_dependencies(test_map, path, index):
             if node.split("::", 1)[0] in deleted_test_files:
                 continue
-            guard_tests.add(node)
-            for symbol in test_map.get(node, {}).get(path, []):
-                other_watchers = symbol_watchers(test_map, path, symbol, index=index) - {node}
-                other_watchers -= {n for n in other_watchers if n.split("::", 1)[0] in deleted_test_files}
-                if not other_watchers:
-                    sole_coverage.append(f"{path}::{symbol}")
-        tests.update(guard_tests)
+            tests.add(node)
+            if symbol is not None and owners.setdefault(symbol, node) != node:
+                owners[symbol] = None
+        sole_coverage = [f"{path}::{name}" for name, owner in owners.items() if owner is not None]
         if sole_coverage:
             detail = "\n".join(sorted(set(sole_coverage)))
             errors.append(GateError(category="deleted_source", path=path, detail=detail))
@@ -367,22 +365,17 @@ def gate_deleted_source(
 
 def gate_deleted_tests(
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
 ) -> GateStepResult:
     errors: list[GateError] = []
     deleted_source_set = set(changes.del_source)
-    index = build_test_map_index(test_map)
+    index = watcher_index(test_map)
     for deleted_path in changes.del_test:
-        deleted_nodes = nodes_for_test_file(test_map, deleted_path)
-        sole_coverage: list[str] = []
-        for node in deleted_nodes:
-            for src_file, symbols in test_map.get(node, {}).items():
-                if src_file in deleted_source_set:
-                    continue
-                for symbol in symbols:
-                    watchers = symbol_watchers(test_map, src_file, symbol, index=index) - {node}
-                    if not watchers:
-                        sole_coverage.append(f"{src_file}::{symbol}")
+        sole_coverage = [
+            f"{src_file}::{symbol}"
+            for src_file, symbol in sole_dependencies(test_map, deleted_path, index)
+            if src_file not in deleted_source_set
+        ]
         if sole_coverage:
             detail = "\n".join(sorted(set(sole_coverage)))
             errors.append(GateError(category="deleted_test", path=deleted_path, detail=detail))
@@ -393,10 +386,9 @@ def _modified_source_path_gate(
     repo_root: Path,
     path: str,
     raw_lines: frozenset[int],
-    test_map: dict[str, dict[str, list[str]]],
     exemptions: tuple[SourceExemption, ...],
     roots: tuple[str, ...],
-    index: TestMapIndex,
+    index: TestMapIndex | SQLiteTestMap,
     *,
     coverage_path: Path | None,
     coverage_data: CoverageDataReader | None,
@@ -414,44 +406,50 @@ def _modified_source_path_gate(
     line_symbols = ast_utils.canonical_symbols_for_lines(source_path, executable)
     touched = touched_definition_symbols(source_path, executable)
     all_symbols = line_symbols | touched
-    touched_checks: dict[str, CoverageChecks] = {
-        touched_symbol: coverage_checks_for_definition(source_path, touched_symbol, executable)
-        for touched_symbol in touched
-    }
+    tests: set[str] = set()
+    unmapped: list[str] = []
+    for symbol in all_symbols:
+        if collect_tests:
+            mapped = index.symbol_watchers(path, symbol)
+            if not mapped and _is_import_scope_symbol(symbol):
+                mapped = index.source_watchers(path)
+            if mapped:
+                tests.update(mapped)
+                continue
+        elif index.has_watchers(path, symbol) or (_is_import_scope_symbol(symbol) and index.has_watchers(path)):
+            continue
+        if check_mapping and not is_exempt(exemptions, path, symbol):
+            unmapped.append(symbol)
+
+    if not unmapped:
+        return GateStepResult(tests=frozenset(tests))
+
+    # Only missing mappings need detailed coverage and decorator analysis.
+    touched_checks = {name: coverage_checks_for_definition(source_path, name, executable) for name in touched}
     decorator_import_lines = set().union(*(checks.import_lines for checks in touched_checks.values()))
     errors: list[GateError] = []
-    tests: set[str] = set()
-    for symbol in all_symbols:
-        mapped = symbol_watchers(test_map, path, symbol, index=index)
-        if not mapped and _is_import_scope_symbol(symbol):
-            mapped = source_watchers(test_map, path, index=index)
-        if mapped:
-            if collect_tests:
-                tests.update(mapped)
-        elif not check_mapping or is_exempt(exemptions, path, symbol):
-            continue
-        else:
-            mapping_error = _modified_source_mapping_error(
-                repo_root,
-                path,
-                source_path,
-                symbol,
-                executable,
-                touched=touched,
-                touched_checks=touched_checks,
-                decorator_import_lines=decorator_import_lines,
-                coverage_path=coverage_path,
-                coverage_data=coverage_data,
-            )
-            if mapping_error is not None:
-                errors.append(mapping_error)
+    for symbol in unmapped:
+        mapping_error = _modified_source_mapping_error(
+            repo_root,
+            path,
+            source_path,
+            symbol,
+            executable,
+            touched=touched,
+            touched_checks=touched_checks,
+            decorator_import_lines=decorator_import_lines,
+            coverage_path=coverage_path,
+            coverage_data=coverage_data,
+        )
+        if mapping_error is not None:
+            errors.append(mapping_error)
     return GateStepResult(errors=tuple(errors), tests=frozenset(tests))
 
 
 def _run_modified_source_gate(
     repo_root: Path,
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     exemptions: tuple[SourceExemption, ...],
     roots: tuple[str, ...],
     *,
@@ -462,13 +460,12 @@ def _run_modified_source_gate(
 ) -> GateStepResult:
     errors: list[GateError] = []
     tests: set[str] = set()
-    index = build_test_map_index(test_map)
+    index = watcher_index(test_map)
     for path, raw_lines in changes.modified_source:
         path_step = _modified_source_path_gate(
             repo_root,
             path,
             raw_lines,
-            test_map,
             exemptions,
             roots,
             index,
@@ -485,7 +482,7 @@ def _run_modified_source_gate(
 def gate_modified_source(
     repo_root: Path,
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     exemptions: tuple[SourceExemption, ...],
     roots: tuple[str, ...],
     *,
@@ -509,7 +506,7 @@ def gate_modified_source(
 def collect_modified_source_mapping_errors(
     repo_root: Path,
     changes: ChangeSet,
-    test_map: dict[str, dict[str, list[str]]],
+    test_map: MapInput,
     exemptions: tuple[SourceExemption, ...],
     roots: tuple[str, ...],
     *,

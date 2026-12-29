@@ -16,7 +16,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-"""Build test_map JSON from Coverage.py dynamic contexts (pytest --cov-context=test)."""
+"""Build a JSON or SQLite test map from Coverage.py dynamic contexts (pytest --cov-context=test)."""
 
 from __future__ import annotations
 
@@ -39,6 +39,8 @@ from scripts.helpers.common.ast_utils import (
 from scripts.helpers.common.coverage_config import product_roots
 from scripts.helpers.common.coverage_omit import is_coverage_omitted_source
 from scripts.helpers.common.pytest_runner import PYTEST_IGNORE_ADDOPTS
+from scripts.helpers.common.test_map_config import validate_test_map_suffix
+from scripts.helpers.common.test_map_sqlite import write_sqlite_test_map
 
 logger = logging.getLogger(__name__)
 
@@ -219,8 +221,12 @@ def write_test_map(
     *,
     built_from_commit: str | None = None,
 ) -> None:
+    validate_test_map_suffix(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     commit = built_from_commit if built_from_commit is not None else resolve_head_commit(REPO_ROOT)
+    if output_path.suffix == ".sqlite":
+        write_sqlite_test_map(output_path, mapping, built_from_commit=commit)
+        return
     payload = {
         "schema_version": TEST_MAP_SCHEMA_VERSION,
         "built_from_commit": commit,

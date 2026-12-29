@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from datetime import date
 
+    from scripts.helpers.ci_gate.test_map_query import MapInput
+
 
 @dataclass(frozen=True, slots=True)
 class PathPatterns:
@@ -164,7 +166,7 @@ class GateStepResult:
 
 @dataclass(frozen=True, slots=True)
 class Baseline:
-    test_map: dict[str, dict[str, list[str]]]
+    test_map: MapInput
     policy: CiGatePolicy
 
     @property

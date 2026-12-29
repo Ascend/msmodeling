@@ -28,6 +28,7 @@ from scripts.helpers.ci_gate.test_map_query import (
     has_unmapped_existing_source,
     is_source_file_mapped,
     is_symbol_mapped,
+    node_sources,
     prune_deleted_sources,
     select_resync_targets,
     source_watchers,
@@ -149,3 +150,83 @@ def test_unmapped_existing_source_requires_full_rebuild(tmp_path: Path) -> None:
     assert has_unmapped_existing_source({}, touched, repo_root=tmp_path) is True
     path.unlink()
     assert has_unmapped_existing_source({}, touched, repo_root=tmp_path) is False
+
+
+def test_node_sources_matches_json_and_sqlite(tmp_path: Path) -> None:
+    from scripts.helpers.common.test_map_sqlite import SQLiteTestMap, write_sqlite_test_map
+
+    node = "tests/a.py::TestRunner::test_run"
+    missing = "tests/a.py::TestRunner::test_missing"
+    sources = {"cli/main.py": ["Runner::run"], "cli/config.py": []}
+    mapping = {node: sources, "tests/a.py::test_other": {"cli/main.py": ["other"]}}
+    path = tmp_path / "test_map.sqlite"
+    write_sqlite_test_map(path, mapping, built_from_commit="abc123")
+
+    assert node_sources(mapping, node) == sources
+    assert node_sources(mapping, missing) == {}
+    with SQLiteTestMap(path).session() as store:
+        assert node_sources(store, node) == sources
+        assert node_sources(store, missing) == {}
+
+
+def test_sqlite_matches_json_index_without_scanning(tmp_path, monkeypatch) -> None:
+    from scripts.helpers.ci_gate import test_map_query as query
+    from scripts.helpers.common import test_map_sqlite as storage
+
+    mapping = {
+        "tests/a.py::test_a": {"cli/a.py": ["foo", "foo", "Bar::method"]},
+        "tests/b.py::test_b": {"cli/a.py": [], "cli/b.py": ["foo"]},
+    }
+    path = tmp_path / "map.sqlite"
+    storage.write_sqlite_test_map(path, mapping, built_from_commit="abc")
+    expected = query.build_test_map_index(mapping)
+
+    def fail(*args):
+        raise AssertionError("unexpected full scan")
+
+    monkeypatch.setattr(query, "build_test_map_index", fail)
+    monkeypatch.setattr(storage, "_read_mapping", fail)
+    monkeypatch.setattr(storage, "_quick_check", fail, raising=False)
+    monkeypatch.setattr(storage, "_check", fail)
+    with storage.SQLiteTestMap(path).session() as db:
+        assert query.watcher_index(db) is db
+        for source in ("cli/a.py", "cli/b.py", "cli/missing.py"):
+            assert query.source_watchers(db, source) == expected.source_watchers(source)
+            for symbol in ("foo", "Bar::method", "missing"):
+                assert query.symbol_watchers(db, source, symbol) == expected.symbol_watchers(source, symbol)
+
+
+def test_sqlite_single_query_per_file_and_deleted_coverage(tmp_path: Path) -> None:
+    from scripts.helpers.ci_gate.models import ChangeSet
+    from scripts.helpers.ci_gate.rules import gate_deleted_source, gate_deleted_tests
+    from scripts.helpers.common.test_map_sqlite import SQLiteTestMap, write_sqlite_test_map
+
+    path = tmp_path / "map.sqlite"
+    source = "cli/a'b.py"
+    mapping = {
+        "tests/a.py::test_a": {source: ["run", "run", "shared"], "cli/b.py": ["other"]},
+        "tests/b.py::test_b": {source: ["shared"]},
+        "tests/c.py::test_c": {source: []},
+    }
+    write_sqlite_test_map(path, mapping, built_from_commit="old")
+    with SQLiteTestMap(path).session() as store:
+        assert is_source_file_mapped(store, source)
+        assert is_symbol_mapped(store, source, "run")
+        assert not is_symbol_mapped(store, source, "missing")
+        assert not is_source_file_mapped(store, "cli/missing.py")
+        statements: list[str] = []
+        assert store._session is not None
+        store._session.set_trace_callback(statements.append)
+        assert symbols_mapped_for_source(store, source) == {"run", "shared"}
+        assert len(statements) == 1
+        for deleted in ((), ("tests/b.py",), ("tests/a.py", "tests/b.py")):
+            changes = ChangeSet.build(del_source=(source,), del_test=deleted)
+            statements.clear()
+            expected = gate_deleted_source(changes, mapping, ("cli/",))
+            assert gate_deleted_source(changes, store, ("cli/",)) == expected
+            assert len(statements) == 1
+        for removed in ((), (source,)):
+            changes = ChangeSet.build(del_test=("tests/a.py",), del_source=removed)
+            statements.clear()
+            assert gate_deleted_tests(changes, store) == gate_deleted_tests(changes, mapping)
+            assert len(statements) == 1

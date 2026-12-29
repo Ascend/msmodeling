@@ -46,6 +46,7 @@ from scripts.helpers.ci_gate.diff import (
     resolve_target_head,
 )
 from scripts.helpers.ci_gate.gate_policy import load_gate_policy
+from scripts.helpers.ci_gate.policy import load_product_roots
 from scripts.helpers.ci_gate.test_map_query import (
     classify_touched_paths,
     has_unmapped_existing_source,
@@ -66,6 +67,7 @@ from scripts.helpers.common.test_map_config import (
     resolve_test_map_path,
 )
 from scripts.helpers.common.test_map_loader import load_test_map_with_commit
+from scripts.helpers.common.test_map_sqlite import MapBusyError, SQLiteTestMap
 
 _DEFAULT_SYNC_INTERVAL_SECONDS: Final = 60.0
 
@@ -168,12 +170,17 @@ def can_incremental_sync(repo_root: Path, built_from_commit: str, target_head: s
     return is_git_ancestor(repo_root, built_from_commit, target_head)
 
 
-def _try_load_existing_map(cfg: Config) -> tuple[TestMap | None, str | None]:
+def _try_load_existing_map(cfg: Config) -> tuple[TestMap | SQLiteTestMap | None, str | None]:
     map_path = resolve_test_map_path(cfg, must_exist=False)
     if not map_path.is_file():
         return None, None
     try:
+        if map_path.suffix == ".sqlite":
+            store = SQLiteTestMap(map_path, check=True, roots=load_product_roots())
+            return store, store.built_from_commit
         return load_test_map_with_commit(cfg)
+    except MapBusyError:
+        raise
     except ConfigError:
         return None, None
 
@@ -275,6 +282,8 @@ def sync_test_map_once(
     logger: logging.Logger,
 ) -> int:
     map_path = resolve_test_map_path(cfg, must_exist=False)
+    if map_path.suffix == ".sqlite" and "MSMODELING_TEST_MAP_SQLITE_SHA256" in os.environ:
+        raise ConfigError("test_map: configure the SQLite digest on consumers only, not the sync writer")
     existing_map, built_from_commit = _try_load_existing_map(cfg)
     target_head = resolve_target_head(REPO_ROOT, target_branch)
     logger.info(
@@ -314,8 +323,6 @@ def sync_test_map_once(
         len(touched_paths),
     )
 
-    fallback_reason: str | None = None
-    fresh_map: TestMap | None = None
     with ephemeral_target_checkout(REPO_ROOT, target_branch):
         gate_policy = load_gate_policy(REPO_ROOT)
         touched = classify_touched_paths(touched_paths, gate_policy)
@@ -324,28 +331,39 @@ def sync_test_map_once(
         elif has_unmapped_existing_source(existing_map, touched, repo_root=REPO_ROOT):
             fallback_reason = "a changed source has no watcher in the existing test_map"
         elif not touched.tests and not touched.sources:
-            write_test_map(map_path, existing_map, built_from_commit=target_head)
+            if isinstance(existing_map, SQLiteTestMap):
+                existing_map.advance_built_from_commit(target_head)
+            else:
+                write_test_map(map_path, existing_map, built_from_commit=target_head)
             logger.info("No map-relevant paths changed; advanced built_from_commit without pytest")
             return 0
         else:
             targets = select_resync_targets(existing_map, touched, repo_root=REPO_ROOT)
             fresh_map = _run_pytest_and_collect_fresh_map(REPO_ROOT, sys.executable, targets)
-    if fallback_reason is not None:
-        return _full_rebuild_test_map(
-            cfg,
-            target_branch=target_branch,
-            target_head=target_head,
-            logger=logger,
-            reason=fallback_reason,
-        )
-    if fresh_map is None:
-        logger.error("test_map sync aborted: pytest failed")
-        return 1
+            if fresh_map is None:
+                logger.error("test_map sync aborted: pytest failed")
+                return 1
 
-    updated_map = apply_incremental_test_map_update(existing_map, fresh_map, touched_paths)
-    write_test_map(map_path, updated_map, built_from_commit=target_head)
-    logger.info("test_map sync wrote %s at built_from_commit=%s", map_path, target_head[:12])
-    return 0
+            # Both formats prune missing sources against the checked-out target tree.
+            if isinstance(existing_map, SQLiteTestMap):
+                existing_map.apply_incremental_update(
+                    fresh_map,
+                    touched_paths,
+                    built_from_commit=target_head,
+                )
+            else:
+                updated_map = apply_incremental_test_map_update(existing_map, fresh_map, touched_paths)
+                write_test_map(map_path, updated_map, built_from_commit=target_head)
+            logger.info("test_map sync wrote %s at built_from_commit=%s", map_path, target_head[:12])
+            return 0
+
+    return _full_rebuild_test_map(
+        cfg,
+        target_branch=target_branch,
+        target_head=target_head,
+        logger=logger,
+        reason=fallback_reason,
+    )
 
 
 def _register_shutdown_handlers() -> None:
@@ -373,6 +391,9 @@ def sync_test_map_watch(
     while not _shutdown_flag[0]:
         try:
             exit_code = sync_test_map_once(cfg, target_branch=target_branch, logger=logger)
+        except MapBusyError as exc:
+            logger.warning("%s; retrying next sync cycle", exc)
+            exit_code = 1
         except ConfigError as exc:
             logger.error("%s", exc)
             return 1

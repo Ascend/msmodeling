@@ -24,6 +24,7 @@ import pytest
 
 from scripts.helpers.build import main as build_main
 from scripts.helpers.build.main import main
+from scripts.helpers.common.test_map_sqlite import write_sqlite_test_map
 from tests.helpers.cli_runner import run_cli_main
 from tests.regression.scripts.helpers.build.conftest import (
     SubprocessRunCapture,
@@ -63,8 +64,8 @@ def test_main_test_branch_via_cli_runner(
 ) -> None:
     del with_uv
     capture = patch_subprocess_run(monkeypatch, SubprocessRunCapture())
-    map_file = repo_root / "test_map.json"
-    map_file.write_text("{}", encoding="utf-8")
+    map_file = repo_root / "test_map.sqlite"
+    write_sqlite_test_map(map_file, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
 
     result = run_cli_main(
         main,

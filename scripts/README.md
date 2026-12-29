@@ -61,18 +61,78 @@ scripts/
 
 ### CI gate test_map resolution
 
-1. If `MSMODELING_TEST_MAP_PATH` (or `-e test_map_path=...`) points to an existing file with valid JSON object root → use it.
-2. If unset, empty, not a file, or JSON invalid → **warning**, then use branch-scoped cache:
-   `{MSMODELING_CACHE}/test_map/{MSMODELING_TEST_BASE_BRANCH}/test_map.json`
-   (e.g. `.msmodeling_cache/test_map/poc/AiClusterHub/test_map.json`). Different base branches never share one file.
-3. If that cache file is missing or corrupt → download with a **30s** socket timeout. URL:
-   `https://gitcode.com/api/v5/repos/eveyin1/msmodeling_pr/raw/test_map.json?ref=test-map/{MSMODELING_TEST_BASE_BRANCH}`
-4. Download writes via `*.tmp` then replaces; failure deletes the tmp. A killed process may leave a stale `*.tmp` (safe to delete).
-5. If the map cannot be obtained (missing token, HTTP error, timeout, or invalid JSON) → log the reason and run the full suite (`pytest tests`). Worker count uses the cgroup cap, not `-n auto`.
+1. `TEST_MAP_GATE_FORMAT` in `scripts/helpers/defaults.py` controls downloads, cache names
+   and gate input validation. Set `MSMODELING_TEST_MAP_PATH` or `-e test_map_path=...`
+   for a local file. The direct shell command requires an existing gate input.
+   - `json` uses JSON by default and accepts explicit SQLite. A missing SQLite artifact
+     can fall back to JSON unless a custom endpoint or SQLite digest is configured.
+   - `sqlite` accepts only SQLite, including for explicit paths and custom URLs.
+     No JSON cache, download or baseline is used in this mode.
+2. The build wrapper checks `{MSMODELING_CACHE}/test_map/{MSMODELING_TEST_BASE_BRANCH}/`
+   for the selected filename, then downloads it from `test-map/{branch}`.
+   Override the repository with `MSMODELING_TEST_MAP_REPOSITORY` (`owner/repo`) or set
+   `MSMODELING_TEST_MAP_URL_TEMPLATE` to an allowed URL with one `{branch}` placeholder.
+   The template path selects the format before branch substitution. Use a literal
+   `.sqlite` suffix for SQLite. In JSON mode, `.json` and extensionless paths such as
+   `/maps/{branch}` or `/download?ref={branch}` return JSON, even for dotted branch names.
+   SQLite-only mode and pinned digests reject these JSON endpoints.
+   Configure additional trusted hosts with `MSMODELING_TEST_MAP_ALLOWED_HOSTS`.
+   Only GitCode hosts receive the GitCode token.
+3. Downloads use a 30 second socket timeout, a unique temporary file and atomic replacement.
+   SQLite integrity and references are checked before replacement. Reused files get a version and
+   metadata check. The gate checks commit freshness and holds one read snapshot while planning.
+   On POSIX, generated SQLite maps and downloaded JSON or SQLite maps are set to
+   0640 after validation and before atomic replacement. The owner can read and
+   write, the group can read, and other users have no access. Use a trusted group
+   and check directory access and inherited ACLs. In-place updates and cache hits
+   preserve the existing file mode. Re-download older 0600 cache files to apply
+   the new mode. Locally generated JSON still follows the process umask.
+   Cache entries have no TTL. Remove the branch cache to force a refresh.
+4. If resolution fails, `build.py test --suite ci_gate` falls back to the full suite.
+   The direct shell entry point requires a local artifact.
 
-Wrong `MSMODELING_TEST_BASE_BRANCH` → wrong `test-map/{branch}` ref → usually 404.
+### When to refresh the map
 
-**Cache lifecycle:** downloads are kept for reuse. There is no TTL. To force refresh, delete the branch directory under `{MSMODELING_CACHE}/test_map/` (or the whole `.msmodeling_cache/`). Corrupt JSON is detected and re-downloaded automatically.
+Run the sync job separately from PR tests. Trigger `--once` after a target branch update
+or run `--watch` in a dedicated checkout. Neither command publishes files. Publish a
+verified artifact for the target commit before refreshing the branch cache. A PR gate
+reads a snapshot and checks freshness. It does not regenerate the map.
+
+Each sync updates one artifact, either `test_map.sqlite` or `test_map.json`, as selected
+by the output suffix. Offline comparison supports both formats. Renaming a file does
+not convert its contents. SQLite checks the names of test nodes, product sources and
+symbols before indexed selection, without loading all dependency rows into memory.
+
+### Validate and publish a test map
+
+Generate the SQLite and JSON artifacts from the same collection. Run the following from the
+repository root. The comparison tool creates the SQLite file from JSON only when the file is
+absent. An existing database is checked without modification. Pass a merge base for a PR
+selection comparison on the checked-out tree.
+
+```bash
+python -m scripts.helpers.ci_gate.compare_test_maps ./test_map.json ./test_map.sqlite --base-ref origin/master
+MSMODELING_TEST_MAP_PATH=./test_map.sqlite bash scripts/run_test_map_sync.sh --once
+MSMODELING_TEST_MAP_PATH=./test_map.sqlite bash scripts/run_ci_gate.sh
+```
+
+The tool compares commit, node dependencies, source/symbol watchers and execution plans.
+Timing is the median of five warm in-process map initializations, excluding policy and pytest.
+JSON lines and SQLite edge rows count different representations. An edge stores one symbol in
+original order, or a NULL for a file-only dependency. Storage version 6 records dictionary and
+edge counts in the same transaction as the mapping. Sync rebuilds v5 and older databases.
+Rebuild before rolling out v6 readers. A matching commit alone cannot validate an older file.
+
+Row counts catch missing records, but equal counts do not prove equal contents. For published
+SQLite artifacts, set `MSMODELING_TEST_MAP_SQLITE_SHA256` on the consumer from a trusted CI
+manifest. Compute the digest after publication checks on the producer and distribute it separately.
+The reader rejects mismatches. Leave this variable unset on sync writers.
+
+Before enabling SQLite-only selection, verify that the publisher provides a valid
+`test_map.sqlite` for every target branch and the CI job can stage that file.
+Change `TEST_MAP_GATE_FORMAT` and both workflow paths together in a separate PR.
+To roll back, revert that switch and clear the SQLite digest from consumers.
+The sync writer and offline comparison tool are independent of the gate format.
 
 ### Zero-config expectation
 
@@ -88,7 +148,7 @@ With no env vars, that path should:
 
 1. Apply defaults from `scripts/defaults.env` into the child process env dict (setdefault; does not mutate the calling process `os.environ`).
 2. Run cheap fail-fast checks (Python ≥3.10, pyproject.toml, uv.lock, defaults.env) **before** any `test_map` download.
-3. Download `master`'s map into `.msmodeling_cache/test_map/master/test_map.json` when needed.
+3. Use the branch cache. On a cache miss, download the map if a publisher is configured.
 4. Run the CI gate.
 
 If the map cannot be downloaded, `--suite ci_gate` logs the reason and runs the full suite with the cgroup worker cap.
@@ -132,13 +192,18 @@ MSMODELING_WHEEL_OUTPUT_DIR=/tmp/wheels bash scripts/build.sh
 
 - **Read/write** `MSMODELING_TEST_MAP_PATH`.
 - `--once` reads `built_from_commit` and the target HEAD before `uv sync`. A match exits without installing dependencies. `--watch`, an unreadable map, or a moved HEAD still installs dependencies and runs `sync.py`.
-- Missing file, bad JSON, missing `built_from_commit`, broken ancestry → **full rebuild** (self-heal).
+- If the lightweight SQLite check cannot read the simple leading `roots` block of
+  `gate_policy.yaml`, it warns on stderr and defers to normal sync for full policy parsing.
+- Missing file, invalid SQLite or JSON, missing `built_from_commit`, broken ancestry → **full rebuild** (self-heal).
+- A transient database lock does not trigger a rebuild. SQLite allows up to two seconds per lock wait.
+  Writes retry the transaction up to three times with 100, 200 and 400 ms backoff, without rerunning
+  pytest. After exhaustion, `--once` fails and `--watch` retries on the next interval.
 - Else incremental merge: run changed test files plus old-map watchers of changed product sources, then merge only git-touched product/test paths.
 - Collection/config changes and still-existing product sources without an old-map watcher fall back to a full rebuild; map-irrelevant changes only advance `built_from_commit`.
 - Pytest collection is reused by execution and coverage conversion; sync does not run a second full `--collect-only`.
 - Pid-scoped temp branch `msmodeling-sync/<pid>`; restored & deleted on exit, SIGINT/SIGTERM, `--watch`, and `atexit`.
 - **Artifact upload is separate**: sync writes the local file only. The external publisher pushes `test-map/{branch}`; compile jobs download before `run_ci_gate.sh`. Freshness via `built_from_commit`.
-- The download URL above is `eveyin1/msmodeling_pr`, not OBS. `MSMODELING_TEST_MAP_URL_TEMPLATE` may select another HTTP(S) URL with one `{branch}`, no credentials, and a host on the allowlist.
+- Configure the publisher through the CI environment. `MSMODELING_TEST_MAP_URL_TEMPLATE` may select another HTTP(S) URL with one `{branch}`, no credentials, and a host on the allowlist.
 
 ## nightly (`run_nightly.sh`)
 
@@ -161,7 +226,10 @@ Defaults below come from [`scripts/defaults.env`](defaults.env) (not shipped in 
 
 | Variable | Required | Default | Used by | Description |
 |----------|----------|---------|---------|-------------|
-| `MSMODELING_TEST_MAP_PATH` | ci_gate (auto-download if missing) | `{MSMODELING_CACHE}/test_map/{base_branch}/test_map.json` | gate, nightly, sync, `build.py test` | External test_map JSON path |
+| `MSMODELING_TEST_MAP_PATH` | ci_gate (auto-download if missing) | `{MSMODELING_CACHE}/test_map/{base_branch}/test_map.<format>` | gate, nightly, sync, `build.py test` | Gate format applies to selection only |
+| `MSMODELING_TEST_MAP_SQLITE_SHA256` | Optional | unset | SQLite consumer | Trusted producer digest for a published file |
+| `MSMODELING_TEST_MAP_REPOSITORY` | Optional | unset | build.py test | GitCode owner/repo override |
+| `MSMODELING_TEST_MAP_URL_TEMPLATE` | Optional | unset | build.py test | HTTP(S) URL with one `{branch}` |
 | `MSMODELING_TEST_MAP_TARGET_BRANCH` | Optional | `MSMODELING_TEST_BASE_BRANCH` | sync | Sync target (e.g. `develop`) |
 | `MSMODELING_TEST_MAP_SYNC_INTERVAL` | Optional | `60` | sync `--watch` | Poll interval (seconds) |
 | `MSMODELING_TEST_BASE_BRANCH` | Optional | `master` | ci_gate, sync, download URL | Merge-base branch; `test-map/{branch}` ref and cache subdirectory for test_map |
@@ -192,7 +260,7 @@ Defaults below come from [`scripts/defaults.env`](defaults.env) (not shipped in 
 | Change | Effect |
 |--------|--------|
 | Wrong `MSMODELING_TEST_BASE_BRANCH` | Merge-base against wrong ref; test_map download 404 → gate aborts |
-| Point `MSMODELING_TEST_MAP_PATH` at stale/missing/corrupt file | Warning + branch-scoped re-download when not a valid JSON object |
+| Point `MSMODELING_TEST_MAP_PATH` at stale/missing/corrupt file | Invalid artifacts trigger branch-scoped resolution. Stale commits follow the gate freshness policy |
 | Keep an old file under `test_map/{branch}/` after the published map changes | Reused until you delete that cache path (no TTL) |
 | Unset `UV_INDEX_URL` / `HF_ENDPOINT` | Uses `defaults.env`; slow or broken mirrors → sync / Hub failures |
 | `--suite ci_gate` when you meant full | Incremental vs base branch only; empty local diffs schedule no pytest |
@@ -216,14 +284,14 @@ Defaults below come from [`scripts/defaults.env`](defaults.env) (not shipped in 
 # default local full suite
 uv run python build.py test
 
-# zero-config CI gate (downloads test_map for master)
+# CI gate using the branch cache or the publisher configured in CI
 uv run python build.py test --suite ci_gate
 
 # PR into a non-master base
 MSMODELING_TEST_BASE_BRANCH=poc/AiClusterHub uv run python build.py test --suite ci_gate
 
 # explicit local map
-uv run python build.py test --suite ci_gate -e test_map_path=/data/test_map.json
+uv run python build.py test --suite ci_gate -e test_map_path=./test_map.sqlite
 
 # full suite / smoke / regression / benchmark
 uv run python build.py test --suite full

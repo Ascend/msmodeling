@@ -43,7 +43,7 @@ def _sample_exemption(file: str, symbol: str) -> SourceExemption:
         symbol=symbol,
         reason="test",
         applicant="test",
-        approver="fangkai",
+        approver="reviewer",
         deadline=date(2099, 12, 31),
     )
 
@@ -154,14 +154,14 @@ def test_gate_new_tests_skips_file_when_all_nodes_exempt() -> None:
             test_id="tests/smoke/test_a.py::test_case",
             reason="x",
             applicant="a",
-            approver="fangkai",
+            approver="reviewer",
             deadline=date(2099, 12, 31),
         ),
         TestExemption(
             test_id="tests/regression/nightly/test_x.py::test_case",
             reason="x",
             applicant="a",
-            approver="fangkai",
+            approver="reviewer",
             deadline=date(2099, 12, 31),
         ),
     )
@@ -1240,3 +1240,31 @@ def test_gate_modified_source_multiline_list_continuation_miss_still_blocks(
     result = gate_modified_source(tmp_path, cs, {}, (), ("cli/",), coverage_path=coverage_path)
     assert len(result.errors) == 1
     assert result.errors[0].symbol == "%"
+
+
+def test_mapping_check_avoids_loading_watchers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.helpers.ci_gate import rules
+    from scripts.helpers.common.test_map_sqlite import SQLiteTestMap, write_sqlite_test_map
+
+    src = tmp_path / "cli/main.py"
+    src.parent.mkdir()
+    src.write_text("def run():\n    return 1\n", encoding="utf-8")
+    changes = ChangeSet.build(modified_source={"cli/main.py": frozenset({2})})
+    mapping = {"tests/a.py::test_a": {"cli/main.py": ["run"]}}
+    path = tmp_path / "map.sqlite"
+    write_sqlite_test_map(path, mapping, built_from_commit="abc")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a mapped symbol should need only an existence check")
+
+    monkeypatch.setattr(rules, "coverage_checks_for_definition", unexpected)
+    with SQLiteTestMap(path).session() as store:
+        monkeypatch.setattr(store, "symbol_watchers", unexpected)
+        monkeypatch.setattr(store, "source_watchers", unexpected)
+        for data in (mapping, store):
+            assert (
+                rules.collect_modified_source_mapping_errors(
+                    tmp_path, changes, data, (), ("cli/",), coverage_path=tmp_path / ".coverage", coverage_data=None
+                )
+                == ()
+            )
