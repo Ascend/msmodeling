@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import copy
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
 from cli.inference.reports.latency import BoundShare, LatencyReport, SweepPoint, aggregate_operators
+from cli.registry.shared import QUANTIZE_LINEAR_ACTION
+from tensor_cast.model_config import ParallelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -48,13 +51,14 @@ class StrategySpec:
             raise ValueError("strategy name must not be empty")
         if any(value < 1 for value in values):
             raise ValueError("strategy sizes must be positive integers")
-        expected_devices = self.tp_size * self.pp_size * self.dp_size
-        if self.num_devices != expected_devices:
-            raise ValueError(f"num_devices must equal TP*PP*DP ({expected_devices}), got {self.num_devices}")
-        if self.num_devices % self.ep_size != 0:
-            raise ValueError("ep_size must divide num_devices")
-        if self.tp_size % self.dcp_size != 0:
-            raise ValueError("dcp_size must divide tp_size")
+        ParallelConfig(
+            world_size=self.num_devices,
+            tensor_parallel_size=self.tp_size,
+            data_parallel_size=self.dp_size,
+            pipeline_parallel_size=self.pp_size,
+            expert_parallel_size=self.ep_size,
+            decode_context_parallel_size=self.dcp_size,
+        )
         if self.num_mtp_tokens < 0:
             raise ValueError("num_mtp_tokens must be non-negative")
         if self.acceptance_length is not None and self.acceptance_length < 0:
@@ -88,11 +92,13 @@ class StrategyLatencyReport:
     strategies: Sequence[StrategySpec]
     points: Sequence[StrategyLatencyPoint]
     performance_model: str = "analytic"
-    quantize_linear: str = "DISABLED"
+    quantize_linear: str = QUANTIZE_LINEAR_ACTION.default.value
     ttft_sla_ms: Optional[float] = None
     itl_sla_ms: Optional[float] = None
     command: str = ""
     metrics: Sequence[str] = ("ttft", "itl")
+    context_length: Optional[int] = None
+    num_hidden_layers: Optional[int] = None
 
 
 def _classified_share(breakdowns: dict[str, dict[str, float]], model_name: str) -> BoundShare:
@@ -135,6 +141,29 @@ def point_from_runtime(
     )
 
 
+@contextmanager
+def _batch_requests(runner, user_input, *, per_rank):
+    """Bind batch-dependent metrics and requests only for this inference."""
+    config = getattr(runner, "user_input", user_input)
+    original_size = config.num_queries
+    requests = [user_input.get_request_info()]
+    # A template wrapper delegates reads but an assignment would shadow its inner runner.
+    owns_default = "request_info_default" in vars(runner)
+    original_requests = getattr(runner, "request_info_default", None)
+    try:
+        # Strategy points and their legacy defaults are per rank. ModelRunner
+        # splits global concurrency itself, both for input shapes and for metrics.
+        config.num_queries = user_input.num_queries * (user_input.dp_size if per_rank else 1)
+        runner.request_info_default = requests
+        yield [config.get_request_info()] if per_rank else requests
+    finally:
+        config.num_queries = original_size
+        if owns_default:
+            runner.request_info_default = original_requests
+        else:
+            vars(runner).pop("request_info_default", None)
+
+
 def sweep_loaded_runner(
     runner,
     user_input,
@@ -145,6 +174,7 @@ def sweep_loaded_runner(
     before_batch=None,
     after_batch=None,
     run_batch=None,
+    batches_are_per_rank: bool = False,
 ) -> LatencyReport:
     """Resimulate ``batch_sizes`` on a runner already built by text-generate."""
     from tensor_cast.core.input_generator import generate_inputs
@@ -162,23 +192,26 @@ def sweep_loaded_runner(
         if before_batch is not None:
             before_batch(batch_size)
             user_input.chrome_trace = getattr(original_user_input, "chrome_trace", None)
-        runner.request_info_default = [user_input.get_request_info()]
         captured: dict[str, Any] = {}
 
         def _observe(runtime, captured=captured):
-            captured["runtime"] = runtime
+            captured.setdefault("events", []).extend(runtime.event_list)
 
         logger.info("Simulating batch_size=%s", batch_size)
-        if run_batch is None:
-            metrics = runner.run_inference(generate_inputs_func=generate_inputs, runtime_observer=_observe)
-        else:
-            metrics = run_batch(batch_size, _observe)
-        if show_metrics:
-            metrics.print_info()
-        if after_batch is not None:
-            after_batch(batch_size, metrics)
-        runtime = captured.get("runtime")
-        if runtime is None:
+        with _batch_requests(runner, user_input, per_rank=batches_are_per_rank) as requests:
+            if run_batch is None:
+                metrics = runner.run_inference(
+                    requests=requests, generate_inputs_func=generate_inputs, runtime_observer=_observe
+                )
+            else:
+                runner.request_info_default = requests
+                metrics = run_batch(batch_size, _observe)
+            if show_metrics:
+                metrics.print_info()
+            if after_batch is not None:
+                after_batch(batch_size, metrics)
+        events = captured.get("events")
+        if events is None:
             raise RuntimeError(f"batch {batch_size} finished without a runtime")
         model_name = metrics.perf_model_name or model_name
         latency = metrics.execution_time_s.get(model_name)
@@ -192,7 +225,7 @@ def sweep_loaded_runner(
             batch_size,
             latency_s,
             metrics.breakdowns,
-            runtime.event_list,
+            events,
             model_name,
         )
         point.memory_available_gb = available
@@ -234,6 +267,7 @@ def _strategy_phase_report(
     model_id: str,
     device: str,
     input_length: int,
+    context_length: Optional[int],
     batches_per_rank: Sequence[int],
     strategy: StrategySpec,
     phase: str,
@@ -247,15 +281,16 @@ def _strategy_phase_report(
     from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
     from tensor_cast.core.user_config import UserInputConfig
 
+    # Legacy paired reports use the prompt as Decode context. The CLI supplies both lengths explicitly.
+    decode = phase == "decode"
+    query = 1 if decode and context_length is None else input_length
     user_input = UserInputConfig(
         device=device,
         model_id=model_id,
-        num_queries=int(batches_per_rank[0]),
-        query_len=(strategy.num_mtp_tokens + 1)
-        if phase == "decode" and strategy.num_mtp_tokens
-        else (1 if phase == "decode" else input_length),
-        context_length=input_length if phase == "decode" else 0,
-        decode=phase == "decode",
+        num_queries=int(batches_per_rank[0]) * strategy.dp_size,
+        query_len=strategy.num_mtp_tokens + 1 if decode and strategy.num_mtp_tokens else query,
+        context_length=context_length if context_length is not None else (input_length if decode else 0),
+        decode=decode,
         num_mtp_tokens=strategy.num_mtp_tokens if phase == "decode" else 0,
         speculative_method="mtp" if phase == "decode" and strategy.num_mtp_tokens else None,
         num_speculative_tokens=strategy.num_mtp_tokens if phase == "decode" else 0,
@@ -273,7 +308,7 @@ def _strategy_phase_report(
         **({"num_hidden_layers_override": num_hidden_layers} if num_hidden_layers is not None else {}),
     )
     logger.info("Building strategy=%s phase=%s", strategy.name, phase)
-    return sweep_loaded_runner(ModelRunner(user_input), user_input, batches_per_rank)
+    return sweep_loaded_runner(ModelRunner(user_input), user_input, batches_per_rank, batches_are_per_rank=True)
 
 
 def run_strategy_comparison(
@@ -283,13 +318,14 @@ def run_strategy_comparison(
     input_length: int,
     strategies: Sequence[StrategySpec],
     device: str = "TEST_DEVICE",
-    quantize_linear: str = "DISABLED",
+    quantize_linear: str = QUANTIZE_LINEAR_ACTION.default.value,
     performance_model: str = "analytic",
     num_hidden_layers: Optional[int] = None,
     ttft_sla_ms: Optional[float] = None,
     itl_sla_ms: Optional[float] = None,
     command: str = "",
     metrics: Sequence[str] = ("ttft", "itl"),
+    context_length: Optional[int] = None,
 ) -> StrategyLatencyReport:
     """Collect model-side TTFT and one-step ITL for explicitly supplied strategies."""
     batches = [int(value) for value in batch_sizes]
@@ -334,6 +370,7 @@ def run_strategy_comparison(
                         model_id=model_id,
                         device=device,
                         input_length=input_length,
+                        context_length=context_length,
                         batches_per_rank=per_rank,
                         strategy=strategy,
                         phase=phase,
@@ -383,4 +420,6 @@ def run_strategy_comparison(
         itl_sla_ms=itl_sla_ms,
         command=command,
         metrics=requested_metrics,
+        num_hidden_layers=num_hidden_layers,
+        context_length=context_length,
     )

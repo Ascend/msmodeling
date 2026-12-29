@@ -17,19 +17,25 @@
 import json
 import logging
 import sys
-from dataclasses import replace
+from collections import Counter
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
 
 from cli.logo import print_logo
 from cli.registry.argparse_adapter import build_argparser, parse_module_args
 from cli.registry.datatypes import Param, ValidatorRef
 from cli.registry.modules import get_spec
 from cli.registry.modules.text_generate import EXPORT_OP_EFFICIENCY, OP_EFFICIENCY_MATCH, OP_EFFICIENCY_PROFILE
+from cli.registry.modules.text_generate import STRATEGY_SPEC, separate_batch_model
 from cli.registry.validators import pp_layer_partitions
 from cli.spec_cli import configure_std_logging
 from tensor_cast import config, device_profiles  # noqa: F401
 from tensor_cast.core.compilation_config import apply_compilation_config
 
 from ..utils import (
+    write_html,
+    auto_html_path,
     LOG_FORMAT,
     argv_has_option,
     draft_method,
@@ -72,10 +78,10 @@ def arg_parse(argv=None):
     """
     parser = build_argparser(_CLI_SPEC)
     raw_argv = list(argv) if argv is not None else None
-    args = parse_module_args(_CLI_SPEC, parser, argv)
+    effective_argv = raw_argv if raw_argv is not None else sys.argv[1:]
+    args = parse_module_args(_CLI_SPEC, parser, separate_batch_model(effective_argv))
     if args.pp_layer_partitions is not None:
         args.pp_layer_partition = tuple(json.loads(args.pp_layer_partitions))
-    effective_argv = raw_argv if raw_argv is not None else sys.argv[1:]
     args.num_speculative_tokens_explicit = argv_has_option(effective_argv, "--num-speculative-tokens")
     resolve_draft_block_and_acceptance(args, argv=raw_argv)
     # Bridge --speculative-method mtp --num-speculative-tokens N onto the
@@ -108,43 +114,45 @@ def arg_parse(argv=None):
             result = validate_plugin(plugin_path)
             if not result:
                 parser.error(f"--fusion-plugin {plugin_path}: validation failed at {result.layer}: {result.detail}")
+    raw = args.num_queries
+    args.num_query_sweep = raw if isinstance(raw, list) else [raw]
+    args.num_queries = args.num_query_sweep[0]
     return args
 
 
-def _scoped_output_path(path: str | None, batch_size: int, multiple: bool) -> str | None:
+def _scoped_output_path(path: str | None, batch_size: int, multiple: bool, occurrence: int = 1) -> str | None:
     """Keep one output path for a single run, and split files when several batches run."""
     if not path or not multiple:
         return path
-    from pathlib import Path
 
     file = Path(path)
-    return str(file.with_name(f"{file.stem}.batch{batch_size}{file.suffix}"))
+    suffix = f"-{occurrence}" if occurrence > 1 else ""
+    return str(file.with_name(f"{file.stem}.batch{batch_size}{suffix}{file.suffix}"))
 
 
-def _html_server(directory, host: str, port: int):
-    """Serve one report directory. The caller decides how long it stays up."""
-    from functools import partial
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+def _export_empirical_metrics(model_runner, path: str | None) -> None:
+    """Write the existing profiling metrics JSON. An empty path exports nothing."""
+    if not path:
+        return
 
-    handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
-    try:
-        return ThreadingHTTPServer((host, int(port)), handler)
-    except OSError as exc:
-        raise SystemExit(f"Cannot listen on {host}:{port}: {exc}") from exc
+    from tensor_cast.performance_model.empirical import EmpiricalPerformanceModel
+    from tensor_cast.performance_model.metrics_collector import MetricsCollector
+
+    for pm in model_runner.perf_models:
+        if isinstance(pm, EmpiricalPerformanceModel):
+            collector = MetricsCollector()
+            collector.collect_from_records(pm.op_records)
+            collector.export_hit_miss_report(output_path=Path(path))
+            return
 
 
-def _serve_html_directory(directory, host: str, port: int, filename: str) -> None:
-    """Serve ``directory`` until interrupted. The report URL uses ``filename``."""
-    httpd = _html_server(directory, host, port)
-    _bound_host, bound_port = httpd.server_address[:2]
-    shown_host = host if host != "0.0.0.0" else "localhost"
-    print(f"Serving {directory} at http://{shown_host}:{bound_port}/{filename}")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("Stopped HTML server")
-    finally:
-        httpd.server_close()
+def _clear_empirical_metrics(model_runner) -> None:
+    """Start each profiling batch with an independent empirical record set."""
+    from tensor_cast.performance_model.empirical import EmpiricalPerformanceModel
+
+    for performance_model in model_runner.perf_models:
+        if isinstance(performance_model, EmpiricalPerformanceModel):
+            performance_model.op_records.clear()
 
 
 def align_decode_query_length(args, logger=None) -> None:
@@ -175,7 +183,7 @@ def align_decode_query_length(args, logger=None) -> None:
     args.query_length = decode_query_len
 
 
-def _run_with_op_efficiency(model_runner, generate_inputs_func, *, profile_path, export_path):
+def _run_with_op_efficiency(model_runner, generate_inputs_func, *, profile_path, export_path, runtime_observer=None):
     from tensor_cast.performance_model.op_efficiency import OpEfficiencySummary
     from tensor_cast.performance_model.op_efficiency_workbook import OpEfficiencyReport
 
@@ -189,6 +197,8 @@ def _run_with_op_efficiency(model_runner, generate_inputs_func, *, profile_path,
             report.observe(runtime)
         if summary is not None:
             summary.observe(runtime)
+        if runtime_observer is not None:
+            runtime_observer(runtime)
 
     metrics = model_runner.run_inference(generate_inputs_func=generate_inputs_func, runtime_observer=observe)
     metrics.print_info()
@@ -201,6 +211,50 @@ def _run_with_op_efficiency(model_runner, generate_inputs_func, *, profile_path,
         except ValueError as exc:
             sys.exit(str(exc))
         logging.getLogger(__name__).info("Exported operator efficiency workbook to %s", export_path)
+    return metrics
+
+
+@dataclass
+class _BatchOutputs:
+    """Manage the runner's per-batch outputs while keeping its original trace path."""
+
+    runner: Any
+    user_input: Any
+    multiple: bool
+    empirical_path: str | None
+    profile_path: str | None
+    workbook_path: str | None
+
+    def __enter__(self):
+        self.occurrences = Counter()
+        self.original_trace = getattr(self.user_input, "chrome_trace", None)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.user_input.chrome_trace = self.original_trace
+
+    def _path(self, path: str | None, batch_size: int) -> str | None:
+        return _scoped_output_path(path, batch_size, self.multiple, self.occurrences[batch_size])
+
+    def before_batch(self, batch_size: int) -> None:
+        self.occurrences[batch_size] += 1
+        self.user_input.chrome_trace = self._path(self.original_trace, batch_size)
+        _clear_empirical_metrics(self.runner)
+
+    def after_batch(self, batch_size: int, _metrics) -> None:
+        path = self._path(self.empirical_path, batch_size)
+        _export_empirical_metrics(self.runner, path)
+
+    def run_workbook_batch(self, batch_size: int, observe):
+        from tensor_cast.core.input_generator import generate_inputs
+
+        return _run_with_op_efficiency(
+            self.runner,
+            generate_inputs,
+            profile_path=self.profile_path,
+            export_path=self._path(self.workbook_path, batch_size),
+            runtime_observer=observe,
+        )
 
 
 def format_text_generate_command(arguments: list[str]) -> str:
@@ -227,6 +281,17 @@ def format_text_generate_command(arguments: list[str]) -> str:
     return "\n".join(lines)
 
 
+def _run_strategy_cli(raw_argv):
+    from cli.inference.reports.comparison import run_strategy_report
+
+    parser = build_argparser(STRATEGY_SPEC)
+    parser.allow_abbrev = False
+    if sum(arg.split("=", 1)[0] == "--device" for arg in raw_argv) > 1:
+        parser.error("Pass --device once; use throughput-optimizer for multiple devices")
+    args = parse_module_args(STRATEGY_SPEC, parser, separate_batch_model(raw_argv))
+    return run_strategy_report(args, format_text_generate_command(raw_argv), parser, html_only=True)
+
+
 def main():
     """
     Main function to parse arguments and run the inference simulation.
@@ -235,6 +300,10 @@ def main():
     (cli/registry/modules/text_generate.py) via build_argparser(); this
     module only holds the post-parse business logic.
     """
+    raw_argv = sys.argv[1:]
+    if argv_has_option(raw_argv, "--strategy"):
+        return _run_strategy_cli(raw_argv)
+
     args = arg_parse()
     print_logo()
     configure_std_logging(args, log_format=LOG_FORMAT)
@@ -305,6 +374,39 @@ def main():
         )
     logger.info("ModelRunner initialization completed: %s", model_runner)
 
+    html_file = getattr(args, "html_file", None)
+    auto_html = html_file is None and "--html-file" in raw_argv
+    if auto_html:
+        html_file = auto_html_path(args, "batch-latency")
+    if html_file:
+        from cli.inference.reports.latency import render_html
+        from cli.inference.reports.sweep import sweep_loaded_runner
+
+        sweep = args.num_query_sweep
+        with _BatchOutputs(
+            runner=model_runner,
+            user_input=user_input,
+            multiple=len(sweep) > 1,
+            empirical_path=args.export_empirical_metrics_file,
+            profile_path=args.op_efficiency_profile,
+            workbook_path=args.export_op_efficiency,
+        ) as outputs:
+            report = sweep_loaded_runner(
+                model_runner,
+                user_input,
+                sweep,
+                show_metrics=not workbook_enabled,
+                run_batch=outputs.run_workbook_batch if workbook_enabled else None,
+                before_batch=outputs.before_batch,
+                after_batch=outputs.after_batch,
+            )
+        report.command = format_text_generate_command(raw_argv)
+        try:
+            write_html(html_file, render_html(report, download_name=Path(html_file).name), auto=auto_html)
+        except (OSError, ValueError) as exc:
+            build_argparser(_CLI_SPEC).error(str(exc))
+        return 0
+
     logger.info("Running inference...")
     if workbook_enabled:
         _run_with_op_efficiency(
@@ -316,21 +418,7 @@ def main():
     else:
         model_runner.run_inference(generate_inputs_func=generate_inputs).print_info()
 
-    # Export metrics JSON for offline M6 computation
-    if args.export_empirical_metrics_file:
-        from pathlib import Path
-
-        from tensor_cast.performance_model.empirical import EmpiricalPerformanceModel
-        from tensor_cast.performance_model.metrics_collector import MetricsCollector
-
-        for pm in model_runner.perf_models:
-            if isinstance(pm, EmpiricalPerformanceModel):
-                collector = MetricsCollector()
-                collector.collect_from_records(pm.op_records)
-                collector.export_hit_miss_report(
-                    output_path=Path(args.export_empirical_metrics_file),
-                )
-                break
+    _export_empirical_metrics(model_runner, args.export_empirical_metrics_file)
 
 
 if __name__ == "__main__":

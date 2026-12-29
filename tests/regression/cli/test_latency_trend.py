@@ -360,8 +360,6 @@ def test_text_generate_command_groups_each_flag() -> None:
             "--dump-op-bound-results",
             "--html-file",
             "latency-trend.html",
-            "--html-port",
-            "8771",
         ]
     )
 
@@ -373,8 +371,7 @@ def test_text_generate_command_groups_each_flag() -> None:
         "  --decode \\",
         "  --device TEST_DEVICE \\",
         "  --dump-op-bound-results \\",
-        "  --html-file latency-trend.html \\",
-        "  --html-port 8771",
+        "  --html-file latency-trend.html",
     ]
 
 
@@ -386,28 +383,6 @@ def test_output_paths_stay_unchanged_for_one_batch() -> None:
     assert _scoped_output_path("", 4, True) == ""
     assert _scoped_output_path("trace.json", 4, True) == "trace.batch4.json"
     assert _scoped_output_path("dir/metrics.json", 32, True) == "dir/metrics.batch32.json"
-
-
-def test_html_server_binds_localhost_and_serves_the_file(tmp_path) -> None:
-    import threading
-    import urllib.request
-
-    from cli.inference.text_generate import _html_server
-
-    page = tmp_path / "report.html"
-    page.write_text("latency-report", encoding="utf-8")
-    httpd = _html_server(tmp_path, "127.0.0.1", 0)
-    host, port = httpd.server_address[:2]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        assert host == "127.0.0.1"
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/report.html", timeout=5) as response:
-            assert response.read() == b"latency-report"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
 
 
 def test_aggregate_runtime_shapes_and_components():
@@ -435,24 +410,6 @@ def test_aggregate_runtime_shapes_and_components():
     assert first.share == BoundShare.from_mapping({MEMORY_BOUND: 0.004})
     assert second.input_shapes == "2x[tokens, 4]"
     assert second.calls == 1
-
-
-def test_preview_reports_bound_port_and_closes_on_interrupt(monkeypatch, tmp_path, capsys):
-    from unittest.mock import Mock
-
-    from cli.inference import text_generate
-
-    server = Mock(server_address=("0.0.0.0", 8123))
-    server.serve_forever.side_effect = KeyboardInterrupt
-    factory = Mock(return_value=server)
-    monkeypatch.setattr(text_generate, "_html_server", factory)
-    text_generate._serve_html_directory(tmp_path, "0.0.0.0", 0, "report.html")
-    factory.assert_called_once_with(tmp_path, "0.0.0.0", 0)
-    server.serve_forever.assert_called_once_with()
-    server.server_close.assert_called_once_with()
-    output = capsys.readouterr().out
-    assert "http://localhost:8123/report.html" in output
-    assert "Stopped HTML server" in output
 
 
 def test_network_summary_skips_oom_without_dropping_samples():

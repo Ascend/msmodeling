@@ -430,6 +430,8 @@ def _metavar_for(action: argparse.Action) -> str:
         base = METAVAR_NAME
     if "[" in base:
         return base
+    if action.option_strings and action.nargs == argparse.OPTIONAL:
+        return f"[{base}]"
     if action.nargs in ("+", argparse.ONE_OR_MORE):
         return f"{base} [{base} ...]"
     if action.nargs in ("*", argparse.ZERO_OR_MORE):

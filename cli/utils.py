@@ -19,6 +19,9 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime
+from itertools import count
+from pathlib import Path
 from typing import Any, Optional
 
 from cli.spec_cli import (
@@ -338,6 +341,40 @@ def require_model_id(parser: argparse.ArgumentParser, args: argparse.Namespace) 
     args.model_id = model_id
     if hasattr(args, "model_id_positional"):
         delattr(args, "model_id_positional")
+
+
+def auto_html_path(args: argparse.Namespace, kind: str) -> str:
+    """Name a report from the model basename and the selected phase."""
+    model = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(args.model_id).name).strip("._-")[:100] or "model"
+    phase = "" if kind == "device-throughput" else ("decode-" if args.decode else "prefill-")
+    base = Path.cwd() / f"{model}-{phase}{kind}-{datetime.now():%Y%m%d-%H%M%S}"
+    for index in count():
+        path = Path(f"{base}-{index}.html" if index else f"{base}.html")
+        if not path.exists():
+            return str(path)
+
+
+def write_html(output: str, html: str, *, auto: bool = False) -> None:
+    """Write one offline report and keep stdout available for simulation results."""
+    path = Path(output)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for index in count(1):
+        try:
+            stream = path.open("x" if auto else "w", encoding="utf-8")
+            break
+        except FileExistsError:
+            path = path.with_name(f"{Path(output).stem}-{index}.html")
+    with stream:
+        stream.write(html)
+    logger = logging.getLogger(__name__)
+    message = f"HTML report saved to {path.absolute()}"
+    logger.info(message)
+    if (
+        auto
+        and not logger.isEnabledFor(logging.INFO)
+        and not argv_has_option(sys.argv[1:], "--log-level", "--log_level", "-q", "--quiet")
+    ):
+        print(message, file=sys.stderr)
 
 
 def argv_has_option(argv, *option_names: str) -> bool:

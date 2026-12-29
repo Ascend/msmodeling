@@ -85,6 +85,22 @@ class TestParseIntList:
             _parse_int_list("1, abc 3")
 
 
+def test_execute_with_comma_separated_batches_returns_one_integer_batch_per_case():
+    params = {
+        "model-id": "tests/assets/model_config/qwen3_dense_0_6b",
+        "device": "TEST_DEVICE",
+        "num-queries": "1,4,8",
+        "query-length": 8,
+        "tp-size": 1,
+        "num-hidden-layers-override": 1,
+        "quantize-linear-action": "DISABLED",
+        "quantize-attention-action": "DISABLED",
+    }
+    records, _ = execute(params)
+    actual = [row["config"]["num_queries"] for row in records]
+    assert actual == [1, 4, 8], f"expected batches [1, 4, 8], got {actual!r}"
+
+
 class TestExpandCases:
     """Tests for expand_cases (shared via _multicase)."""
 

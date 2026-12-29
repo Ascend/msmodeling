@@ -81,6 +81,13 @@ OPTION_SOURCE_REGISTRY = {
 # ── Validator UI mappings ─────────────────────────────────────────
 
 VALIDATOR_UI = {
+    "textGenerateBatchReport": {
+        "fields": ["num-queries", "html-file"],
+        "message": I18nText(
+            "扫描多个批次时，请提供以 .html 结尾的报告路径",
+            "Provide an .html report path for multiple batch sizes",
+        ),
+    },
     "linearQuantMma": {
         "fields": ["device", "quantize-linear-action", "quantize-non-expert-linear-action"],
         "message": I18nText(
@@ -495,6 +502,7 @@ UI: dict[str, UIFieldProps] = {
         group={"zh": "调试", "en": "Debug"},
         control="switch",
     ),
+    "html-file": UIFieldProps(hidden=True),
     "dump-op-bound-results": UIFieldProps(
         label=I18nText("显示算子瓶颈分析", "Show Operator Bound Analysis"),
         tooltip=I18nText(

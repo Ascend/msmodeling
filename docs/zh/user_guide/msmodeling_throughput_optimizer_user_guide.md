@@ -755,7 +755,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
 
 #### 多设备 HTML 散点图
 
-在同一条命令的 `--device` 后列出设备型号，用 `--html-file` 指定输出文件。优化器会生成可离线打开的 HTML 和同名 JSON。设备用颜色区分，并行策略用点的形状区分。可切换横轴、筛选系列、点击散点或表格行查看读数。默认按当前横轴从小到大连接同一设备、同一并行策略的有效点。取消勾选“显示连线”即可只看散点。
+在仓库根目录运行下例，在相同卡数和时延上限下搜索两种设备的并行配置。用 `--html-file` 自定义报告路径，打开 `multi-device.html` 即可离线比较，无需同名 JSON。`--html-file [FILE]` 中的 FILE 可填相对或绝对路径。只写 `--html-file` 时，当前目录会生成 `模型-device-throughput-时间戳.html`，默认在终端显示完整路径。时间戳格式为 `YYYYMMDD-HHMMSS`，自动命名遇到已有文件时追加 `-1`、`-2` 等序号。
 
 ```bash
 msmodeling inference throughput-optimizer tests/assets/model_config/qwen3_dense_0_6b \
@@ -773,7 +773,11 @@ msmodeling inference throughput-optimizer tests/assets/model_config/qwen3_dense_
   --html-file multi-device.html
 ```
 
-散点图复用优化器返回的采样结果，排除显存不足的点。优化器可能跳过或提前停止部分候选，未返回的并发不补点。Prefill 使用输入吞吐与 TTFT，Decode 使用输出吞吐与 TPOT。`--target-qps` 容量规划模式不生成散点图。
+- **读图**。Prefill 对比首 Token 时延（TTFT）和输入吞吐，Decode 对比每 Token 时延（TPOT）和输出吞吐。颜色区分设备，点形区分策略。点击点或表格行查看读数。
+- **连线**。同一设备和策略的有效点按当前横轴从小到大连接。取消“显示连线”即可只看散点。
+- **缺少采样点**。图中只显示优化器实际返回且显存充足的点。搜索可能跳过候选或提前结束。`--target-qps` 容量规划模式不能与 `--html-file` 同用。
+
+多设备对比使用上述优化器命令。单一设备上的指定策略对比见[多策略报告](msmodeling_tensor_cast_user_guide.md#对比指定的并行策略)。
 
 #### 终端扫描曲线（单设备）
 

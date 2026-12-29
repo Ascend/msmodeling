@@ -26,15 +26,36 @@ from cli.registry.datatypes import ModuleSpec, Param, ValidatorRef
 
 # ── text_generate-specific parameters ─────────────────────────────
 
+
 # LLM Options (6 params)
+def separate_batch_model(argv: list[str]) -> list[str]:
+    """Keep a trailing positional MODEL out of the variable-length integer argument."""
+    if "--num-queries" not in argv or not argv[0].startswith("-"):
+        return argv
+    if any(token.split("=", 1)[0] in {"--model-id", "--model_id", "--model-path"} for token in argv):
+        return argv
+    start = argv.index("--num-queries") + 1
+    end = start
+    while end < len(argv) and not argv[end].startswith("-"):
+        end += 1
+    if end - start >= 2:
+        try:
+            int(argv[end - 1])
+        except ValueError:
+            # A second positional model or malformed earlier batch still fails normal validation.
+            return [argv[end - 1], *argv[: end - 1], *argv[end:]]
+    return argv
+
+
 NUM_QUERIES = Param(
     name="num-queries",
     data_type="integer",
+    nargs="+",
     required=True,
     min=1,
     group="Request",
     cli_metavar="<N>",
-    cli_help="Number of parallel inference queries to execute in a single batch.",
+    cli_help="Parallel queries per run. Multiple batch sizes (e.g. 1 2 4 8) require --html-file.",
 )
 
 QUERY_LENGTH = Param(
@@ -167,6 +188,20 @@ DUMP_OP_BOUND_RESULTS = Param(
     cli_action="store_true",
     group="Debug",
     cli_help="Dump per-operator memory/communication/MMA/GP bound ratios. [default: off]",
+)
+
+HTML_FILE = Param(
+    name="html-file",
+    nargs="?",
+    data_type="string",
+    default=None,
+    group="Debug",
+    cli_metavar="FILE",
+    cli_help=(
+        "Write network and operator latency by batch. Required for multiple batches. With --strategy, compare fixed strategies instead. "
+        "Use --html-file alone to save MODEL-PHASE-batch-latency-YYYYMMDD-HHMMSS.html "
+        "in the current directory and show its path, or provide a relative or absolute .html path."
+    ),
 )
 
 NUM_HIDDEN_LAYERS_OVERRIDE = Param(
@@ -460,9 +495,20 @@ SPEC = ModuleSpec(
         "# Prefill one query of 128 tokens\n"
         "msmodeling inference text-generate Qwen/Qwen3-32B --num-queries 1 --query-length 128 --device TEST_DEVICE\n"
         "# Decode with tensor parallel\n"
-        "msmodeling inference text-generate Qwen/Qwen3-32B --num-queries 8 --query-length 1 --context-length 4096 --decode --tp-size 8"
+        "msmodeling inference text-generate Qwen/Qwen3-32B --num-queries 8 --query-length 1 "
+        "--context-length 4096 --decode --tp-size 8\n"
+        "# Latency and bound trend across batch sizes\n"
+        "msmodeling inference text-generate Qwen/Qwen3-32B --num-queries 1 2 4 8 "
+        "--query-length 1 --context-length 4096 --decode --device TEST_DEVICE "
+        "--dump-op-bound-results --html-file latency-trend.html\n"
+        "# Compare fixed strategies (default Prefill; use --decode for ITL)\n"
+        "msmodeling inference text-generate Qwen/Qwen3-32B --num-queries 2 4 --query-length 1024 "
+        '--strategy "tp=1;tp=2" --html-file strategies.html'
     ),
-    cli_output_help="Metrics table on stdout. Optional chrome trace via --chrome-trace-file.",
+    cli_output_help=(
+        "Metrics table on stdout. Optional chrome trace via --chrome-trace-file. "
+        "Optional HTML latency trend via --html-file."
+    ),
     log_options=True,
     requires_model_id=True,
     fields=[
@@ -504,6 +550,7 @@ SPEC = ModuleSpec(
         GRAPH_LOG_URL,
         DUMP_INPUT_SHAPES,
         DUMP_OP_BOUND_RESULTS,
+        HTML_FILE,
         S.CHROME_TRACE,
         NUM_HIDDEN_LAYERS_OVERRIDE,
         # Parallelism Options
@@ -546,6 +593,7 @@ SPEC = ModuleSpec(
         EXPORT_EMPIRICAL_METRICS,
     ],
     validators=[
+        ValidatorRef(name="textGenerateBatchReport", fn=V.text_generate_batch_report, wants_provided=True),
         ValidatorRef(name="linearQuantMma", fn=V.linear_quant_mma),
         ValidatorRef(name="prefillDecodeMutex", fn=V.prefill_decode_mutex, wants_provided=True),
         ValidatorRef(name="productEqNumDevices", fn=V.product_eq_num_devices),
@@ -574,5 +622,45 @@ SPEC = ModuleSpec(
             wants_provided=True,
         ),
         ValidatorRef(name="profilingDatabaseRequired", fn=V.validate_profiling_database),
+    ],
+)
+
+
+STRATEGY_SPEC = ModuleSpec(
+    module_id=SPEC.module_id,
+    title="Batch-size latency trends",
+    cli_prog=SPEC.cli_prog,
+    cli_description="Compare batch sizes and explicit parallel strategies in an offline HTML report.",
+    log_options=False,
+    fields=[
+        S.MODEL_ID,
+        NUM_QUERIES.override(required=False, default=(1, 2, 4, 8, 16, 32, 64), cli_help="Global batch sizes."),
+        S.DEVICE,
+        QUERY_LENGTH,
+        CONTEXT_LENGTH,
+        Param(
+            name="strategy",
+            data_type="string",
+            cli_action="append",
+            default=[],
+            cli_metavar="[NAME:]tp-size=N,pp-size=N,dp-size=N,ep-size=N,dcp-size=N",
+            cli_help='Quote semicolon-separated strategies, e.g. "tp=1;tp=2,ep=2", or repeat --strategy. '
+            "Name and device count are inferred when omitted. No search is performed.",
+        ),
+        PREFILL,
+        DECODE,
+        S.QUANTIZE_LINEAR_ACTION.override(cli_dest="quantize_linear"),
+        Param(name="performance-model", data_type="string", default="analytic", choices=["analytic"]),
+        NUM_HIDDEN_LAYERS_OVERRIDE.override(cli_dest="num_hidden_layers"),
+        HTML_FILE.override(
+            default="latency-trend.html",
+            cli_dest="output",
+            cli_help="Use --html-file alone to save MODEL-PHASE-strategy-latency-YYYYMMDD-HHMMSS.html in the current "
+            "directory and show its path, or provide a relative or absolute .html path.",
+        ),
+    ],
+    validators=[
+        ValidatorRef(name="prefillDecodeMutex", fn=V.prefill_decode_mutex, wants_provided=True),
+        ValidatorRef(name="strategyReport", fn=V.strategy_report),
     ],
 )

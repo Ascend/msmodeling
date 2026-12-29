@@ -19,15 +19,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 from pathlib import Path
 
 from cli.inference.reports.output import emit_report
-from cli.inference.reports.strategy import comparison_payload
+from cli.inference.reports.strategy import render_strategy_html
 from cli.inference.reports.sweep import StrategySpec, run_strategy_comparison
-from cli.utils import check_device_targets
-from serving_cast.service.device_comparison import write_comparison
+from cli.utils import auto_html_path, write_html
 
 
 def _strategy_from_mapping(values: dict, *, default_name: str | None = None) -> StrategySpec:
@@ -78,38 +76,13 @@ def _parse_strategy(text: str) -> StrategySpec:
             raise argparse.ArgumentTypeError(f"invalid strategy field {item!r}")
         key, value = item.split("=", 1)
         values[key.strip()] = value.strip()
+    if not values:
+        raise argparse.ArgumentTypeError("empty strategy in --strategy")
     return _strategy_from_mapping(values, default_name=name.strip())
 
 
-def _load_strategy_file(path: str) -> list[StrategySpec]:
-    strategy_path = Path(path)
-    text = strategy_path.read_text(encoding="utf-8")
-    if strategy_path.suffix.lower() == ".json":
-        payload = json.loads(text)
-    else:
-        try:
-            import yaml
-        except ImportError as exc:  # pragma: no cover - depends on optional environment
-            raise argparse.ArgumentTypeError("YAML strategy files require PyYAML; use JSON instead") from exc
-        try:
-            payload = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise argparse.ArgumentTypeError(str(exc)) from exc
-    raw_items = payload.get("strategies") if isinstance(payload, dict) else payload
-    if not isinstance(raw_items, list):
-        raise argparse.ArgumentTypeError("strategy file must contain a 'strategies' list")
-    if not all(isinstance(item, dict) and all(isinstance(k, str) for k in item) for item in raw_items):
-        raise argparse.ArgumentTypeError("each strategy must be an object with string keys")
-    return [_strategy_from_mapping(item) for item in raw_items]
-
-
 def strategies_from_args(args: argparse.Namespace) -> list[StrategySpec]:
-    strategies = [_parse_strategy(text) for text in args.strategy]
-    if args.strategy_file:
-        file_items = _load_strategy_file(args.strategy_file)
-        if not file_items:
-            raise argparse.ArgumentTypeError("strategy file must contain at least one strategy")
-        strategies.extend(file_items)
+    strategies = [_parse_strategy(item.strip()) for text in args.strategy for item in text.split(";")]
     if not strategies:
         raise argparse.ArgumentTypeError("at least one strategy is required")
     names = [item.name for item in strategies]
@@ -118,38 +91,35 @@ def strategies_from_args(args: argparse.Namespace) -> list[StrategySpec]:
     return strategies
 
 
-def run_strategy_report(args: argparse.Namespace, command: str, parser: argparse.ArgumentParser) -> int:
-    """Compare fixed strategies with the existing single- and multi-device reports."""
+def run_strategy_report(
+    args: argparse.Namespace, command: str, parser: argparse.ArgumentParser, *, html_only: bool = False
+) -> int:
+    """Compare fixed strategies on one device profile."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     try:
         strategies = strategies_from_args(args)
-        return _export(args, command, parser, strategies)
+        return _export(args, command, parser, strategies, html_only=html_only)
     except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
         parser.error(str(exc))
 
 
-def _export(args, command, parser, strategies):
-    devices = list(dict.fromkeys(args.device or ["TEST_DEVICE"]))
-    options = dict(
+def _export(args, command, parser, strategies, *, html_only=False):
+    report = run_strategy_comparison(
+        device=args.device,
         model_id=args.model_id,
         batch_sizes=args.num_queries,
-        input_length=args.input_length,
+        input_length=args.query_length,
+        context_length=args.context_length,
         strategies=strategies,
-        quantize_linear=args.quantize_linear,
+        quantize_linear=args.quantize_linear.value,
         performance_model=args.performance_model,
         num_hidden_layers=args.num_hidden_layers,
-        ttft_sla_ms=args.ttft_sla_ms,
-        itl_sla_ms=args.itl_sla_ms,
         command=command,
-        metrics=[part.strip() for part in args.metrics.split(",") if part.strip()],
+        metrics=["itl" if args.decode else "ttft"],
     )
-    if len(devices) > 1:
-        targets = argparse.Namespace(device=devices, num_devices=max(s.num_devices for s in strategies))
-        if check_device_targets(targets, logging.getLogger(__name__)) is None:
-            parser.error("Invalid device selection for the requested strategies")
-        reports = [run_strategy_comparison(device=device, **options) for device in devices]
-        write_comparison(args.output, comparison_payload(reports))
-        return 0
-    report = run_strategy_comparison(device=devices[0], **options)
-    emit_report(report, args.output, parser)
+    if html_only:
+        output = args.output or auto_html_path(args, "strategy-latency")
+        write_html(output, render_strategy_html(report, download_name=Path(output).name), auto=args.output is None)
+    else:
+        emit_report(report, args.output, parser)
     return 0

@@ -70,6 +70,28 @@ python -m cli.inference.text_generate Qwen/Qwen3-32B --num-queries 10 --query-le
 
 For MoE models, you can use `--quantize-non-expert-linear-action` to specify an independent quantization scheme for attention projections, dense MLPs, and shared experts. Routed experts still use `--quantize-linear-action`.
 
+#### Generate an offline HTML report
+
+Run these network and fixed-strategy examples from the repository root. Open the self-contained HTML in a browser. No server or companion JSON is needed. For hardware comparisons, see [multi-device throughput](msmodeling_throughput_optimizer_user_guide.md#multi-device-html-scatter-plots).
+
+```bash
+msmodeling inference text-generate tests/assets/model_config/qwen3_dense_0_6b --num-queries 1 2 4 8 --query-length 1 --context-length 4096 --decode --device TEST_DEVICE --dump-op-bound-results --html-file decode.html
+msmodeling inference text-generate tests/assets/model_config/qwen3_dense_0_6b --num-queries 1 2 4 8 --query-length 1024 --strategy "tp=1;tp=2" --device TEST_DEVICE --html-file strategies.html
+```
+
+- `--html-file [FILE]` accepts relative and absolute paths. Pass the flag alone to create `<model>-<phase>-batch-latency-<timestamp>.html` in the current directory. Strategy reports use `strategy-latency`. Timestamps use `YYYYMMDD-HHMMSS`. Concurrent exports add suffixes such as `-1` and `-2` on collision. The full path is printed by default. An explicit path overwrites the named file.
+- `--num-queries 1 2 4 8` simulates four separate batches of 1, 2, 4, and 8 concurrent requests. Multiple values require `--html-file`. It is optional for a single network batch. Strategy mode writes `latency-trend.html` when the entire option is omitted.
+- Within one sweep, repeated batches receive numbered trace, operator workbook, and profiling output files, such as `ops.batch1.xlsx` and `ops.batch1-2.xlsx`. Both network and fixed-strategy reports default to `--quantize-linear-action W8A8_DYNAMIC`.
+- Select a network latency point for bottlenecks and remaining memory. Disable the best-only filter for all valid points. Operator groups show mean time per call and total calls across pipeline stages for each input shape.
+
+##### Compare fixed parallel strategies
+
+- Quote the list, using semicolons between strategies and commas between fields, as in `--strategy "tp=1;tp=2,ep=2"`. You can also repeat `--strategy` or mix both forms. Empty entries, duplicate names and invalid parallel sizes fail before simulation. The device count is TP × PP × DP. EP must divide the number of devices per pipeline stage (device count ÷ PP). For example, TP4, PP4 and DP1 allow EP4 but exclude EP16. A global batch not divisible by DP affects only that point. Decode context parallelism (DCP) reuses TP devices. Its size must divide the TP size. The default of 1 disables DCP.
+- Choose one device profile and one phase. The example defaults to Prefill (TTFT), equivalent to specifying `--prefill`. For ITL, replace the length option with `--decode --query-length 1 --context-length 1024` and save to `decode-strategies.html`. Both phases accept the required new token count (`--query-length`) and prior context (`--context-length`, default 0). The phase flags are mutually exclusive. MTP aligns the Decode query length to the draft token count plus one.
+- Select a strategy to filter the chart and table. Enter an optional SLA in ms for TTFT or ms/token for ITL. Clear the field or reload to reset the highlight without affecting simulation.
+- Decode output tokens per second per device equal `1000 × global batch / ITL_ms / device count`. Strategy ITL accounts for MTP acceptance. For multi-token steps without an accepted-token estimate, network reports show step rate only.
+- Prefill input tokens per second per device equal `global batch × input length / execution seconds / device count`. Strategy reports use model-side TTFT. Estimates exclude service queuing. For tokens per dollar, enter the hourly cost in USD per device.
+
 #### Configure per-weight quantization with JSON
 
 Save the Linear weights you want to override in `quant.json`. Use exact weight names ending in `.weight` and uppercase quantization names. Use `FLOAT` to keep a weight at its floating-point precision. Unlisted weights use the CLI defaults. Here is an example for DeepSeek:
@@ -321,7 +343,7 @@ Its general usage is as follows:
 usage: text_generate.py [-h]
                         [--device <NAME>]
                         [--num-devices NUM_DEVICES] [--reserved-memory-gb RESERVED_MEMORY_GB]
-                        [--log-level {debug,info,warning,error,critical}] --num-queries NUM_QUERIES
+                        [--log-level {debug,info,warning,error,critical}] --num-queries NUM_QUERIES [NUM_QUERIES ...]
                         --query-length QUERY_LENGTH [--context-length CONTEXT_LENGTH] [--prefill] [--decode]
                         [--prefix-cache-hit-rate PREFIX_CACHE_HIT_RATE] [--num-mtp-tokens NUM_MTP_TOKENS]
                         [--no-repetition] [--compile] [--compile-allow-graph-break]
@@ -337,6 +359,7 @@ usage: text_generate.py [-h]
                         [--quantize-config PATH]
                         [--quantize-attention-action {DISABLED,INT8,FP8,HIF8,MXFP8,MXFP4}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
+                        [--html-file FILE]
                         [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
                         [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--op-efficiency-match {invocation,operator}] [--tp-size TP_SIZE]
                         [--dp-size DP_SIZE] [--ep-size EP_SIZE] [--o-proj-tp-size O_PROJ_TP_SIZE]
@@ -366,7 +389,7 @@ The main parameters are as follows:
 | --num-devices                        | General Options | Optional | Specifies the number of devices participating in the simulation.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
 | --reserved-memory-gb                 | General Options | Optional | Specifies the amount of device memory reserved for the system on each device, in GB.<br>1. Type: Float.<br>2. Value range: non-negative number. Set to 0 to reserve no system memory.<br>3. Default: 0.0. |
 | --log-level                          | General Options | Optional | Specifies the log level.<br>1. Type: Str.<br>2. Reference values: `debug`, `info`, `warning`, `error`, `critical`.<br>3. Default: `error`. |
-| --num-queries                        | LLM Options | Required | Number of queries in this simulation.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none. |
+| --num-queries                        | LLM Options | Required | One or more positive batch sizes. Passing multiple values requires `--html-file`. |
 | --query-length                       | LLM Options | Required | New input token length of each query.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none. |
 | --context-length                     | LLM Options | Optional | Existing context token length of each query.<br>1. Type: Int.<br>2. Value range: non-negative integer.<br>3. Default: 0. |
 | --decode                             | LLM Options | Optional | Enables autoregressive decode mode. When not set, the simulation runs in prefill mode.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`.<br>4. Mutually exclusive with `--prefill`. |
@@ -394,6 +417,7 @@ The main parameters are as follows:
 | --graph-log-path                     | Debugging Options | Optional | Specifies the output **directory** for the compilation graph log. Use it only when debugging the compile path. Each pass writes multiple dump files to this directory.<br>1. Type: Str.<br>2. Value range: directory path.<br>3. Default: `None`. |
 | --dump-input-shapes                  | Debugging Options | Optional | Outputs the input shape information to help troubleshoot the model input configuration.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`. |
 | --dump-op-bound-results              | Debugging Options | Optional | Outputs the operator-level memory, communication, MMA, and GP bound ratios in the result table.<br>1. Type: Bool.<br>2. Value range: on/off flag.<br>3. Default: `False`. |
+| --html-file              | Debugging Options | Optional | Write an offline HTML report. |
 | --chrome-trace-file                  | Debugging Options | Optional | Specifies the Chrome trace output path for exporting the performance timeline.<br>1. Type: Str.<br>2. Value range: file path.<br>3. Default: `None`. |
 | --num-hidden-layers-override         | Debugging Options | Optional | Overrides the number of hidden layers in the model. For debugging only.<br>1. Type: Int.<br>2. Value range: non-negative integer.<br>3. Default: 0. |
 | --op-efficiency-profile              | Debugging Options | Optional | Imports an existing `.xlsx` workbook and recomputes performance using its compute, HBM, and communication efficiency overrides. Uses `analytic` by default when you omit `--performance-model`. No workbook is imported by default. |

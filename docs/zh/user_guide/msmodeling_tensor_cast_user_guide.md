@@ -70,6 +70,28 @@ python -m cli.inference.text_generate Qwen/Qwen3-32B --num-queries 10 --query-le
 
 MoE 模型可使用 `--quantize-non-expert-linear-action` 为 attention 投影、dense MLP 和 shared experts 指定独立量化方式；routing experts 仍使用 `--quantize-linear-action`。
 
+#### 生成离线 HTML 报告
+
+从仓库根目录运行下列示例，分别生成整网时延和固定策略报告。报告内嵌数据，可直接用浏览器打开，不启动服务或另存同名 JSON。跨设备搜索参见[多设备吞吐对比](msmodeling_throughput_optimizer_user_guide.md#多设备-html-散点图)。
+
+```bash
+msmodeling inference text-generate tests/assets/model_config/qwen3_dense_0_6b --num-queries 1 2 4 8 --query-length 1 --context-length 4096 --decode --device TEST_DEVICE --dump-op-bound-results --html-file decode.html
+msmodeling inference text-generate tests/assets/model_config/qwen3_dense_0_6b --num-queries 1 2 4 8 --query-length 1024 --strategy "tp=1;tp=2" --device TEST_DEVICE --html-file strategies.html
+```
+
+- `--html-file [FILE]` 支持相对或绝对路径。仅传选项时在当前目录生成 `模型-阶段-batch-latency-时间戳.html`（策略报告使用 `strategy-latency`），时间戳格式为 `YYYYMMDD-HHMMSS`。并发重名时自动追加 `-1`、`-2` 等序号，默认打印完整路径。显式指定的同名文件会被覆盖。
+- `--num-queries 1 2 4 8` 表示分别模拟 1、2、4、8 个并发请求。传入多个值时必须指定 `--html-file`。普通单批次可省略该选项。多策略模式省略整个选项时写入 `latency-trend.html`。
+- 同一轮扫描中，重复批次的 Trace、算子效率工作簿和实测指标按出现次数编号，例如 `ops.batch1.xlsx`、`ops.batch1-2.xlsx`。普通报告和固定策略报告的 `--quantize-linear-action` 均默认为 `W8A8_DYNAMIC`。
+- 点击整网时延图查看瓶颈与剩余显存。取消“只看最优点”可显示全部有效点。关键算子按输入形状分组，跨流水级汇总调用次数并展示单次平均耗时。
+
+##### 对比指定的并行策略
+
+- 用英文分号分隔策略，逗号分隔同一策略的参数。请用引号包住整组策略，如 `--strategy "tp=1;tp=2,ep=2"`。也可以重复传入 `--strategy`，两种写法可混用。空策略、重名或非法并行配置会在仿真前报错。总卡数为 TP × PP × DP，EP 必须整除每个流水级的卡数（总卡数 ÷ PP）。例如 TP4、PP4、DP1 可用 EP4，不能用 EP16。全局批次不能被 DP 整除时，仅标记该采样点。策略中的 DCP 表示解码上下文并行，默认值 1 表示关闭。DCP 复用 TP 设备，其值必须能整除 TP。
+- 每次选择一种设备型号和一个阶段。上例默认跑 Prefill，展示首 Token 时延（TTFT）。显式传 `--prefill` 效果相同。改为 `--decode --query-length 1 --context-length 1024` 可查看生成间隔（ITL），请另存为 `decode-strategies.html`。 `--query-length` 必填，表示本次新增 Token 数。`--context-length` 表示已有上下文，默认 0。两阶段均可同时指定这两个长度。`--prefill` 与 `--decode` 互斥。MTP 解码按推测 Token 数加 1 对齐单步长度。
+- 点击策略筛选图表与明细。SLA 输入框用于标记超时区域，TTFT 用 ms，ITL 用 ms/token。清空或刷新可取消标注，不影响仿真。
+- Decode 单卡输出吞吐为 `1000 × 全局批次 ÷ ITL（ms）÷ 卡数`。策略报告的 ITL 已考虑 MTP 平均产出。整网报告在多 Token 步缺少平均产出时只展示步速。
+- Prefill 单卡输入吞吐为 `全局批次 × 输入长度 ÷ 执行秒数 ÷ 卡数`，策略报告使用模型侧 TTFT。吞吐估算不含服务排队开销。选择每美元 Token 数时，在页面输入每卡每小时的美元成本。
+
 #### 使用 JSON 配置逐权重量化
 
 将要单独配置的线性层权重写入 `quant.json`。键使用以 `.weight` 结尾的完整权重名，值使用大写量化名称。`FLOAT` 表示保留浮点精度，未列出的权重沿用命令行默认配置。以下是 DeepSeek 示例：
@@ -317,7 +339,7 @@ python -m cli.inference.image_generate black-forest-labs/FLUX.1-dev \
 usage: text_generate.py [-h]
                         [--device <NAME>]
                         [--num-devices NUM_DEVICES] [--reserved-memory-gb RESERVED_MEMORY_GB]
-                        [--log-level {debug,info,warning,error,critical}] --num-queries NUM_QUERIES
+                        [--log-level {debug,info,warning,error,critical}] --num-queries NUM_QUERIES [NUM_QUERIES ...]
                         --query-length QUERY_LENGTH [--context-length CONTEXT_LENGTH] [--prefill] [--decode]
                         [--prefix-cache-hit-rate PREFIX_CACHE_HIT_RATE] [--num-mtp-tokens NUM_MTP_TOKENS]
                         [--no-repetition] [--compile] [--compile-allow-graph-break]
@@ -333,6 +355,7 @@ usage: text_generate.py [-h]
                         [--quantize-config PATH]
                         [--quantize-attention-action {DISABLED,INT8,FP8,HIF8,MXFP8,MXFP4}] [--graph-log-path GRAPH_LOG_DIR]
                         [--dump-input-shapes] [--dump-op-bound-results] [--chrome-trace-file CHROME_TRACE]
+                        [--html-file FILE]
                         [--num-hidden-layers-override NUM_HIDDEN_LAYERS_OVERRIDE]
                         [--op-efficiency-profile <FILE>] [--export-op-efficiency <FILE>] [--op-efficiency-match {invocation,operator}] [--tp-size TP_SIZE]
                         [--dp-size DP_SIZE] [--ep-size EP_SIZE] [--o-proj-tp-size O_PROJ_TP_SIZE]
@@ -362,7 +385,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | --num-devices | General Options | 可选 | 指定参与仿真的设备数量。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
 | --reserved-memory-gb | General Options | 可选 | 指定每台设备预留给系统使用的显存大小，单位为 GB。<br>1. 类型：Float。<br>2. 取值范围：非负数；设置为 `0` 表示不预留系统显存。<br>3. 默认值：`0.0`。 |
 | --log-level | General Options | 可选 | 指定日志级别。<br>1. 类型：Str。<br>2. 参考值：`debug`、`info`、`warning`、`error`、`critical`。<br>3. 默认值：`error`。 |
-| --num-queries | LLM Options | 必选 | 本次仿真的 query 数量。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。 |
+| --num-queries | LLM Options | 必选 | 批次大小，取正整数。传入多个值时需同时指定 `--html-file`。 |
 | --query-length | LLM Options | 必选 | 每个 query 的新输入 token 长度。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。 |
 | --context-length | LLM Options | 可选 | 每个 query 的已有上下文 token 长度。<br>1. 类型：Int。<br>2. 取值范围：非负整数。<br>3. 默认值：`0`。 |
 | --decode | LLM Options | 可选 | 启用自回归 decode 模式；不设置时按 prefill 模式运行。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 与 `--prefill` 互斥。 |
@@ -388,6 +411,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | --graph-log-path | Debugging Options | 可选 | 指定编译图日志输出**目录**，仅在 compile 路径调试时使用。各 pass 会在该目录下写出多个 dump 文件。<br>1. 类型：Str。<br>2. 取值范围：目录路径。<br>3. 默认值：`None`。 |
 | --dump-input-shapes | Debugging Options | 可选 | 输出输入 shape 信息，便于排查模型输入配置。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
 | --dump-op-bound-results | Debugging Options | 可选 | 在结果表中输出算子级 memory、communication、MMA、GP bound 比例。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。 |
+| --html-file | Debugging Options | 可选 | 生成离线 HTML 报告。 |
 | --chrome-trace-file | Debugging Options | 可选 | 指定 Chrome trace 输出路径，用于导出性能时间线。<br>1. 类型：Str。<br>2. 取值范围：文件路径。<br>3. 默认值：`None`。 |
 | --num-hidden-layers-override | Debugging Options | 可选 | 覆盖模型 hidden layers 数量，仅用于调试。<br>1. 类型：Int。<br>2. 取值范围：非负整数。<br>3. 默认值：`0`。 |
 | --op-efficiency-profile | Debugging Options | 可选 | 导入已有的 `.xlsx` 工作簿，应用其中的计算、HBM 和通信利用率覆盖值后重算。默认不导入。适用于 `analytic`，省略 `--performance-model` 时默认使用 `analytic`。 |

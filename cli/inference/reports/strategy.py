@@ -35,6 +35,7 @@ def strategy_payload(report: StrategyLatencyReport) -> dict:
         "model_id": report.model_id,
         "device": report.device,
         "input_length": report.input_length,
+        "context_length": report.context_length,
         "batch_scope": "global",
         "batch_sizes": list(report.batch_sizes),
         "performance_model": report.performance_model,
@@ -196,11 +197,14 @@ def _table(report: StrategyLatencyReport) -> str:
 def _base_text_generate_commands(report: StrategyLatencyReport) -> str:
     commands = []
     for strategy in report.strategies:
-        batches = [str(batch // strategy.dp_size) for batch in report.batch_sizes if batch % strategy.dp_size == 0]
+        batches = [str(batch) for batch in report.batch_sizes if batch % strategy.dp_size == 0]
         if not batches:
             continue
         common = ["msmodeling", "inference", "text-generate", report.model_id, "--num-queries", *batches]
         common.extend(["--device", report.device, "--num-devices", str(strategy.num_devices)])
+        common.extend(["--quantize-linear-action", report.quantize_linear])
+        if report.num_hidden_layers is not None:
+            common.extend(["--num-hidden-layers-override", str(report.num_hidden_layers)])
         for axis in ("tp", "pp", "dp", "ep", "dcp"):
             common.extend([f"--{axis}-size", str(getattr(strategy, f"{axis}_size"))])
         if "ttft" in report.metrics:
@@ -208,6 +212,8 @@ def _base_text_generate_commands(report: StrategyLatencyReport) -> str:
                 *common,
                 "--query-length",
                 str(report.input_length),
+                "--context-length",
+                str(report.context_length or 0),
                 "--prefill",
                 "--html-file",
                 f"{strategy.name.lower()}-prefill.html",
@@ -217,9 +223,9 @@ def _base_text_generate_commands(report: StrategyLatencyReport) -> str:
             args = [
                 *common,
                 "--query-length",
-                "1",
+                str(report.input_length if report.context_length is not None else 1),
                 "--context-length",
-                str(report.input_length),
+                str(report.input_length if report.context_length is None else report.context_length),
                 "--decode",
             ]
             if strategy.num_mtp_tokens:
@@ -231,7 +237,7 @@ def _base_text_generate_commands(report: StrategyLatencyReport) -> str:
     content = "".join(f"<h4>{html.escape(label)}</h4><pre>{html.escape(command)}</pre>" for label, command in commands)
     return (
         "<details class='base-commands'><summary>查看底层 text-generate 等价命令</summary>"
-        "<p>多策略命令只负责组织扫描；每个数据点仍复用 text-generate 仿真链路。DP 时 --num-queries 为每个 DP rank 的 batch。</p>"
+        "<p>多策略命令只负责组织扫描；每个数据点仍复用 text-generate 仿真链路。--num-queries 使用全局 batch，由仿真器按 DP 切分。</p>"
         + content
         + "</details>"
     )
@@ -350,6 +356,7 @@ _CHART_SCRIPT = r"""
  const $=id=>document.getElementById(id);
  const report=JSON.parse($("report-data").textContent), original="<!doctype html>"+document.documentElement.outerHTML;
  const {strategies,batch_sizes:batches,points}=report;
+ const limits={ttft:report.ttft_sla_ms,itl:report.itl_sla_ms},input=$("sla");
  const filters=[...document.querySelectorAll(".strategy-filter")];
  const xSel=$("metric-x"),ySel=$("metric-y"),svg=$("plot"),details=$("matrix").querySelector("details");
  const fmt=(v,d=3)=>v.toLocaleString("en-US",{maximumFractionDigits:d});
@@ -369,6 +376,8 @@ _CHART_SCRIPT = r"""
  function option(el,key,label){el.add(new Option(label,key))}
  function choosePhase(key){
   phase=key;
+  input.value=limits[key]??"";
+  $("sla-unit").textContent=key==="ttft"?"ms":"ms/token";
   const pre=key==="ttft",name=pre?"TTFT (ms)":"ITL (ms/token)",kind=pre?"输入":"输出";
   buttons(".metric-tab").forEach(b=>activate(b,b.dataset.metric===key));
   xSel.replaceChildren();ySel.replaceChildren();
@@ -418,14 +427,16 @@ _CHART_SCRIPT = r"""
   const pre=phase==="ttft",byBatch=xSel.value==="batch",byTime=xSel.value==="time";
   const e2e=xSel.value==="e2e",cost=ySel.value==="cost",lat=ySel.value==="time";
   const length=$("length").valueAsNumber,price=$("price").valueAsNumber;
-  const sla=pre?report.ttft_sla_ms:report.itl_sla_ms;
+  const sla=input.valueAsNumber;
   const boundary=positive(sla)&&(byTime||lat);
   const frontier=!byBatch&&!lat;
   $("best").parentElement.hidden=!frontier;
   $("length").parentElement.hidden=!e2e;
   $("price").parentElement.hidden=!cost;
   $("extent").parentElement.hidden=!boundary;
-  $("limit").textContent=positive(sla)?"SLA ≤ "+fmt(sla)+(pre?" ms":" ms/token"):"";
+  const invalid=input.validity.badInput||input.value!==""&&!positive(sla);
+  input.setAttribute("aria-invalid",invalid);
+  $("limit").textContent=invalid?"请输入正数或留空":"";
   const X=xSel.selectedOptions[0].text,Y=ySel.selectedOptions[0].text;
   const time=pre?"TTFT":"ITL";
   const desc=e2e?"端到端速度含首 Token 等待时间，按同一策略和 Batch 的 TTFT、ITL 估算。":
@@ -497,7 +508,7 @@ _CHART_SCRIPT = r"""
    const a=byTime?x(sla):left,b=lat?y(sla):bottom;
    mark("rect",{class:"sla-timeout-region",x:a,y:top,width:right-a,height:b-top,fill:"#b42318",opacity:.07});
    mark("line",{x1:a,y1:byTime?top:b,x2:byTime?a:right,y2:b,stroke:"#c23c36","stroke-dasharray":"5 4"});
-   mark("text",{class:"sla-label",x:right,y:Math.max(top-5,b-6),"text-anchor":"end"},"SLA "+fmt(sla)+" ms")
+   mark("text",{class:"sla-label",x:right,y:Math.max(top-5,b-6),"text-anchor":"end"},"SLA "+sla+" "+$("sla-unit").textContent)
   }
   const ends=[];
   for(const {g,list} of series){
@@ -556,6 +567,7 @@ _CHART_SCRIPT = r"""
   draw()
  };
  ySel.onchange=$("extent").onchange=$("lines").onchange=$("best").onchange=draw;
+ input.oninput=()=>{limits[phase]=input.value;draw()};
  $("length").oninput=$("price").oninput=draw;
  $("download").onclick=()=>{
   const a=document.createElement("a");
@@ -588,12 +600,21 @@ def render_strategy_html(report: StrategyLatencyReport, *, download_name: str = 
         if metric in report.metrics
     )
     model = html.escape(report.model_id.rstrip("/").split("/")[-1])
+    length, context = report.input_length, report.context_length
+    phases = []
+    if "ttft" in report.metrics:
+        phases.append(f"TTFT Query {length:,} · Context {context or 0:,}")
+    if "itl" in report.metrics:
+        base = 1 if context is None else length
+        queries = {s.num_mtp_tokens + 1 if s.num_mtp_tokens else base for s in report.strategies}
+        query = "/".join(f"{q:,}" for q in sorted(queries or {base}))
+        phases.append(f"ITL Query {query} · Context {length if context is None else context:,}")
     return f"""<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
 <title>{model} · 多切分策略性能对比</title><style>{_CHART_STYLE}</style></head>
 <body><main>
 <header class='toolbar'><div><h1>{model} · 多切分策略性能对比</h1>
-<p class='meta'>{html.escape(report.device)} · 输入 {report.input_length:,} Token · {len(report.strategies)} 种策略 · {len(report.batch_sizes)} 个 Batch</p>
+<p class='meta'>{html.escape(report.device)} · {' · '.join(phases)} Token · {len(report.strategies)} 种策略 · {len(report.batch_sizes)} 个 Batch</p>
 </div><button id='download' data-name='{html.escape(download_name, quote=True)}'>下载 HTML</button></header>
 {command}
 <section class='card'>
@@ -603,12 +624,14 @@ def render_strategy_html(report: StrategyLatencyReport, *, download_name: str = 
 <div class='metric-bar'>
 <label class='metric-x'>横轴 <select id='metric-x'></select></label>
 <label class='metric-x'>纵轴 <select id='metric-y'></select></label>
+<label class='e2e-output'>SLA ≤ <input id='sla' type='number' min='0' step='any' placeholder='选填'
+ aria-describedby='limit'><span id='sla-unit'></span></label>
 <label class='e2e-output' hidden>假设输出 <input id='length' type='number' min='1' step='1' value='1024'> Token</label>
 <label class='e2e-output' hidden>美元 / 卡时 <input id='price' type='number' min='0' step='any' placeholder='填写成本'></label>
 </div>
 <div class='switches'><label><input type='checkbox' id='lines' checked>显示连线</label>
 <label hidden><input type='checkbox' id='best' checked>只看最优点</label>
-<label hidden><input type='checkbox' id='extent'>显示完整 SLA 范围</label><span id='limit'></span></div>
+<label hidden><input type='checkbox' id='extent' checked>显示完整 SLA 范围</label><span id='limit' role='status'></span></div>
 </div>
 <div id='workspace' class='layout'>
 <div class='charts'><div id='chart-view' class='metric-panel'><p id='guide'></p>

@@ -35,7 +35,7 @@ REQUEST = [
     S.MODEL_ID,
     S.DEVICE,
     S.NUM_DEVICES.override(default=None),
-    T.NUM_QUERIES.override(required=True),
+    T.NUM_QUERIES.override(nargs=None, cli_help='Batch size: number of parallel queries.'),
     T.QUERY_LENGTH.override(required=True),
     T.CONTEXT_LENGTH,
     T.DECODE,

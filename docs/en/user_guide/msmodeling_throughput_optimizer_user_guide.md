@@ -753,7 +753,7 @@ For PD Disaggregation and PD Ratio modes, the cross-hardware summary tables cont
 
 #### Multi-device HTML scatter plots
 
-Pass multiple profiles to `--device` and specify an `--html-file` path. The optimizer writes a standalone HTML report and a JSON file with the same stem. Color identifies the device and marker shape identifies the parallel strategy. Switch axes, filter series, or select a point or table row to inspect a sample. By default, lines connect valid points for each device and strategy in ascending order of the selected horizontal axis. Clear “显示连线” to show only the points.
+Run the example from the repository root to search two hardware profiles with the same device count and latency limits. Set the path with `--html-file` and open `multi-device.html` offline. No companion JSON is required. In `--html-file [FILE]`, FILE accepts a relative or absolute path. Pass `--html-file` alone to write `<model>-device-throughput-<timestamp>.html` in the current directory. The terminal shows the full path by default. The timestamp uses `YYYYMMDD-HHMMSS`. If the generated name already exists, a suffix such as `-1` or `-2` is added.
 
 ```bash
 msmodeling inference throughput-optimizer tests/assets/model_config/qwen3_dense_0_6b \
@@ -771,7 +771,11 @@ msmodeling inference throughput-optimizer tests/assets/model_config/qwen3_dense_
   --html-file multi-device.html
 ```
 
-The chart uses the optimizer's returned samples and excludes out-of-memory results. Search may skip candidates or stop early. The chart does not fill gaps. Prefill reports input throughput and TTFT. Decode reports output throughput and TPOT. Capacity planning with `--target-qps` does not support this export.
+- **Read the axes**. Prefill compares TTFT with input throughput. Decode compares time per output token (TPOT) with output throughput. Color identifies the device and marker shape identifies the strategy. Select a point or table row to inspect it.
+- **Lines**. Each line connects valid samples for one device and strategy in ascending order of the selected horizontal axis. Clear “显示连线” to show only the points.
+- **Missing points**. Only returned samples that fit in memory appear. The optimizer can skip candidates or stop early. Capacity planning with `--target-qps` is incompatible with `--html-file`.
+
+Use the optimizer above for multiple devices. For fixed strategies on one device profile, see [strategy reports](msmodeling_tensor_cast_user_guide.md#compare-fixed-parallel-strategies).
 
 #### Terminal Sweep Curves (Single Device)
 

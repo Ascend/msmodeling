@@ -44,11 +44,16 @@ DEVICES = Param(
 
 HTML_FILE = Param(
     name="html-file",
+    nargs="?",
     data_type="string",
     default=None,
     group="Debug",
-    cli_metavar="<FILE>",
-    cli_help="Write an offline throughput scatter plot and adjacent JSON for all devices and strategies.",
+    cli_metavar="FILE",
+    cli_help=(
+        "Compare throughput across devices. Incompatible with --target-qps. "
+        "Use --html-file alone to save MODEL-device-throughput-YYYYMMDD-HHMMSS.html "
+        "in the current directory and show its path, or provide a relative or absolute .html path."
+    ),
 )
 
 # Request (2 params)

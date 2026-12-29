@@ -307,16 +307,12 @@ def test_global_batches_mtp_and_report_units(monkeypatch):
 
 
 def test_batch_and_strategy_validation():
-    params = {"strategy": ["tp=1"], "batch-sizes": "1,4", "html-file": "out.html"}
+    params = {"strategy": ["tp=1"], "num-queries": [1, 4], "html-file": "out.html"}
     assert validators.strategy_report(params) is None
-    assert params["num-queries"] == [1, 4]
     assert validators.text_generate_batch_report(params) is None
     assert ".html" in validators.html_output_path("out.json")
     assert "--html-file" in validators.text_generate_batch_report({"num-queries": [1, 2]})
-    assert "--html-port" in validators.text_generate_batch_report({"html-port": 8000})
-    for invalid in ("", "2,0", "invalid", None, 1, [2]):
-        assert validators.strategy_report({"strategy": ["tp=1"], "batch-sizes": invalid})
-    with pytest.raises(ValueError, match="num_devices"):
+    with pytest.raises(ValueError, match="world_size"):
         StrategySpec("wrong", dp_size=2)
 
 
@@ -337,3 +333,21 @@ def test_missing_metrics_are_not_zero_samples(missing):
     config = SimpleNamespace(get_request_info=lambda: object())
     with pytest.raises(ValueError, match=missing):
         sweep_loaded_runner(SimpleNamespace(), config, [1], run_batch=run_batch)
+
+
+def test_dp_callback_matches_builtin_batch():
+    from tensor_cast.core.input_generator import generate_inputs
+    from tensor_cast.core.model_runner import ModelRunner
+    from tensor_cast.core.user_config import UserInputConfig
+
+    model = "tests/assets/model_config/qwen3_dense_0_6b"
+    config = UserInputConfig(model_id=model, query_len=1, dp_size=2, world_size=2, num_hidden_layers_override=1)
+    runner = ModelRunner(config)
+
+    def callback(batch, observe):
+        assert runner.request_info_default[0].concurrency == batch * 2
+        return runner.run_inference(generate_inputs_func=generate_inputs, runtime_observer=observe)
+
+    builtin = sweep_loaded_runner(runner, config, [2, 4], batches_are_per_rank=True)
+    custom = sweep_loaded_runner(runner, config, [2, 4], batches_are_per_rank=True, run_batch=callback)
+    assert [p.latency_s for p in custom.points] == [p.latency_s for p in builtin.points]

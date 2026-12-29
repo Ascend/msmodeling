@@ -286,31 +286,19 @@ def test_large_strategy_table_collapses_and_keeps_every_latency() -> None:
     assert table.count("<small class='bad'>OOM</small>") == len(specs)
 
 
-def test_strategy_export_from_inline_and_file(monkeypatch, tmp_path):
+def test_strategy_export_with_two_inline_strategies(monkeypatch, tmp_path):
     import argparse
     import json
     import pytest
 
     from cli.inference.reports import comparison
 
-    source = tmp_path / "strategies.json"
-    source.write_text('[{"tp": 2, "ep": 2}]', encoding="utf-8")
+    from cli.registry.argparse_adapter import build_argparser, parse_module_args
+    from cli.registry.modules.text_generate import STRATEGY_SPEC
+
     output = tmp_path / "nested" / "report.html"
-    args = argparse.Namespace(
-        strategy=["tp=1"],
-        strategy_file=str(source),
-        device=["TEST_DEVICE"],
-        model_id="model",
-        num_queries=[1],
-        input_length=128,
-        quantize_linear="DISABLED",
-        performance_model="analytic",
-        num_hidden_layers=1,
-        ttft_sla_ms=None,
-        itl_sla_ms=None,
-        metrics="ttft,itl",
-        output=str(output),
-    )
+    argv = ["model", "--query-length", "8", "--strategy", "tp=1", "--strategy", "tp=2,ep=2", "--html-file", str(output)]
+    args = parse_module_args(STRATEGY_SPEC, build_argparser(STRATEGY_SPEC), argv)
 
     def collect(**options):
         options.pop("num_hidden_layers")
@@ -322,22 +310,10 @@ def test_strategy_export_from_inline_and_file(monkeypatch, tmp_path):
     assert [s["tp_size"] for s in data["strategies"]] == [1, 2]
     assert "TP2" in output.read_text(encoding="utf-8")
 
-    args.output = str(source / "blocked.html")
+    args.output = str(output / "blocked.html")
     with pytest.raises(SystemExit) as error:
         comparison.run_strategy_report(args, "example", argparse.ArgumentParser())
     assert error.value.code == 2
-    args.output = str(output)
-    args.device = ["A", "B"]
-    monkeypatch.setattr(comparison, "check_device_targets", lambda targets, logger: targets.device)
-    assert comparison.run_strategy_report(args, "example", argparse.ArgumentParser()) == 0
-    assert json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))["devices"] == args.device
-    for name, content in [("bad.json", "[null]"), ("bad.yaml", "strategies: [")]:
-        path = tmp_path / name
-        path.write_text(content, encoding="utf-8")
-        args.strategy_file = str(path)
-        with pytest.raises(SystemExit) as error:
-            comparison.run_strategy_report(args, "example", argparse.ArgumentParser())
-        assert error.value.code == 2
 
 
 def test_no_per_rank_batch_omits_command():
@@ -346,3 +322,10 @@ def test_no_per_rank_batch_omits_command():
     )
     assert "not divisible" in report.points[0].error
     assert "--num-queries" not in render_strategy_html(report)
+
+
+def test_strategy_header_shows_phase_lengths():
+    report = StrategyLatencyReport("model", "TEST_DEVICE", 2048, [1], [StrategySpec("TP1")], [])
+    header = render_strategy_html(report).split("</header>")[0]
+    assert "TTFT Query 2,048 · Context 0" in header
+    assert "ITL Query 1 · Context 2,048" in header

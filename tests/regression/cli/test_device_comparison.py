@@ -17,6 +17,9 @@
 """Multi-device HTML reports reuse existing sweep metrics."""
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -101,38 +104,27 @@ def test_disagg_skips_missing_config_and_bad_summary(caplog):
     assert "Skipping scatter data for A" in caplog.text
 
 
-@pytest.mark.parametrize("error", [OSError("cannot write"), ValueError("invalid data")])
-def test_cli_reports_html_write_failure(monkeypatch, caplog, error):
-    from cli.inference import throughput_optimizer as cli
-    from serving_cast.service import device_comparison
-
-    args = SimpleNamespace(
-        compilation_config=[],
-        input_length=1024,
-        num_mtp_token_sizes=[],
-        num_mtp_tokens=0,
-        mtp_acceptance_rate=[],
-        enable_optimize_prefill_decode_ratio=False,
-        disagg=False,
-        html_file="result.html",
-        model_id="Qwen",
-        ttft_limits=None,
-        tpot_limits=None,
+def test_throughput_optimizer_with_blocked_html_parent_exits_one_and_reports_path(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir()
+    config = json.loads(Path("tests/assets/model_config/qwen3_dense_0_6b/config.json").read_text(encoding="utf-8"))
+    (model / "config.json").write_text(json.dumps(dict(config, num_hidden_layers=1)), encoding="utf-8")
+    blocked = tmp_path / "file"
+    blocked.write_text("not a directory", encoding="utf-8")
+    output = blocked / "report.html"
+    cmd = [sys.executable, "-m", "cli.main", "inference", "throughput-optimizer", str(model)]
+    cmd.extend("--device TEST_DEVICE ATLAS_950_486T_96G --num-devices 1 --tp-sizes 1 --pp-sizes 1".split())
+    cmd.extend("--input-length 16 --output-length 1 --disagg --ttft-limit 200 --batch-range 1 1 --jobs 1".split())
+    result = subprocess.run(
+        [*cmd, "--html-file", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
     )
-    monkeypatch.setattr(cli, "arg_parse", lambda: args)
-    monkeypatch.setattr(cli, "configure_logging", lambda level: None)
-    monkeypatch.setattr(cli, "apply_compilation_config", lambda config: None)
-    monkeypatch.setattr(cli, "check_device_targets", lambda *_: ["A", "B"])
-    monkeypatch.setattr(cli, "run_multi_device_loop", lambda *a, **kw: SimpleNamespace(scatter=[]))
-    monkeypatch.setattr(cli, "render_cross_hardware_summary", lambda *a, **kw: None)
-
-    def fail_write(*_):
-        raise error
-
-    monkeypatch.setattr(device_comparison, "write_comparison", fail_write)
-    assert cli.main() == 1
-    assert "result.html" in caplog.text
-    assert str(error) in caplog.text
+    expected = f"Failed to write HTML comparison report to {output}"
+    assert result.returncode == 1, f"expected exit 1, got {result.returncode}: {result.stderr}"
+    assert expected in result.stderr, f"expected {expected!r}, got {result.stderr!r}"
 
 
 def test_write_comparison_round_trip(tmp_path):
