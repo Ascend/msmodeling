@@ -2,7 +2,7 @@
 
 本文使用同一个 DeepSeek-V3.1 模型，依次运行 PD 混部、量化、并行策略搜索、MTP、PD 分离和 PD 配比案例。每节给出业务用途、参数含义、完整命令和简要结果解读。
 
-## 1 准备与场景索引
+## 1. 准备与场景索引
 
 先完成[安装指南](../install_guide/msmodeling_install_guide.md)中的环境配置。所有案例使用以下模型、设备画像和请求长度：
 
@@ -27,7 +27,7 @@
 
 TTFT 是首 token 延迟，TPOT 是首 token 之后的平均输出 token 间隔。混部和 Decode 的 Throughput 以输出 token/s 表示；Prefill 的 Throughput 以处理的输入 token/s 表示。以下数值为仿真结果。
 
-## 2 基础 PD 混部
+## 2. 基础 PD 混部
 
 适用于 Prefill 和 Decode 共用一个服务实例，先估计指定请求长度和 TPOT 下的吞吐。实例可以使用多个设备。第一步只搜索 TP，保留默认的 EP 和 MoE-DP 配置。
 
@@ -51,7 +51,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **参数关系**：请求长度和设备数取正整数；TP 候选应满足模型及设备划分约束。`concurrency` 是实例总并发，`batch_size` 是局部批大小；在本文 PP=1 的案例中，总并发按 `batch_size × DP` 计算。
 
-## 3 W8A8C8 量化
+## 3. W8A8C8 量化
 
 适用于在相同设备数和请求长度下，评估量化对吞吐与显存的影响。本节保留第 2 节的 TP 搜索范围，只改变两项量化设置。
 
@@ -73,7 +73,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **结果解读**：该配置满足 `50 ms` 的 TPOT 上限。与第 2 节比较时，同时观察 `Throughput`、`weight_GB`、`kv_cache_GB` 和可行并发，判断量化在当前 workload 下的影响。
 
-## 4 TP/EP/MoE-DP 并行策略搜索
+## 4. TP/EP/MoE-DP 并行策略搜索
 
 适用于进一步选择 DeepSeek-V3.1 的 MoE 并行策略。在量化案例上展开三个搜索维度：
 
@@ -98,7 +98,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **运行摘要与解读**：最优结果仍为 `TP=8、DP=8、EP=64、MoE-DP=1`，吞吐为 `2195.50 token/s`，TPOT 为 `49.34 ms`。在本节覆盖的候选中，扩大 EP/MoE-DP 搜索范围没有改变第 3 节的推荐配置；其他候选可从排名表中比较。
 
-## 5 MTP 投机解码
+## 5. MTP 投机解码
 
 适用于模型具备 MTP 能力、希望评估多 token 预测对服务吞吐的影响。当前主线通过统一投机接口配置 MTP：
 
@@ -133,7 +133,7 @@ A = min(max(acceptance_length, 0), n)
 
 **结果解读**：该配置满足 `50 ms` 的 TPOT 上限。MTP 增加每轮前向的预测工作量，同时增加平均输出 token 数，优化器据此重新搜索并发并计算吞吐；TTFT 仍作为混部服务的首 token 指标输出。
 
-## 6 PD 分离
+## 6. PD 分离
 
 适用于 Prefill 和 Decode 独立部署，分别寻找两个阶段的并行度和并发。保留 W8A8C8，关闭 MTP，增加 `--disagg`，并分别设置 TTFT 和 TPOT 上限。
 
@@ -155,7 +155,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **结果解读**：两个阶段分别满足 `TTFT <= 2000 ms` 和 `TPOT <= 50 ms`。Prefill 与 Decode 推荐的 TP 和并发不同，适合使用不同的实例配置。Prefill 吞吐统计输入 token，Decode 吞吐统计输出 token；两者的阶段 QPS 用于下一步规划 P/D 能力配比。
 
-## 7 PD 配比
+## 7. PD 配比
 
 适用于在 P/D 单实例规模确定后，规划满足目标请求 QPS 的实例数量。本节将 P/D 单实例规模各设为 `32` 个设备，继续使用同一模型、量化配置和请求长度。
 

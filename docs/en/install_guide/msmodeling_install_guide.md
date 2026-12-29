@@ -118,7 +118,7 @@ If the command runs without errors and displays help information, the installati
    ```bash
    python ms_install.py uninstall msmodeling
    ```
-   
+
    If the uninstallation is successful, the following information is printed:
 
    ```output
@@ -127,7 +127,7 @@ If the command runs without errors and displays help information, the installati
 
 ### 4.2 Uninstallation Through the `pip uninstall` Command
 
-Activate the Python virtual environment (venv) where msmodeling is installed, and run the following command:
+Activate the Python virtual environment (venv) where msModeling is installed, and run the following command:
 
 ```bash
 pip uninstall msmodeling
@@ -182,9 +182,9 @@ When upgrading versions, pay attention to the version compatibility relationship
 
 ## 6. Appendix
 
-### 6.1 Serving Optimization Through Real-World Testing and Simulation Environment Separation
+### 6.1 Measurement-Based Serving Optimization and Simulation Environment Separation
 
-If you use [serving optimization through real-world testing with OptiX](../user_guide/msmodeling_optix_user_guide.md):
+If you use [measurement-based serving optimization with OptiX](../user_guide/msmodeling_optix_user_guide.md):
 
 - msModeling and OptiX must be installed in an independent virtual environment, for example `.venv`. The installation brings in dependencies such as `torch` and `transformers`, which are used for simulation, not the deployment stack used for OptiX optimization.
 - vLLM, MindIE, and benchmark tools use the environments already deployed in the system by default. Therefore, you generally do not need to create another deployment virtual environment.

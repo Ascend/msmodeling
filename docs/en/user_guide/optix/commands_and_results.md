@@ -4,7 +4,7 @@
 
 <a id="8-command-parameters"></a>
 
-## 1 Command Parameters
+## 1. Command Parameters
 
 <a id="command-format"></a>
 
@@ -18,7 +18,7 @@ msmodeling optix [options]
 
 ### 1.2 Precautions
 
-- Before you start optimization, confirm that `vllm` or `mindie` and `ais_bench` or `vllm_benchmark` can run properly in the system deployment environment and are not deployed in the msmodeling virtual environment.
+- Before you start optimization, confirm that `vllm` or `mindie` and `ais_bench` or `vllm_benchmark` can run properly in the system deployment environment and are not deployed in the msModeling virtual environment.
 - The model path, port, data set path, and service startup parameters in the configuration file, such as `config.toml`, must be consistent with the actual deployment environment. For details, see [Configuration File Description](configuration.md#7-configuration-file-description).
 - Measurement-based serving optimization repeatedly starts the serving framework and runs benchmarks, which usually takes a long time (4 to 10h). You are advised to run it in an exclusive or resource-stable environment.
 - When environment isolation is abnormal, the log prefix `[optix/env]` provides the reason and repair suggestions. For details, see [Environment Variables and Troubleshooting](troubleshooting.md#environment-variables-and-troubleshooting).
@@ -101,7 +101,7 @@ For the first run, you can copy the configuration and run it by following the co
 
 <a id="9-output-file-description"></a>
 
-## 2 Output File Description
+## 2. Output File Description
 
 Each row in the output CSV corresponds to one group of parameters. The first column `case_id` identifies the Case, and the following five columns are performance metrics. You can filter the performance rows that meet your requirements as needed, and change the vLLM/MindIE parameters and the vllm_benchmark/AISBench parameters to the data in the CSV.
 

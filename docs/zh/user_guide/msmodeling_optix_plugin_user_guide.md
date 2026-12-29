@@ -1,10 +1,10 @@
 # OptiX插件 开发指导
 
-## 简介
+## 1. 简介
 
 寻优工具支持自定义插件，用户可通过开发自定义插件实现：自定义参数搜索配置、自定义服务框架，以及自定义性能测试工具。
 
-## 适用对象与前置条件
+## 2. 适用对象与前置条件
 
 本文适用于需要扩展 OptiX 寻优能力的开发者。开始前请确认：
 
@@ -22,7 +22,7 @@
 1. 创建自己的Python项目作为插件。
 2. 自定义插件开发。
 
-## 插件接入流程概览
+## 3. 插件接入流程概览
 
 | 步骤 | 目标 | 关键操作 |
 | --- | --- | --- |
@@ -32,9 +32,9 @@
 | 4 | 声明入口点 | 在 `pyproject.toml` 中添加 `[project.entry-points.'optix.plugins']`。 |
 | 5 | 安装并验证 | 执行 `pip install -e .`，通过 `msmodeling optix -h` 确认扩展已加载。 |
 
-## 自定义插件开发操作步骤
+## 4. 自定义插件开发操作步骤
 
-### 自定义参数搜索配置
+### 4.1 自定义参数搜索配置
 
 1. 继承Settings类
 
@@ -66,7 +66,7 @@
     settings = get_settings()
     ```
 
-### 自定义服务框架
+### 4.2 自定义服务框架
 
 1. 继承optix.optimizer.simulator.SimulatorInterface，实现base_url和data_field property，实现update_command方法等。例如：
 
@@ -102,7 +102,7 @@
 
     若插件依赖 `PATH` 中的可执行文件（如 `vllm`），在实现类上声明 `required_executable = "vllm"`，框架会在 `-e` 构造插件前自动校验；无需在插件内手写 `shutil.which`。MindIE 等使用固定安装路径的引擎可省略该属性。
 
-### 自定义性能测试工具
+### 4.3 自定义性能测试工具
 
 1. 继承optix.optimizer.benchmark.BenchmarkInterface，实现data_field property，get_performance_index方法等。
 例如：
@@ -198,7 +198,7 @@
     msmodeling optix -e vllm_infer -b vllm_infer_benchmark
     ```
 
-## P/D 服务参数搜索插件扩展点
+## 4.4 P/D 服务参数搜索插件扩展点
 
 内置 `--mode pd_disagg` 仍使用现有 `register_simulator()` 和 `register_benchmarks()` 注册入口。P/D 阶段插件可选实现：
 

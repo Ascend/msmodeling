@@ -4,7 +4,7 @@
 
 <a id="10-appendix"></a>
 
-## 1 Appendix
+## 1. Appendix
 
 <a id="environment-variables-and-troubleshooting"></a>
 
@@ -14,10 +14,10 @@
 
 | Variable | Description |
 | --- | --- |
-| OPTIX_DEPLOY_PATH | Optional. Root directory of the deployment environment. Its `bin/` is prepended to the PATH after the msmodeling virtual environment is stripped. If a command is not found there, the search continues in the original PATH. It takes priority over `[deploy] path_prefix` in `config.toml`. |
+| OPTIX_DEPLOY_PATH | Optional. Root directory of the deployment environment. Its `bin/` is prepended to the PATH after the msModeling virtual environment is stripped. If a command is not found there, the search continues in the original PATH. It takes priority over `[deploy] path_prefix` in `config.toml`. |
 | MIES_INSTALL_PATH | MindIE installation root directory. It is retained in child processes and does not need to be changed for isolation. |
 
-The deployment root directory is resolved from `OPTIX_DEPLOY_PATH` first, then from `[deploy] path_prefix` in `config.toml`. Commands are searched first in the `bin/` directory under that root, then in the original PATH with the msmodeling virtual environment stripped.
+The deployment root directory is resolved from `OPTIX_DEPLOY_PATH` first, then from `[deploy] path_prefix` in `config.toml`. Commands are searched first in the `bin/` directory under that root, then in the original PATH with the msModeling virtual environment stripped.
 
 **Daily Startup**
 
@@ -40,9 +40,9 @@ msmodeling optix -e vllm -b ais_bench
 
 | Log | Meaning | Handling |
 | --- | --- | --- |
-| `No virtual environment detected` | msmodeling was not installed with a venv. | Run `uv sync` in the repository root directory (this automatically creates `.venv`). Do not install it in the system Python. Otherwise, `torch` and `transformers` overwrite the deployment stack. |
+| `No virtual environment detected` | msModeling was not installed with a venv. | Run `uv sync` in the repository root directory (this automatically creates `.venv`). Do not install it in the system Python. Otherwise, `torch` and `transformers` overwrite the deployment stack. |
 | `Deployment command not found: vllm` or `mindieservice_daemon` | The command is not in the system PATH after the venv is stripped. | First confirm that vLLM or MindIE is installed on the system. If necessary, set `OPTIX_DEPLOY_PATH` or `[deploy] path_prefix`. |
-| `Command vllm resolves to the msmodeling virtual environment` | vllm was mistakenly installed in the msmodeling venv. | Run `pip uninstall vllm` in that venv and use the vLLM installed on the system instead. |
+| `Command vllm resolves to the msmodeling virtual environment` | vllm was mistakenly installed in the msModeling venv. | Run `pip uninstall vllm` in that venv and use the vLLM installed on the system instead. |
 | `Deployment command vllm → ...` and the path is on the system side | Normal | No change is required. |
 
 <a id="log-levels-and-log-viewing"></a>

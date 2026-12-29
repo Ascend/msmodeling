@@ -81,7 +81,7 @@ ais_bench --models optix_dsv4_decode --datasets gsm8k_gen_0_shot_cot_str_perf --
 
 ## 3. 填写四机完整流程配置
 
-回到 A 节点容器内的 msmodeling 仓库根目录，新建 `pd_full.toml`：
+回到 A 节点容器内的 msModeling 仓库根目录，新建 `pd_full.toml`：
 
 ```bash
 cd /workspace/msmodeling
@@ -368,7 +368,7 @@ gpu_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] # 【按实际�
 
 ## 4. 运行完整流程
 
-在 A 节点容器的 msmodeling 仓库根目录执行：
+在 A 节点容器的 msModeling 仓库根目录执行：
 
 ```bash
 uv run --no-sync msmodeling optix --mode pd_disagg -e vllm -b ais_bench -c ./pd_full.toml

@@ -118,7 +118,7 @@ msmodeling --help
    ```bash
    python ms_install.py uninstall msmodeling
    ```
-   
+
    卸载成功后打印如下信息：
 
    ```output
@@ -127,7 +127,7 @@ msmodeling --help
 
 ### 4.2 通过 pip uninstall 命令卸载
 
-激活安装 msmodeling 的 Python 虚拟环境（venv），执行以下命令：
+激活安装 msModeling 的 Python 虚拟环境（venv），执行以下命令：
 
 ```bash
 pip uninstall msmodeling
@@ -184,7 +184,7 @@ pip show msmodeling
 
 ### 6.1 服务化实测寻优与仿真环境分离<a name="optix-与仿真环境分离"></a>
 
-若使用 [服务化实测寻优optix](../user_guide/msmodeling_optix_user_guide.md)：
+若使用 [服务化实测寻优OptiX](../user_guide/msmodeling_optix_user_guide.md)：
 
 - msModeling、OptiX 必须装在独立虚拟环境里，例如 `.venv`。安装会带上 `torch`、`transformers` 等依赖，它们供仿真使用，不是 OptiX 寻优使用的部署栈。
 - vLLM、MindIE、测评工具默认使用系统里已部署好的环境，一般不必再创建部署虚拟环境。

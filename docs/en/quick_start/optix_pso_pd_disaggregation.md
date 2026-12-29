@@ -5,7 +5,7 @@ This document uses four Atlas 800I A3 machines, DeepSeek-V4-Flash, vLLM Ascend, 
 <a id="1-preparing-the-environment-and-connections"></a>
 <a id="1-preparing-the-environment-and-connections"></a>
 
-## 1 Preparing the Environment and Connections
+## 1. Preparing the Environment and Connections
 
 First complete [PD Disaggregation Search Environment Preparation](optix_pd_environment.md), including installing AISBench and verifying the deployment commands. The four machines use the same model version, and the model path in the container is `/mnt/share/weights/DeepSeek-V4-Flash-w8a8-mtp`. If you use another path, also update the paths in the following configurations accordingly.
 
@@ -23,7 +23,7 @@ After you run `uv sync` again, install the plugin again. The Proxy scripts must 
 
 <a id="2-preparing-the-aisbench-benchmark-configurations"></a>
 
-## 2 Preparing the AISBench Benchmark Configurations
+## 2. Preparing the AISBench Benchmark Configurations
 
 If an available AISBench model configuration already exists, for example when the model, the service address, the P/D output lengths, and the load all meet the requirements, you can directly reuse the corresponding short name and fill it in section 3. Otherwise, prepare the configurations as follows.
 
@@ -79,9 +79,9 @@ Continue after both commands can find the corresponding configurations.
 <a id="3-filling-in-the-complete-process-configuration-for-four-machines"></a>
 <a id="running-the-complete-process-with-one-command"></a>
 
-## 3 Filling In the Complete Process Configuration for Four Machines
+## 3. Filling In the Complete Process Configuration for Four Machines
 
-Return to the root directory of the msmodeling repository in the container on node A, and create `pd_full.toml`:
+Return to the root directory of the msModeling repository in the container on node A, and create `pd_full.toml`:
 
 ```bash
 cd /workspace/msmodeling
@@ -366,9 +366,9 @@ gpu_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] # [Change as Ne
 
 Ensure that the three `model` paths and the `path` in the two AISBench configurations are consistent. Keep `served_model_name` consistent with the `model` in AISBench. Fill in the P and D single-side latency targets and the complete service targets separately, and all of them are in seconds.
 
-## 4 Running the Complete Process
+## 4. Running the Complete Process
 
-Run the following in the root directory of the msmodeling repository in the container on node A:
+Run the following in the root directory of the msModeling repository in the container on node A:
 
 ```bash
 uv run --no-sync msmodeling optix --mode pd_disagg -e vllm -b ais_bench -c ./pd_full.toml
@@ -376,7 +376,7 @@ uv run --no-sync msmodeling optix --mode pd_disagg -e vllm -b ais_bench -c ./pd_
 
 The tool searches the P and D parameters, recommends the instance ratio, deploys the complete PD service, and fine-tunes the load through the Proxy in sequence. The search and the benchmark may take a long time.
 
-## 5 Viewing the Results
+## 5. Viewing the Results
 
 When the run finishes, open the `final_result.md` that the terminal outputs. With the `output` setting in this example, the directory is `result/pd_dsv4/pd_disagg/<run_id>/`.
 
@@ -391,7 +391,7 @@ In the report, `status` indicates whether the process is complete, and `full_ser
 
 <a id="6-step-by-step-search-and-faq"></a>
 
-## 6 Step-by-Step Search and FAQ
+## 6. Step-by-Step Search and FAQ
 
 When you need to run the P and D searches separately, deploy the service manually, or adjust the benchmark load independently, see the [PD Disaggregation Step-by-Step Search Detailed Example](../use_cases/optix_pd_step_by_step.md).
 

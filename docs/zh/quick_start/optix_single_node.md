@@ -4,9 +4,9 @@
 
 ## 1. 准备环境
 
-在设备宿主机或已安装 vLLM Ascend 的容器中，准备模型文件、vLLM、AISBench 和 msmodeling。安装与环境隔离参见[环境准备与安装](../user_guide/optix/plugin_and_modes.md#4-环境准备与安装)。模型路径和服务名按实际环境填写。
+在设备宿主机或已安装 vLLM Ascend 的容器中，准备模型文件、vLLM、AISBench 和 msModeling。安装与环境隔离参见[环境准备与安装](../user_guide/optix/plugin_and_modes.md#4-环境准备与安装)。模型路径和服务名按实际环境填写。
 
-在运行环境中安装 msmodeling（已有仓库时进入实际目录）：
+在运行环境中安装 msModeling（已有仓库时进入实际目录）：
 
 ```bash
 git clone https://gitcode.com/Ascend/msmodeling.git /workspace/msmodeling
@@ -98,7 +98,7 @@ models = [dict(
 ais_bench --models optix_single --datasets gsm8k_gen_0_shot_cot_str_perf --search
 ```
 
-回到 msmodeling 仓库，新建 `single_node.toml`：
+回到 msModeling 仓库，新建 `single_node.toml`：
 
 ```bash
 cd /workspace/msmodeling

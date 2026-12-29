@@ -2,7 +2,7 @@
 
 ## 1. Introduction
 
-OptiX is the measurement-based serving optimization tool of msmodeling. Based on the model, device, service load, and performance objectives, it starts the service in a real deployment environment, runs benchmarks, and iteratively adjusts the configuration to help you find a deployment solution that meets latency requirements with high throughput.
+OptiX is the measurement-based serving optimization tool of msModeling. Based on the model, device, service load, and performance objectives, it starts the service in a real deployment environment, runs benchmarks, and iteratively adjusts the configuration to help you find a deployment solution that meets latency requirements with high throughput.
 
 The main capabilities of OptiX include:
 

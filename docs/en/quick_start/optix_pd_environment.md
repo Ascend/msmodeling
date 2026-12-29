@@ -102,7 +102,7 @@ Use the same image version on all four machines, and confirm that the image supp
 
 The tool logs in to the hosts over SSH and operates the containers. The following example maps the 16 device nodes (0 to 15) of each machine. If the device numbers differ, modify the corresponding `--device` option.
 
-The example creates and mounts `/data/msmodeling` on the four hosts, and the container path is `/workspace/msmodeling`. Install msmodeling and OptiX only on node A. You can customize the directory, but you must modify the mount command and the subsequent paths accordingly.
+The example creates and mounts `/data/msmodeling` on the four hosts, and the container path is `/workspace/msmodeling`. Install msModeling and OptiX only on node A. You can customize the directory, but you must modify the mount command and the subsequent paths accordingly.
 
 The container on node A must mount the SSH key directory prepared in section 1. The example commands also mount the same path on the other nodes. If this is not required, you can delete that mount line on nodes B, C, and D. You can also customize the container name `optix-pd`. After you change it, replace the container name in all `docker exec` commands and in the optimization configuration. This document mounts the host path `/mnt/share/weights` to the same path in the container.
 
@@ -158,9 +158,9 @@ Acceptance criteria: the container runs continuously, all 16 device nodes are vi
 
 On the host of node A, run `docker exec -it optix-pd bash` to enter the container. Run the following commands in the container.
 
-### 4.1 Downloading the msmodeling Tool
+### 4.1 Downloading the msModeling Tool
 
-msmodeling is the tool repository that contains OptiX and the optimization Skill. The following commands download the master branch of the main repository to the mount directory created in the preceding section:
+msModeling is the tool repository that contains OptiX and the optimization Skill. The following commands download the master branch of the main repository to the mount directory created in the preceding section:
 
 ```bash
 git clone --branch master https://gitcode.com/Ascend/msmodeling.git /tmp/msmodeling-source
@@ -174,7 +174,7 @@ On the first run, the target directory must be empty. If the tool already exists
 
 The dependency installation may take some time. If the downloads are slow, you can use a PyPI mirror in China: `export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`. Some dependencies have separate download sources.
 
-First, install uv by following [uv installation instructions](https://docs.astral.sh/uv/getting-started/installation/). Then run the following commands in the root directory of the msmodeling repository:
+First, install uv by following [uv installation instructions](https://docs.astral.sh/uv/getting-started/installation/). Then run the following commands in the root directory of the msModeling repository:
 
 ```bash
 uv sync
@@ -204,7 +204,7 @@ Pinned versions make the results easier to reproduce. The subsequent optimizatio
 
 ### 4.4 Verifying the Deployment Commands
 
-With the CLI method, keep the environment variables in effect after you complete section 4.3, and run the following commands in the root directory of the msmodeling repository. With the Agent method, you can let the Agent check them:
+With the CLI method, keep the environment variables in effect after you complete section 4.3, and run the following commands in the root directory of the msModeling repository. With the Agent method, you can let the Agent check them:
 
 ```bash
 uv run python - <<'PY'

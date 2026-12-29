@@ -4,9 +4,9 @@ This document uses one Ascend device, vLLM Ascend, and AISBench as an example. A
 
 ## 1. Preparing the Environment
 
-On the device host machine or in a container where vLLM Ascend is installed, prepare the model files, vLLM, AISBench, and msmodeling. For installation and environment isolation, see [Environment Preparation and Installation](../user_guide/optix/plugin_and_modes.md#2-environment-preparation-and-installation). Fill in the model path and service name according to your actual environment.
+On the device host machine or in a container where vLLM Ascend is installed, prepare the model files, vLLM, AISBench, and msModeling. For installation and environment isolation, see [Environment Preparation and Installation](../user_guide/optix/plugin_and_modes.md#2-environment-preparation-and-installation). Fill in the model path and service name according to your actual environment.
 
-Install msmodeling in the runtime environment (if you already have the repository, go to its actual directory):
+Install msModeling in the runtime environment (if you already have the repository, go to its actual directory):
 
 ```bash
 git clone https://gitcode.com/Ascend/msmodeling.git /workspace/msmodeling
@@ -98,7 +98,7 @@ The example uses the built-in `gsm8k_gen_0_shot_cot_str_perf` dataset configurat
 ais_bench --models optix_single --datasets gsm8k_gen_0_shot_cot_str_perf --search
 ```
 
-Return to the msmodeling repository and create a `single_node.toml` file:
+Return to the msModeling repository and create a `single_node.toml` file:
 
 ```bash
 cd /workspace/msmodeling

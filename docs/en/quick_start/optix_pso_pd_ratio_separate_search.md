@@ -39,7 +39,7 @@ In the following commands, the model directory, port, number of devices, paralle
 
 In the single-machine deployment environment or the multi-machine primary node environment of P and D, prepare working vLLM, AISBench, and OptiX. For installation and verification, see [Environment Preparation and Installation](../user_guide/optix/plugin_and_modes.md#2-environment-preparation-and-installation) and the [AISBench official repository](https://github.com/AISBench/benchmark), and check the deployment commands against the actual environment of each side.
 
-The subsequent `uv` commands are all run in the root directory of the msmodeling repository. The service and AISBench use their respective deployment environments.
+The subsequent `uv` commands are all run in the root directory of the msModeling repository. The service and AISBench use their respective deployment environments.
 
 For the multi-machine side, install the plugin separately:
 
@@ -210,7 +210,7 @@ For a P or D service unit that requires multiple machines, perform this section 
 First follow [multi-machine plugin environment preparation](../../../contrib/optix/multihost_infer/multihost_inference_optimization/README.md#环境准备) to complete the deployment:
 
 1. The primary node runs on the same machine as OptiX. The primary node environment can log in to each worker host via passwordless SSH.
-2. Each node has a consistent model directory and a working vLLM Ascend environment, and the target model and parallel topology have been verified to perform inference normally.
+2. Each node has a consistent model directory and a working vLLM-Ascend environment, and the target model and parallel topology have been verified to perform inference normally.
 3. Prepare the Ascend environment script and the `ascend-infer` conda environment according to the plugin-provided `template.sh`. When you customize the environment, adjust the paths and environment names in the template to actual values.
 4. Complete the multi-node communication verification described in the plugin documentation.
 
@@ -418,7 +418,7 @@ Use the existing PD deployment tool to deploy P, D, and the Proxy in the quantit
 2. Configure the PD communication parameters, KV cache transmission, and Proxy routing.
 3. Complete normal inference through the Proxy, and then run benchmarking with the same service input, target output length, and sampling parameters.
 
-In the root directory of the msmodeling repository, copy the [AISBench complete service fine-tuning template](../use_cases/examples/optix_pd_disaggregation/fine_tune.toml):
+In the root directory of the msModeling repository, copy the [AISBench complete service fine-tuning template](../use_cases/examples/optix_pd_disaggregation/fine_tune.toml):
 
 ```bash
 cp docs/en/use_cases/examples/optix_pd_disaggregation/fine_tune.toml ./pd_fine_tune.toml

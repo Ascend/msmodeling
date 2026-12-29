@@ -12,7 +12,7 @@ For the complete model list and feature details, see the [Model and Feature Supp
 | 4. Run image generation model simulation | [2.5 Quick Start: Image Generation](#25-quick-start-image-generation) |
 | 5. View or customize hardware device profiles | [3 Supported Devices and Custom Devices](#3-supported-devices-and-custom-devices) |
 
-## 1 Introduction
+## 1. Introduction
 
 TensorCast is a performance simulation and analysis framework for PyTorch programs. It allows developers and researchers to predict the performance of their neural network models on specific hardware configurations without accessing a physical machine.
 
@@ -31,13 +31,13 @@ The final output includes comprehensive summary tables and detailed Chrome Trace
 
 Before first use, see the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md) to set up the environment and run an LLM inference simulation.
 
-## 2 At a Glance
+## 2. At a Glance
 
 ### 2.1 Quick Start: Text Generation
 
 **What it does:** Simulates the LLM inference performance of a batch of queries.
 
-#### Prefill Scenario
+#### 2.1.1 Prefill Scenario
 
 To run prefill for Qwen3-32B on `TEST_DEVICE` with two requests, each with a 3,500-token input length, run the following command:
 
@@ -59,7 +59,7 @@ You can also quantize the linear layers with various quantization schemes, such 
 python -m cli.inference.text_generate Qwen/Qwen3-32B --num-queries 2 --query-length 3500 --context-length 4500 --device TEST_DEVICE --quantize-linear-action W8A8_DYNAMIC --compile
 ```
 
-#### Decode Scenario
+#### 2.1.2 Decode Scenario
 
 Running the decode scenario is similar. You only need to adjust the input length `--query-length` and the context length `--context-length` of the requests. When MTP is disabled, `--query-length` is usually 1. When MTP is enabled, set `--query-length` to `1 + N`, where `N` is the number of MTP tokens. You are advised to use the unified interface `--speculative-method mtp --num-speculative-tokens N`. The original `--num-mtp-tokens` is still supported for compatibility. In this case, `--query-length` in decode must also be aligned to `N + 1` (the CLI can align it automatically).
 
@@ -71,13 +71,13 @@ For MoE models, you can use `--quantize-non-expert-linear-action` to specify an 
 
 **Output:** A performance summary table. If `--chrome-trace-file` is set, a Chrome trace file is optionally generated.
 
-#### Speculative Decoding (Dflash/DSpark)
+#### 2.1.3 Speculative Decoding (DFlash/DSpark)
 
-TensorCast supports Dflash or DSpark draft speculative decoding simulation through `--speculative-method {dflash,dspark}`, which is mutually exclusive with MTP (`--num-mtp-tokens`). When enabled, each forward pass includes the complete target forward pass and the draft block forward pass. Draft linear layers do not participate in `--quantize-linear-action` quantization.
+TensorCast supports DFlash or DSpark draft speculative decoding simulation through `--speculative-method {dflash,dspark}`, which is mutually exclusive with MTP (`--num-mtp-tokens`). When enabled, each forward pass includes the complete target forward pass and the draft block forward pass. Draft linear layers do not participate in `--quantize-linear-action` quantization.
 
 > Note: For MTP, you are advised to use the unified interface `--speculative-method mtp --num-speculative-tokens N` (semantically equivalent to the original `--num-mtp-tokens`). The legacy entry point `--num-mtp-tokens` cannot be combined with the new entry points `--speculative-method` and `--num-speculative-tokens`. When you select `mtp`, you must also configure `--num-speculative-tokens`. The original `--num-mtp-tokens` is still supported on its own for compatibility and will be gradually deprecated in later versions. The new entry point `--speculative-method` accepts `{mtp,dflash,dspark}`.
 
-**Example (Decode, Dflash):**
+**Example (Decode, DFlash):**
 
 ```bash
 python -m cli.inference.text_generate Qwen/Qwen3-32B \
@@ -241,7 +241,7 @@ python -m cli.inference.image_generate black-forest-labs/FLUX.1-dev \
 
 The actual values vary with the device configuration, model configuration, and input dimensions.
 
-## 3 Supported Devices and Custom Devices
+## 3. Supported Devices and Custom Devices
 
 We provide built-in support for the following device configurations (defined in `tensor_cast/device.py`):
 
@@ -276,7 +276,7 @@ We provide built-in support for the following device configurations (defined in 
 
 For other hardware, define a custom device configuration as a Python file in the `tensor_cast/device_profiles` directory. TensorCast loads it automatically, and you can then reference the configuration name in the CLI. Custom device guide: [device_profiles/README.md](../../../tensor_cast/device_profiles/README.md)
 
-## 4 Detailed Usage
+## 4. Detailed Usage
 
 You are advised to use the local safe mode: download and review the model repository first, and then set `model_id` to a full local absolute path, for example `/data/models/Qwen3-32B`. Local path loading validates the path owner, symbolic links, and permissions before running. You are advised not to use symbolic link directories, shared writable directories, or model files from unreviewed sources.
 
@@ -331,7 +331,7 @@ The main parameters are as follows:
 | Parameter                            | Category | Optional/Required | Description |
 | -----------------------------------  | --- | --- | --- |
 | model_id                             | General Options | Required | Model ID or local model path.<br>1. Type: Str.<br>2. Reference values: Hugging Face ID, ModelScope ID, or a local absolute path, for example `Qwen/Qwen3-32B` or `/data/models/Qwen3-32B`.<br>3. Default: none.<br>4. When using a remote model ID, remote code may be executed through `trust_remote_code=True`. |
-| --device                             | General Options | Optional | Specifies the device configuration used for the simulation.<br>1. Type: Str.<br>2. Reference values: any registered `DeviceProfile` name. See section 3, "Device Types", for the built-in values.<br>3. Default: `TEST_DEVICE`. |
+| --device                             | General Options | Optional | Specifies the device configuration used for the simulation.<br>1. Type: Str.<br>2. Reference values: any registered `DeviceProfile` name. See section 3, "Supported Devices and Custom Devices", for the built-in values.<br>3. Default: `TEST_DEVICE`. |
 | --num-devices                        | General Options | Optional | Specifies the number of devices participating in the simulation.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: 1. |
 | --reserved-memory-gb                 | General Options | Optional | Specifies the amount of device memory reserved for the system on each device, in GB.<br>1. Type: Float.<br>2. Value range: non-negative number. Set to 0 to reserve no system memory.<br>3. Default: 0.0. |
 | --log-level                          | General Options | Optional | Specifies the log level.<br>1. Type: Str.<br>2. Reference values: `debug`, `info`, `warning`, `error`, `critical`.<br>3. Default: `error`. |
@@ -394,7 +394,7 @@ For VL models, you can set `--image-batch-size`, `--image-height`, and `--image-
 
 Run `python -m cli.inference.text_generate --help` for details.
 
-#### Practice Cases and Result Analysis
+#### 4.1.1 Practice Cases and Result Analysis
 
 The following two cases use Hugging Face model IDs to demonstrate how to verify the execution mode, representative operators, input shapes, performance, memory, and bottlenecks from `text_generate` output. `text_generate` constructs only simulated input. It does not read actual text or image files and does not return natural language generation results. The examples disable linear layer quantization. The output values are used only to illustrate the analysis method and are not fixed acceptance thresholds.
 
@@ -402,7 +402,7 @@ The following two cases use Hugging Face model IDs to demonstrate how to verify 
 
 `Model compilation and execution time` is the runtime of the simulator on the host machine. `Total time for analytic` is the accumulated value of `analytic total` in the operator table. `[analytic] Execution time` is the target device latency predicted by the analytic model, and `TPS/Device` is calculated based on that latency.
 
-##### Case 1: DeepSeek-V4-Flash Text-Only Incremental Prefill
+##### 4.1.1.1 Case 1: DeepSeek-V4-Flash Text-Only Incremental Prefill
 
 **Case Objective:**
 
@@ -458,7 +458,7 @@ Stats breakdowns:
 2. `--compilation-config enable_dispatch_ffn_combine` explicitly enables the fused MoE FFN path. When locating hot spots, compare `analytic total` rather than the per-invocation `analytic avg`. The single fused `dispatch_ffn_combine` operator accounts for about 53.3% of the total analytic time and is the primary analysis target in this example. Matrix multiplication and sparse attention are secondary hot spots.
 3. `memory_bound: 99.19` is the dominant modeled bottleneck category, which indicates that the analytic model estimates that this example is mainly limited by memory access. `Memory available: 21.204 GB` is positive, which means that the device memory can accommodate this parallel configuration under the current device profile and simulation assumptions.
 
-##### Case 2: Qwen3-VL Image-Text Prefill and Decode
+##### 4.1.1.2 Case 2: Qwen3-VL Image-Text Prefill and Decode
 
 **Case Objective:**
 
@@ -560,7 +560,7 @@ Stats breakdowns:
 
 The first dimension of the operator input is 8, which corresponds to 8 requests each processing 1 token. This configuration does not construct image tensors. Therefore, decode executes only the language path. To verify this, check the complete operator table and confirm that vision operators such as `convolution` and vision attention from the prefill stage no longer appear.
 
-##### Differences Between Text-Only and VL Input Configurations
+##### 4.1.1.3 Differences Between Text-Only and VL Input Configurations
 
 | Stage or Parameter | Text-Only Input | VL Image-Text Input |
 | --- | --- | --- |
@@ -568,27 +568,27 @@ The first dimension of the operator input is 8, which corresponds to 8 requests 
 | Prefill image parameters | Omit them. | Set `--image-batch-size`, `--image-height`, and `--image-width` together. |
 | Decode `--context-length` | Indicates the number of existing text tokens in the KV cache. | Indicates the total number of existing text tokens and image tokens in the KV cache. |
 
-#### FAQ
+#### 4.1.2 FAQ
 
-##### Why Does the Vision Path Remain Unused After I Set the Image Parameters?
+##### 4.1.2.1 Why Does the Vision Path Remain Unused After I Set the Image Parameters?
 
 The vision path runs only during the prefill stage of VL models. Check that `--decode` is not set and that `--image-batch-size`, `--image-height`, and `--image-width` are all provided. If any parameter is missing, a VL model treats the input as having no image, and a non-VL model ignores these parameters. The decode stage executes only the language path. You can add `--log-level info` to view the corresponding notice.
 
-##### Why Does the Input Image Size Differ from the Operator Shape?
+##### 4.1.2.2 Why Does the Input Image Size Differ from the Operator Shape?
 
 The image is resized according to the model processor configuration to a size that satisfies the patch and spatial merge requirements. For example, 720 × 1080 in this case is resized to 704 × 1088. When the model revision or processor configuration changes, rely on the actual operator shapes displayed by `--dump-input-shapes`.
 
-##### What Do the Length Parameters Mean in Prefill and Decode?
+##### 4.1.2.3 What Do the Length Parameters Mean in Prefill and Decode?
 
 In the prefill stage, do not set `--decode` (or specify `--prefill` explicitly). The first prefill usually sets `--context-length 0` and uses `--query-length` to indicate the number of tokens in the complete text prompt. For chunked or incremental prefill, `--context-length` indicates the number of existing model-side tokens in the KV cache, and `--query-length` indicates the number of new tokens in the current chunk.
 
 In the decode stage, set `--decode` (in this case you cannot set `--prefill`, because the two are mutually exclusive). A normal single-token decode usually sets `--query-length 1`. When speculative decoding is enabled, the CLI aligns the decode `--query-length` to `N + 1`, where `N` is the number of speculative tokens. For MTP, you are advised to use the unified interface `--speculative-method mtp --num-speculative-tokens N`. The original `--num-mtp-tokens N` is retained only for backward compatibility. `--context-length` indicates the number of existing model-side tokens in the KV cache before this decode round. For VL models, this length must also include the image tokens generated during prefill.
 
-##### How Do I Handle Insufficient Device Memory When the Command Succeeds?
+##### 4.1.2.4 How Do I Handle Insufficient Device Memory When the Command Succeeds?
 
 `Memory available < 0` indicates that the target device memory cannot accommodate the current configuration. Adjust the model, the parallel strategy, `--num-queries`, `--image-batch-size`, or the sequence length.
 
-##### Why Do the Subsequent Stage Tracks Look Empty in the PP Trace?
+##### 4.1.2.5 Why Do the Subsequent Stage Tracks Look Empty in the PP Trace?
 
 When you enable pipeline parallelism (`--pp-size > 1`) and export a Chrome Trace, each stage is arranged on the timeline in single-request serial execution order. Stage 0 events are at the start of the timeline, and subsequent stages follow in order. When the initial viewport of the trace viewer covers only the early part of the timeline, the tracks of subsequent stages exist, but their events are all to the right of the viewport. Therefore, they look like empty tracks. This is normal display behavior and does not mean that the stages did not run or that the export is incomplete. You can confirm this in the following ways:
 
@@ -630,7 +630,7 @@ The main parameters are as follows:
 | Parameter                 | Category | Optional/Required | Description |
 | ------------------------  | --- | --- | --- |
 | model_id                  | Positional Arguments | Required | Video generation model ID or local model path.<br>1. Type: Str.<br>2. Reference values: a Diffusers model directory, a remote repo ID, or a repo ID with subdirectories, which must contain `transformer/config.json` or a compatible transformer configuration.<br>3. Default: none.<br>4. You are advised to use a reviewed local absolute path. Remote model IDs do not provide security guarantees. |
-| --device                  | Options | Optional | Specifies the device configuration used for the simulation.<br>1. Type: Str.<br>2. Reference values: any registered `DeviceProfile` name. See section 3, "Device Types", for the built-in values.<br>3. Default: `TEST_DEVICE`. |
+| --device                  | Options | Optional | Specifies the device configuration used for the simulation.<br>1. Type: Str.<br>2. Reference values: any registered `DeviceProfile` name. See section 3, "Supported Devices and Custom Devices", for the built-in values.<br>3. Default: `TEST_DEVICE`. |
 | --batch-size              | Options | Required | Specifies the input batch size.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none. |
 | --seq-len                 | Options | Required | Specifies the text sequence length.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none. |
 | --chrome-trace-file       | Options | Optional | Specifies the Chrome trace JSON output path for exporting the performance timeline.<br>1. Type: Str.<br>2. Value range: file path.<br>3. Default: `None`. |
@@ -694,7 +694,7 @@ The main parameters are as follows:
 | Parameter                 | Category | Optional/Required | Description |
 | ------------------------  | --- | --- | --- |
 | model_id/--model-id     | Positional/Options | Required (choose one) | Image generation model ID or local model path. It can be a positional parameter or `--model-id`.<br>1. Type: Str.<br>2. Reference values: a Diffusers model directory or an exactly allowed remote repo ID, for example `black-forest-labs/FLUX.1-dev` or `Qwen/Qwen-Image-Edit`.<br>3. Default: none.<br>4. You are advised to use a reviewed local absolute path. Remote model IDs do not provide security guarantees. |
-| --device                  | Options | Optional | Specifies the device configuration used for the simulation.<br>1. Type: Str.<br>2. Reference values: any registered `DeviceProfile` name. See section 3, "Device Types", for the built-in values.<br>3. Default: `TEST_DEVICE`. |
+| --device                  | Options | Optional | Specifies the device configuration used for the simulation.<br>1. Type: Str.<br>2. Reference values: any registered `DeviceProfile` name. See section 3, "Supported Devices and Custom Devices", for the built-in values.<br>3. Default: `TEST_DEVICE`. |
 | --batch-size              | Options | Required | Specifies the batch size of the base workload, not the number of prompts or source images.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none. |
 | --output-image-size       | Options | Required | Specifies the output image size. It appears exactly once and is used only to derive shapes. No image is output.<br>1. Type: Tuple[Int, Int] (`HEIGHT WIDTH`).<br>2. Value range: two positive integers.<br>3. Default: none. |
 | --text-seq-len            | Options | Required | Length of the text condition that actually enters the Transformer.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none.<br>4. It is not a character count, a tokenizer input length, or a template length. This first release does not perform text encoding. |

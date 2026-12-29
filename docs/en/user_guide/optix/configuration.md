@@ -4,7 +4,7 @@
 
 <a id="7-configuration-file-description"></a>
 
-## 1 Configuration File Description
+## 1. Configuration File Description
 
 The optimization configuration file is located at `./msmodeling/optix/config.toml` by default. The file is organized by TOML sections, and each section corresponds to a feature:
 
@@ -23,7 +23,7 @@ The optimization configuration file is located at `./msmodeling/optix/config.tom
 <a id="optimization-parameters"></a>
 <a id="11-optimization-parameters"></a>
 
-## 2 Optimization Parameters
+## 2. Optimization Parameters
 
 > **Note**: You are advised to fill in the following parameters explicitly in `config.toml`. Fields such as `n_particles`, `iters`, each penalty coefficient, `ttft_slo`, `tpot_slo`, and `service` have code default values. However, for the first run, you are advised to configure them explicitly according to the service latency requirements (SLOs) to avoid default values that do not meet expectations.
 
@@ -68,7 +68,7 @@ When `ttft_penalty > 0` and `tpot_penalty = 0`, the final selector chooses the g
 <a id="benchmark-tool-parameters"></a>
 <a id="12-benchmark-tool-parameters"></a>
 
-## 3 Benchmark Tool Parameters
+## 3. Benchmark Tool Parameters
 
 <details open>
 <summary>Using the AISBench Benchmark Tool</summary>
@@ -112,7 +112,7 @@ When you use the vllm_benchmark benchmark tool, modify the `[vllm_benchmark.comm
 <a id="serving-parameters"></a>
 <a id="15-serving-parameters"></a>
 
-## 4 Serving Parameters
+## 4. Serving Parameters
 
 <details open>
 <summary>Using the vLLM Serving Framework</summary>
@@ -331,18 +331,18 @@ dtype_param = "max_batch_size"
 <details>
 <summary>Advanced Configuration</summary>
 
-## 5 Advanced Configuration
+## 5. Advanced Configuration
 
 <a id="deployment-environment"></a>
 <a id="111-deployment-environment"></a>
 
 ### 5.1 Deployment Environment
 
-When measurement-based serving optimization starts vLLM, MindIE, or a benchmark tool, optix first removes variables related to the msmodeling virtual environment, and then locates the deployment root directory according to the following configuration. The `bin/` directory should contain `vllm`, `ais_bench`, and so on. The deployment environment configuration is located in `[deploy]` in `config.toml`:
+When measurement-based serving optimization starts vLLM, MindIE, or a benchmark tool, OptiX first removes variables related to the msModeling virtual environment, and then locates the deployment root directory according to the following configuration. The `bin/` directory should contain `vllm`, `ais_bench`, and so on. The deployment environment configuration is located in `[deploy]` in `config.toml`:
 
 | Parameter | Required | Description |
 | --- | --- | --- |
-| path_prefix | Optional | Deployment root directory. The tool prepends its `bin/` directory to the PATH after stripping the msmodeling virtual environment. If a command is not found there, the tool continues to search the original PATH. `OPTIX_DEPLOY_PATH` takes precedence over this configuration. |
+| path_prefix | Optional | Deployment root directory. The tool prepends its `bin/` directory to the PATH after stripping the msModeling virtual environment. If a command is not found there, the tool continues to search the original PATH. `OPTIX_DEPLOY_PATH` takes precedence over this configuration. |
 
 ```toml
 # Enable this only when the system PATH cannot find vllm, ais_bench, and so on
@@ -459,7 +459,7 @@ io_error = []
 <a id="ternary-derived-type-examples"></a>
 <a id="115-ternary-derived-type-examples"></a>
 
-## 6 Ternary Derived Type Examples
+## 6. Ternary Derived Type Examples
 
 <a id="scenario-1-dp-automatically-derived-from-the-total-number-of-devices"></a>
 <a id="1151-scenario-1-dp-automatically-derived-from-the-total-number-of-devices"></a>

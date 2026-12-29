@@ -2,7 +2,7 @@
 
 > **实验性功能**：本指南描述的服务化细粒度仿真能力仍在持续迭代中，接口与行为可能发生变化，仿真结果仅供评估参考。
 
-## 1 简介
+## 1. 简介
 
 ServingCast 仿真基于 YAML 配置，模拟多实例、多请求的端到端 serving 场景，并输出系统级指标，如吞吐、延迟（TTFT、TPOT）。它通过 YAML 配置描述实例组、模型结构、请求负载和服务限制，输出 TTFT、TPOT、吞吐量、请求数等性能指标，帮助用户在实际部署前分析服务能力与配置瓶颈。
 
@@ -19,11 +19,11 @@ ServingCast 仿真基于 YAML 配置，模拟多实例、多请求的端到端 s
 - 支持异构实例组
 - 全面指标：端到端延迟、TTFT、TPOT、token 吞吐
 
-## 2 环境要求
+## 2. 环境要求
 
 运行 ServingCast 仿真前，请先完成环境搭建（推荐 Python 3.10+），详见《[msModeling 安装指南](../install_guide/msmodeling_install_guide.md)》。
 
-## 3 输入配置
+## 3. 输入配置
 
 服务仿真依赖两个 YAML 配置文件：
 
@@ -43,7 +43,7 @@ ServingCast 仿真基于 YAML 配置，模拟多实例、多请求的端到端 s
 | multi-process prediction | 暂不支持；设置 `model_config.enable_multi_process: false` |
 | 同一步混合 Prefill/Decode | 串行拆分为 Prefill-only 与 Decode-only 同构调用；不代表真实 mixed-batch latency |
 
-## 4 运行仿真
+## 4. 运行仿真
 
 其一般用法如下所示：
 

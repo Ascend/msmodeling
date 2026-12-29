@@ -39,7 +39,7 @@
 
 在 P、D 各自的单机部署环境或多机主节点环境中，准备可用的 vLLM、AISBench 和 OptiX。安装与验证可参考[环境准备与安装](../user_guide/optix/plugin_and_modes.md#4-环境准备与安装)和 [AISBench 官方仓库](https://github.com/AISBench/benchmark)，并按各侧实际环境检查部署命令。
 
-后续 `uv` 命令均在 msmodeling 仓库根目录执行。服务和 AISBench 使用各自的部署环境。
+后续 `uv` 命令均在 msModeling 仓库根目录执行。服务和 AISBench 使用各自的部署环境。
 
 多机侧另安装插件：
 
@@ -418,7 +418,7 @@ D 单元数 × 每 D 单元卡数 <= 可用于 D 的对应设备卡数
 2. 配置 PD 通信参数、KV cache 传输和 Proxy 路由。
 3. 通过 Proxy 完成正常推理，再使用同一业务输入、目标输出长度和采样参数进行压测。
 
-在 msmodeling 仓库根目录复制 [AISBench 完整服务微调模板](../use_cases/examples/optix_pd_disaggregation/fine_tune.toml)：
+在 msModeling 仓库根目录复制 [AISBench 完整服务微调模板](../use_cases/examples/optix_pd_disaggregation/fine_tune.toml)：
 
 ```bash
 cp docs/zh/use_cases/examples/optix_pd_disaggregation/fine_tune.toml ./pd_fine_tune.toml

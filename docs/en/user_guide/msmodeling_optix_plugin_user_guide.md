@@ -1,10 +1,10 @@
 # OptiX Plugin Developer Guide
 
-## Overview
+## 1. Overview
 
 OptiX supports custom plugins. You can develop your own plugins to customize parameter search configuration, service frameworks, and performance benchmark tools.
 
-## Applicable Users and Prerequisites
+## 2. Applicable Users and Prerequisites
 
 This document applies to developers who need to extend the OptiX optimization capabilities. Before you start, confirm the following:
 
@@ -22,7 +22,7 @@ The process of developing a custom plugin is as follows:
 1. Create a Python project as a plugin.
 2. Develop the custom plugin.
 
-## Plugin Integration Process Overview
+## 3. Plugin Integration Process Overview
 
 | Step | Objective | Key Operation |
 | --- | --- | --- |
@@ -32,9 +32,9 @@ The process of developing a custom plugin is as follows:
 | 4 | Declare the entry point. | Add `[project.entry-points.'optix.plugins']` to `pyproject.toml`. |
 | 5 | Install and verify. | Run `pip install -e .` and confirm that the extension is loaded by running `msmodeling optix -h`. |
 
-## Procedure for Developing the Custom Plugin
+## 4. Procedure for Developing the Custom Plugin
 
-### Customizing Search Parameters
+### 4.1 Customizing Search Parameters
 
 1. Inherit from the `Settings` class.
 
@@ -66,7 +66,7 @@ The process of developing a custom plugin is as follows:
     settings = get_settings()
     ```
 
-### Customizing a Service Framework
+### 4.2 Customizing a Service Framework
 
 1. Inherit from `optix.optimizer.simulator.SimulatorInterface`, and implement the `base_url` and `data_field` properties and the `update_command` method. Example:
 
@@ -102,7 +102,7 @@ The process of developing a custom plugin is as follows:
 
     If the plugin depends on an executable in `PATH`, such as `vllm`, declare `required_executable = "vllm"` on the implementation class. The framework automatically validates it before constructing the plugin for `-e`. You do not need to write `shutil.which` in the plugin. Engines that use a fixed installation path, such as MindIE, can omit this attribute.
 
-### Customizing a Performance Benchmark Tool
+### 4.3 Customizing a Performance Benchmark Tool
 
 1. Inherit from `optix.optimizer.benchmark.BenchmarkInterface`, and implement the `data_field` property and the `get_performance_index` method.
 Example:
@@ -198,7 +198,7 @@ Example:
     msmodeling optix -e vllm_infer -b vllm_infer_benchmark
     ```
 
-## P/D Service Parameter Search Plugin Extension Point
+## 5. P/D Service Parameter Search Plugin Extension Point
 
 The built-in `--mode pd_disagg` still uses the existing `register_simulator()` and `register_benchmarks()` registration entry points. A P/D phase plugin can optionally implement the following:
 

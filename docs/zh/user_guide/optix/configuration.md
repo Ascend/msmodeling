@@ -338,11 +338,11 @@ dtype_param = "max_batch_size"
 
 ### 5.1 部署环境
 
-服务化实测寻优拉起 vLLM、MindIE 或测评工具时，optix 会先去掉 msmodeling 虚拟环境相关变量，再按下面配置找部署根目录，`bin/` 下应有 `vllm`、`ais_bench` 等，部署环境配置位于 `config.toml` 中的 `[deploy]`：
+服务化实测寻优拉起 vLLM、MindIE 或测评工具时，OptiX 会先去掉 msModeling 虚拟环境相关变量，再按下面配置找部署根目录，`bin/` 下应有 `vllm`、`ais_bench` 等，部署环境配置位于 `config.toml` 中的 `[deploy]`：
 
 |参数|必选|说明|
 |------|------|------|
-|`path_prefix`|可选|部署根目录，其 `bin/` 会前置到剥离 msmodeling 虚拟环境后的 PATH；未找到命令时继续搜索原有 PATH。`OPTIX_DEPLOY_PATH` 优先于此配置|
+|`path_prefix`|可选|部署根目录，其 `bin/` 会前置到剥离 msModeling 虚拟环境后的 PATH；未找到命令时继续搜索原有 PATH。`OPTIX_DEPLOY_PATH` 优先于此配置|
 
 ```toml
 # 仅当系统 PATH 找不到 vllm、ais_bench 等时再打开

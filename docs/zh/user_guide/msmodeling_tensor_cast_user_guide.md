@@ -10,9 +10,9 @@
 | 2. 理解输出中的耗时、调用次数和显存指标 | [2.2 结果（文本生成）](#22-结果文本生成) |
 | 3. 运行视频生成模型仿真 | [2.3 快速入门：视频生成](#23-快速入门视频生成) |
 | 4. 运行图像生成模型仿真 | [2.5 快速入门：图像生成](#25-快速入门图像生成) |
-| 5. 查看或自定义硬件设备画像 | [3 支持的设备与自定义设备](#3-支持的设备与自定义设备) |
+| 5. 查看或自定义硬件设备画像 | [3. 支持的设备与自定义设备](#3-支持的设备与自定义设备) |
 
-## 1 简介
+## 1. 简介
 
 TensorCast 是一个面向 PyTorch 程序的性能仿真与分析框架。它使开发者和研究人员能够在无需访问物理机器的情况下，预测其神经网络模型在特定硬件配置上的性能表现。
 
@@ -31,13 +31,13 @@ TensorCast 是一个面向 PyTorch 程序的性能仿真与分析框架。它使
 
 首次使用前，请参见《[快速上手：环境搭建与第一次仿真](../install_guide/msmodeling_install_guide.md)》完成环境搭建并运行一次 LLM 推理仿真。
 
-## 2 概览
+## 2. 概览
 
 ### 2.1 快速入门：文本生成
 
 **功能说明：** 仿真一批 query 的 LLM 推理性能。
 
-#### Prefill 场景
+#### 2.1.1 Prefill 场景
 
 要在 TEST_DEVICE 上对 Qwen3-32B 运行 prefill，两个请求各 3500 token 输入长度，可运行以下命令：
 
@@ -59,7 +59,7 @@ Prefill 模式下不添加 `--decode`（或显式指定 `--prefill`）；`--quer
 python -m cli.inference.text_generate Qwen/Qwen3-32B --num-queries 2 --query-length 3500 --context-length 4500 --device TEST_DEVICE --quantize-linear-action W8A8_DYNAMIC --compile
 ```
 
-#### Decode 场景
+#### 2.1.2 Decode 场景
 
 Decode 场景的运行方式类似，仅需调整输入长度 `--query-length` 和请求的 context 长度 `--context-length`。未启用 MTP 时，`--query-length` 通常为 `1`；启用 MTP 时，`--query-length` 应设置为 `1 + N`（`N` 为 MTP token 数）。推荐使用统一接口 `--speculative-method mtp --num-speculative-tokens N`；原有 `--num-mtp-tokens` 目前仍可兼容使用。此时 Decode 下 `--query-length` 同样应对齐为 `N + 1`（CLI 可自动对齐）。
 
@@ -71,7 +71,7 @@ MoE 模型可使用 `--quantize-non-expert-linear-action` 为 Attention 投影�
 
 **输出：** 性能汇总表；若设置了 `--chrome-trace-file`，还可选输出 Chrome trace 文件。
 
-#### 投机解码（Dflash / DSpark）
+#### 2.1.3 投机解码（Dflash / DSpark）
 
 TensorCast 支持通过 `--speculative-method {dflash,dspark}` 启用 Dflash 或 DSpark 草稿投机解码仿真，与 MTP（`--num-mtp-tokens`）互斥。启用后每次前向包含 target 完整前向与 draft block 前向；draft 线性层不参与 `--quantize-linear-action` 量化。
 
@@ -241,7 +241,7 @@ python -m cli.inference.image_generate black-forest-labs/FLUX.1-dev \
 
 具体数值会随设备配置、模型配置和输入尺寸变化。
 
-## 3 支持的设备与自定义设备
+## 3. 支持的设备与自定义设备
 
 我们为以下设备配置提供内置支持（定义于 `tensor_cast/device.py`）：
 
@@ -276,11 +276,11 @@ python -m cli.inference.image_generate black-forest-labs/FLUX.1-dev \
 
 对于其他硬件，可在 `tensor_cast/device_profiles` 下以 Python 文件形式定义自定义设备配置。TensorCast 会自动加载，之后即可在 CLI 中引用该配置名称。自定义设备指南：[device_profiles/README.md](../../../tensor_cast/device_profiles/README.md)
 
-## 4 详细用法
+## 4. 详细用法
 
 推荐使用本地安全模式：先下载并审核模型仓库，然后将 `model_id` 填为完整本地绝对路径，例如`/data/models/Qwen3-32B`。本地路径加载会在运行前校验路径属主、软链接和权限；不建议使用软链接目录、共享可写目录或未审核来源中的模型文件。
 
-工具仍支持直接传入 Hugging Face 或 ModelScope 的 model id，例如 `Qwen/Qwen3-32B`，并可通过`--remote-source` 选择来源。该 model id 模式可能在 `trust_remote_code=True` fallback 时执行远端Python 代码，msmodeling 不对远端代码安全性作保证；运行时会打印 `trust_remote_code` 风险提示。
+工具仍支持直接传入 Hugging Face 或 ModelScope 的 model id，例如 `Qwen/Qwen3-32B`，并可通过`--remote-source` 选择来源。该 model id 模式可能在 `trust_remote_code=True` fallback 时执行远端Python 代码，msModeling 不对远端代码安全性作保证；运行时会打印 `trust_remote_code` 风险提示。
 
 ### 4.1 文本生成
 
@@ -331,7 +331,7 @@ Run a simulated LLM inference pass and dump the perf result.
 | 参数名称 | 分类 | 可选/必选 | 参数说明 |
 | --- | --- | --- | --- |
 | model_id | General Options | 必选 | 模型 ID 或本地模型路径。<br>1. 类型：Str。<br>2. 参考值：Hugging Face ID、ModelScope ID 或本地绝对路径，例如 `Qwen/Qwen3-32B` 或 `/data/models/Qwen3-32B`。<br>3. 默认值：无。<br>4. 使用远端模型 ID 时，可能通过 `trust_remote_code=True` 执行远端代码。 |
-| --device | General Options | 可选 | 指定用于仿真的设备配置。<br>1. 类型：Str。<br>2. 参考值：任意已注册的 `DeviceProfile` 名称；内置值见第 3 节“设备类型”。<br>3. 默认值：`TEST_DEVICE`。 |
+| --device | General Options | 可选 | 指定用于仿真的设备配置。<br>1. 类型：Str。<br>2. 参考值：任意已注册的 `DeviceProfile` 名称；内置值见第 3 节“支持的设备与自定义设备”。<br>3. 默认值：`TEST_DEVICE`。 |
 | --num-devices | General Options | 可选 | 指定参与仿真的设备数量。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：`1`。 |
 | --reserved-memory-gb | General Options | 可选 | 指定每张设备预留给系统使用的显存大小，单位为 GB。<br>1. 类型：Float。<br>2. 取值范围：非负数；设置为 `0` 表示不预留系统显存。<br>3. 默认值：`0.0`。 |
 | --log-level | General Options | 可选 | 指定日志级别。<br>1. 类型：Str。<br>2. 参考值：`debug`、`info`、`warning`、`error`、`critical`。<br>3. 默认值：`error`。 |
@@ -394,7 +394,7 @@ Run a simulated LLM inference pass and dump the perf result.
 
 运行 `python -m cli.inference.text_generate --help` 查看详情。
 
-#### 实践案例与结果分析
+#### 4.1.1 实践案例与结果分析
 
 以下两个案例使用 Hugging Face 模型 ID，演示如何从 `text_generate` 输出核验执行模式、代表算子、输入 shape、性能、显存和瓶颈。`text_generate` 仅构造模拟输入，不读取实际文本或图片文件，也不返回自然语言生成结果。示例关闭线性层量化；输出数值仅用于说明分析方法，不作为固定验收阈值。
 
@@ -402,7 +402,7 @@ Run a simulated LLM inference pass and dump the perf result.
 
 `Model compilation and execution time` 是仿真器在宿主机上的运行时间；`Total time for analytic` 是算子表中 `analytic total` 的累计值；`[analytic] Execution time` 是解析模型预测的目标设备时延，`TPS/Device` 基于该时延计算。
 
-##### 案例一：DeepSeek-V4-Flash 纯文本增量 Prefill
+##### 4.1.1.1 案例一：DeepSeek-V4-Flash 纯文本增量 Prefill
 
 **案例目标：**
 
@@ -458,7 +458,7 @@ Stats breakdowns:
 2. `--compilation-config enable_dispatch_ffn_combine` 显式启用融合 MoE FFN 路径。定位热点时应比较 `analytic total`，而非单次调用的 `analytic avg`。`dispatch_ffn_combine` 单个融合算子约占解析总耗时的 `53.3%`，是本例首要分析对象；矩阵乘和稀疏 attention 为次要热点。
 3. `memory_bound: 99.19` 是主导的建模瓶颈类别，表明解析模型估算本例主要受访存限制。`Memory available: 21.204 GB` 为正，说明设备显存在当前设备画像与仿真假设下可容纳该并行配置。
 
-##### 案例二：Qwen3-VL 图文 Prefill 与 Decode
+##### 4.1.1.2 案例二：Qwen3-VL 图文 Prefill 与 Decode
 
 **案例目标：**
 
@@ -560,7 +560,7 @@ Stats breakdowns:
 
 算子输入首维为 `8`，对应 8 个请求各处理 1 个 token。该配置不构造图片张量，因此 Decode 仅执行 language 路径；复现时可在完整算子表中确认不再出现 Prefill 阶段的 `convolution` 和视觉 attention 等视觉算子。
 
-##### 纯文本与 VL 输入配置差异
+##### 4.1.1.3 纯文本与 VL 输入配置差异
 
 | 阶段或参数 | 纯文本输入 | VL 图文输入 |
 | --- | --- | --- |
@@ -568,27 +568,27 @@ Stats breakdowns:
 | Prefill 图片参数 | 省略 | 同时设置 `--image-batch-size`、`--image-height` 和 `--image-width` |
 | Decode `--context-length` | 表示 KV cache 中已有的文本 token 数 | 表示 KV cache 中已有的文本 token 与图片 token 总数 |
 
-#### 常见问题
+#### 4.1.2 常见问题
 
-##### 为什么设置图片参数后仍未进入视觉路径？
+##### 4.1.2.1 为什么设置图片参数后仍未进入视觉路径？
 
 视觉路径仅在 VL 模型的 Prefill 阶段执行。请确认未设置 `--decode`，并同时提供 `--image-batch-size`、`--image-height` 和 `--image-width`；缺少任一参数时，VL 模型将按无图片输入处理，非 VL 模型则忽略这些参数。Decode 阶段仅执行 language 路径。可添加 `--log-level info` 查看相应提示。
 
-##### 为什么输入图片尺寸与算子 shape 不一致？
+##### 4.1.2.2 为什么输入图片尺寸与算子 shape 不一致？
 
 图片会根据模型 processor 配置调整为满足 patch 和 spatial merge 要求的尺寸。例如本例的 `720 × 1080` 会调整为 `704 × 1088`。模型 revision 或 processor 配置变化时，以 `--dump-input-shapes` 展示的实际算子 shape 为准。
 
-##### Prefill 与 Decode 中的长度参数分别表示什么？
+##### 4.1.2.3 Prefill 与 Decode 中的长度参数分别表示什么？
 
 Prefill 阶段不设置 `--decode`（或显式指定 `--prefill`）。首次 Prefill 通常设置 `--context-length 0`，并使用 `--query-length` 表示完整文本 prompt 的 token 数；分块或增量 Prefill 时，`--context-length` 表示 KV cache 中已有的模型侧 token 数，`--query-length` 表示当前块的新 token 数。
 
 Decode 阶段设置 `--decode`（此时不能再设置 `--prefill`，二者互斥）。普通单 token Decode 通常设置 `--query-length 1`。启用投机解码时，CLI 会将 Decode 的 `--query-length` 对齐为 `N + 1`，其中 `N` 为投机 token 数；MTP 建议使用统一接口 `--speculative-method mtp --num-speculative-tokens N`，原有 `--num-mtp-tokens N` 仅保留用于向后兼容。`--context-length` 表示本轮 Decode 前 KV cache 中已有的模型侧 token 数；对于 VL 模型，该长度还应包含 Prefill 阶段产生的图片 token。
 
-##### 命令执行成功但显存不足时如何处理？
+##### 4.1.2.4 命令执行成功但显存不足时如何处理？
 
 `Memory available < 0` 表示目标设备显存无法容纳当前配置，需要调整模型、并行策略、`--num-queries`、`--image-batch-size` 或序列长度。
 
-##### 为什么 PP trace 中后续 Stage 的轨道看起来是空的？
+##### 4.1.2.5 为什么 PP trace 中后续 Stage 的轨道看起来是空的？
 
 启用流水线并行（`--pp-size > 1`）导出 Chrome Trace 时，各 Stage 按单请求串行执行顺序排列在时间轴上：Stage 0 的事件位于时间轴起点，后续 Stage 依次排在其后。查看器初始视窗只覆盖时间轴前段时，后续 Stage 的轨道虽然存在，但其事件都在视窗右侧，看起来像空轨道。这是正常的展示现象，不代表 Stage 未执行或导出缺失，可通过以下方式确认：
 
@@ -630,7 +630,7 @@ Run a simulated diffusion transformer forward and dump perf stats.
 | 参数名称 | 分类 | 可选/必选 | 参数说明 |
 | --- | --- | --- | --- |
 | model_id | positional arguments | 必选 | 视频生成模型 ID 或本地模型路径。<br>1. 类型：Str。<br>2. 参考值：Diffusers 模型目录、远端 repo ID 或带子目录的 repo ID，需包含 `transformer/config.json` 或兼容的 transformer 配置。<br>3. 默认值：无。<br>4. 推荐使用已审核的本地绝对路径；远端模型 ID 不提供安全保证。 |
-| --device | options | 可选 | 指定用于仿真的设备配置。<br>1. 类型：Str。<br>2. 参考值：任意已注册的 `DeviceProfile` 名称；内置值见第 3 节“设备类型”。<br>3. 默认值：`TEST_DEVICE`。 |
+| --device | options | 可选 | 指定用于仿真的设备配置。<br>1. 类型：Str。<br>2. 参考值：任意已注册的 `DeviceProfile` 名称；内置值见第 3 节“支持的设备与自定义设备”。<br>3. 默认值：`TEST_DEVICE`。 |
 | --batch-size | options | 必选 | 指定输入 batch 大小。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。 |
 | --seq-len | options | 必选 | 指定文本序列长度。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。 |
 | --chrome-trace-file | options | 可选 | 指定 Chrome trace JSON 输出路径，用于导出性能时间线。<br>1. 类型：Str。<br>2. 取值范围：文件路径。<br>3. 默认值：`None`。 |
@@ -694,7 +694,7 @@ msmodeling inference image-generate MODEL --batch-size <N> --output-image-size H
 | 参数名称 | 分类 | 可选/必选 | 参数说明 |
 | --- | --- | --- | --- |
 | model_id / --model-id | positional / options | 必选（二选一） | 图像生成模型 ID 或本地模型路径。可位置参数或 `--model-id`。<br>1. 类型：Str。<br>2. 参考值：Diffusers 模型目录或精确允许的远端 repo ID，例如 `black-forest-labs/FLUX.1-dev`、`Qwen/Qwen-Image-Edit`。<br>3. 默认值：无。<br>4. 推荐使用已审核的本地绝对路径；远端模型 ID 不提供安全保证。 |
-| --device | options | 可选 | 指定用于仿真的设备配置。<br>1. 类型：Str。<br>2. 参考值：任意已注册的 `DeviceProfile` 名称；内置值见第 3 节“设备类型”。<br>3. 默认值：`TEST_DEVICE`。 |
+| --device | options | 可选 | 指定用于仿真的设备配置。<br>1. 类型：Str。<br>2. 参考值：任意已注册的 `DeviceProfile` 名称；内置值见第 3 节“支持的设备与自定义设备”。<br>3. 默认值：`TEST_DEVICE`。 |
 | --batch-size | options | 必选 | 指定基础 workload 的 batch 大小，不是 prompt 数或源图数。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。 |
 | --output-image-size | options | 必选 | 指定输出图像尺寸，恰好出现一次；只用于推导 shape，不输出图片。<br>1. 类型：Tuple[Int, Int]（`HEIGHT WIDTH`）。<br>2. 取值范围：两个正整数。<br>3. 默认值：无。 |
 | --text-seq-len | options | 必选 | 实际进入 Transformer 的文本条件长度。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。<br>4. 不是字符数、tokenizer 输入长度或模板长度；本首版不执行文本编码。 |

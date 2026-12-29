@@ -1,4 +1,4 @@
-# Recommended Practice: Environment and Deployment Stack for Serving Optimization Through Real-World Testing
+# Recommended Practice: Environment and Deployment Stack for Measurement-Based Serving Optimization
 
 Typical scenario: vLLM or MindIE is already deployed in the system, and msModeling is installed separately in a uv virtual environment.
 
@@ -25,7 +25,7 @@ vllm --help
 For MindIE scenarios, confirm that `mindieservice_daemon` is available, or that the installation pointed to by `MIES_INSTALL_PATH` is correct.
 
 > [!NOTE]
-> For the full deployment of the deployment stack, see [VLLM Server](https://docs.vllm.ai/projects/ascend/en/latest/quick_start.html), [MindIE Service](https://gitcode.com/Ascend/MindIE-Motor/blob/v3.3.0/docs/en/user_guide/quick_start.md), and [AISBench Benchmark Tool Deployment](https://gitee.com/aisbench/benchmark/blob/master/README.md).
+> For the full deployment of the deployment stack, see [vLLM Server](https://docs.vllm.ai/projects/ascend/en/latest/quick_start.html), [MindIE Service](https://gitcode.com/Ascend/MindIE-Motor/blob/v3.3.0/docs/en/user_guide/quick_start.md), and [AISBench Benchmark Tool Deployment](https://gitee.com/aisbench/benchmark/blob/master/README.md).
 
 ## 3. Optional: Specifying the Deployment Root Directory
 

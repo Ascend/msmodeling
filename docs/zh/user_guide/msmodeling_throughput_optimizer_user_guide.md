@@ -1,6 +1,6 @@
 # 服务化性能仿真使用指南
 
-## 1 简介
+## 1. 简介
 
 吞吐优化器（throughput optimizer）是一款在 SLO（Service Level Objective，服务级别目标）约束下优化吞吐量的工具。它会在指定的 SLO 约束（例如对 TTFT、TPOT 的上限）下自动搜索最优模型配置（并行策略、批大小），以最大化 token 吞吐量。
 本文适用于需要评估大模型服务部署方案、模型服务吞吐、并行策略和 SLO 约束配置的开发者、性能工程师和容量规划人员。开始前请先完成《[msModeling 安装指南](../install_guide/msmodeling_install_guide.md)》中的环境搭建，并确认目标模型配置可被加载。
@@ -9,7 +9,7 @@
 
 完整场景命令和结果解读见[Throughput Optimizer 渐进式场景案例](throughput_optimizer_scenarios.md)。
 
-## 2 主要场景
+## 2. 主要场景
 
 吞吐优化器可用于硬件规划、SLO 约束下的吞吐寻优、PD 分离部署设计，以及反推「满足目标 QPS 所需最少卡数」的容量规划。按部署形态划分，主要支持以下五类场景：
 
@@ -23,7 +23,7 @@
 
 按评估目标选择模式：评估 P/D 同实例部署的整体吞吐，使用 PD 混部；分别评估两个阶段的处理能力，使用 PD 分离；进一步规划 P/D 实例数量比例，使用 PD 配比。同一实例可使用多个设备，并不限定为单台物理机器。
 
-上述任一场景均可叠加 `--speculative-method {dflash,dspark}` 启用投机解码（MTP 建议使用统一接口 `--speculative-method mtp`），详见 [2.2 叠加投机解码](#叠加投机解码dflash--dspark)。
+上述任一场景均可叠加 `--speculative-method {dflash,dspark}` 启用投机解码（MTP 建议使用统一接口 `--speculative-method mtp`），详见 [2.2.4 叠加投机解码](#224-叠加投机解码dflash--dspark)。
 
 `--max-concurrency` 限制每个优化器实例的并发请求总数，取值为大于等于 1 的整数，默认值 `None` 表示此选项不限制并发数。不设置该选项时，沿用原有搜索策略。
 
@@ -47,7 +47,7 @@ PD 混部按有限批次时间线计算以下指标。设 `C` 为并发请求数
 
 `--ttft-limit` 和 `--tpot-limit` 分别检查 TTFT、TPOT。TPOT 只衡量首 token 之后的平均生成间隔，不包含 TTFT；QPS 和输出吞吐使用整个批次的排空时间，不能由 `TTFT + TPOT × O` 直接换算。PP=1、PP>1、分块 Prefill 和变长输入沿用这些定义，各自的调度时间线决定 `first_i`、`finish_i` 和 `M`。PD 分离的 Decode TPOT 是单独的阶段指标，不使用此处的逐请求混部时间线。
 
-#### 示例
+#### 2.1.1 示例
 
 ```bash
 python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
@@ -64,7 +64,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
 
 本例将每个实例的并发请求数限制为最多 128。实际结果还受 SLO 和显存约束影响。
 
-#### 使用 Prefix Cache
+#### 2.1.2 使用 Prefix Cache
 
 若要在启用 prefix cache 的情况下估算 PD 混部吞吐量，请添加 `--prefix-cache-hit-rate`：
 
@@ -81,7 +81,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --prefix-cache-hit-rate 0.5
 ```
 
-#### 约束
+#### 2.1.3 约束
 
 - `--max-batched-tokens` 设置单个数据并行（DP）副本在一次 Prefill 或混合 Prefill/Decode 步骤中的 token 预算。多个 DP 副本时，优化器会让每个副本独立使用该预算。仅 PD 混部模式未传入时，优化器先使用 `4 * input_length`，如果 Prefill 阶段 OOM，则依次降级为 `2 * input_length` 和 `1 * input_length`。固定长度的 PD 分离和 PD-ratio Prefill 未传入时不设置调度预算，而是按结果行的完整并发建模，以便直接映射到 `text_generate`；为这些服务模拟指定 budget 时，请显式传入该参数。设置预算后，如果 `effective_input_length` 大于当前生效的 `max_batched_tokens`，优化器会自动将 Prefill 拆分为多个分块（chunk）。
 
@@ -91,13 +91,13 @@ PD 分离将 Prefill 与 Decode 阶段拆分为独立的优化运行，适用于
 
 PD 分离 Prefill 未设置 `--max-batched-tokens` 时，不设置组 batch 的 token 上限，并继续按 TTFT、显存等约束搜索并发。显式设置时，该值限制每个 DP 副本中单个 Prefill microbatch 的 token 数；请求按有效 query length 分组后进入 PP 调度，候选的总并发可以大于单组容量。超长输入先拆成 chunk，各 chunk 分别按预算分组。`--max-batched-tokens` 本身不是并发上限。
 
-#### 前置条件
+#### 2.2.1 前置条件
 
 启用 PD 分离需提供：
 
 - `--disagg`：启用 PD 分离
 
-#### Prefill 模式
+#### 2.2.2 Prefill 模式
 
 在 TTFT（Time-to-First-Token，首 token 延迟）约束下优化 Prefill 阶段吞吐量。此模式下应设置 `--disagg` 与 `--ttft-limit`。
 
@@ -114,7 +114,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --ttft-limit 2000
 ```
 
-#### Decode 模式
+#### 2.2.3 Decode 模式
 
 在 TPOT（Time-per-Output-Token，每输出 token 时间）约束下优化 Decode 阶段吞吐量。此模式下应设置 `--disagg` 与 `--tpot-limit`。
 
@@ -131,7 +131,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --tpot-limit 50
 ```
 
-#### 叠加投机解码（Dflash / DSpark）
+#### 2.2.4 叠加投机解码（Dflash / DSpark）
 
 在 PD 混部、PD 分离或 PD 配比场景下，可通过 `--speculative-method {dflash,dspark}` 叠加草稿投机解码建模，评估其对 Decode 吞吐与 TPOT 的影响。与 MTP（`--num-mtp-tokens` 非 0）互斥；`--num-speculative-tokens`、`--acceptance-length`、`--num-draft-layers`、`--draft-model-config-path` 需先设置 `--speculative-method`；DSpark 可选用 `--dspark-markov-rank` / `--dspark-markov-head`（默认 `256` / `vanilla`）。
 
@@ -193,7 +193,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 PD 配比模式分别优化 Prefill 与 Decode 阶段，再根据单实例处理能力计算理论实例配比。当总设备预算可容纳两个阶段时，工具分配整数实例数，并按分配后的 Balanced QPS 对候选方案排序。该模式适用于 Prefill 与 Decode 实例可独立扩缩的 PD 分离服务架构；推荐结果限定于所配置的单实例规模和搜索范围。
 
-#### 前置条件
+#### 2.3.1 前置条件
 
 未设置 `--target-qps` 时，启用 PD 配比需提供以下参数；设置 `--target-qps` 时可同时省略两个单实例设备数参数，自动搜索实例规模（见 2.5）：
 
@@ -201,7 +201,7 @@ PD 配比模式分别优化 Prefill 与 Decode 阶段，再根据单实例处理
 - `--prefill-devices-per-instance`：每个 Prefill 实例的设备数
 - `--decode-devices-per-instance`：每个 Decode 实例的设备数
 
-#### 示例
+#### 2.3.2 示例
 
 ```bash
 python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
@@ -217,14 +217,14 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
     --log-level info
 ```
 
-#### 约束
+#### 2.3.3约束
 
 - `--enable-optimize-prefill-decode-ratio` 不能与 `--disagg` 同时使用。
 - `--prefill-devices-per-instance` 与 `--decode-devices-per-instance` 必须成对指定；仅在设置 `--target-qps` 时允许同时省略，不能只指定其中一个。
 
-#### 实践案例与结果分析
+#### 2.3.4 实践案例与结果分析
 
-##### DeepSeek-V4-Flash PD 配比优化
+##### 2.3.4.1 DeepSeek-V4-Flash PD 配比优化
 
 ###### 案例目标
 
@@ -360,7 +360,7 @@ Overall Best Configuration:
    生成 `512` 个输出 token 时，首 token 之后有 `511` 个 Decode 间隔。理论 PD 配比按 `P Instance:D Instance` 表示，因此 `1.04` 表示理想情况下约需 `1.04` 个 Prefill 实例对应 `1` 个 Decode 实例。在 32 个设备、单实例 16 die 的条件下，`1P + 1D` 是唯一可行的正整数分配，并非对理论配比直接取整所得。推荐配置由分配后的均衡吞吐及配比匹配共同决定，不应以最大可行批大小替代搜索结果。实际部署应使用真实设备预算重新计算。
 4. 日志中所选 Prefill 和 Decode 候选的模拟 `Memory Left` 分别约为 `30.63 GB` 和 `29.75 GB`，均为正值，表明其在当前设备画像和估算方法下通过显存初筛。日志同时提示部分算子没有专用的属性函数，因而按显存带宽受限进行估算；负的 `activation memory` 估算被截断为 `0`。因此性能和显存结果只能作为方案筛选参考，当前摘要也不足以判断具体算子、Cube、Vector、通信或显存带宽瓶颈。模型 revision、软件版本或设备画像变化时，具体数值也可能变化。
 
-##### 无可行配置
+##### 2.3.4.2 无可行配置
 
 以下配置保持 `--num-devices 32` 和显式的单 DP 副本 Prefill token 预算与正常案例一致，将 Prefill 和 Decode 单实例从 `16` die 缩小至 `8` die，并关闭线性层量化。为缩短复现时间，搜索范围收窄为 `TP=2`、`EP=8`、`MOE-DP=1` 和 `Batch=1–8`；该范围调整不是本例判定显存不足的依据。
 
@@ -398,7 +398,7 @@ No PD ratio results found.
 
 本例的退出码为 `0`，但 Decode 和 Prefill 候选的 `Memory Left` 分别为 `-19.19 GB` 和 `-19.55 GB`，两个阶段均无有效候选，因此没有可组合的 P/D 结果。`No PD ratio results found` 也可能由模型加载失败或无有效并行配置触发，排查时应先检查前序警告和错误日志。若确认是显存不足，应优先增加每个实例的设备数、启用与实际部署一致的量化配置，或选择显存更大的设备画像；若显存超限主要来自 `KV cache` 或 `activation memory`，再考虑减小批大小或上下文长度。
 
-##### 参数冲突
+##### 2.3.4.3 参数冲突
 
 PD 配比模式内部已经分别执行 Prefill 与 Decode 优化，不能在上述命令中再添加 `--disagg`，否则会输出：
 
@@ -412,7 +412,7 @@ msmodeling inference throughput-optimizer: error: PD-ratio optimization cannot b
 
 将 KV Cache 卸载（Decode 稀疏 / Prefill 层级）的显存与传输代价建模进寻优，评估开启 offload 后 TTFT、TPOT 与并发上限的变化。当前面向 GLM-5.2 等 DSA indexer 型模型（稀疏窗口自动读取模型 config 的 `index_topk`；indexer 缓存常驻设备、不参与卸载；dense/GQA 模型不支持 Decode offload；PP>1 与 offload 互斥）。
 
-#### 示例
+#### 2.4.1 示例
 
 ```bash
 # offload 开/关配对（固定并发，对比 ΔTPOT；长上下文 offload 走 PD 分离的 Decode 相位）
@@ -423,7 +423,7 @@ msmodeling inference throughput-optimizer zai-org/GLM-5.2 \
   --enable-decode-kv-offload --decode-offload-buffer-multiplier 2.0 --decode-offload-hit-rate 0.85
 ```
 
-#### 说明与约束
+#### 2.4.2 说明与约束
 
 - 稀疏窗口 top-k 从模型 checkpoint config 解析（GLM-5.2 `index_topk=2048`），不是 CLI 参数；config 未声明时开启 Decode offload 会被拒绝。
 - 长上下文（如 80K）Decode offload 场景请使用 `--disagg` 并指定 `--tpot-limit`（示例中 200 为演示值，batch 10 / 80K 的仿真 TPOT 约 151 ms，按实际 SLO 调整）。聚合模式的 Prefill wave 要求单次 forward 覆盖 wave 内全部 token，A3 上 80K 级输入的激活内存即超出设备余量，所有候选 OOM 导致无结果（与是否开启 offload 无关）；聚合模式下也不支持把 `--max-batched-tokens` 压到小于单请求输入长度来规避（开启 offload 时会被显式拒绝）。
@@ -436,7 +436,7 @@ msmodeling inference throughput-optimizer zai-org/GLM-5.2 \
 
 通过 `--target-qps` 启用容量规划，支持与 PD 混部、PD 分离和 PD 配比模式组合使用。
 
-#### 聚合模式
+#### 2.5.1 聚合模式
 
 ```bash
 python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
@@ -448,7 +448,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --target-qps 1000
 ```
 
-#### PD 分离模式
+#### 2.5.2 PD 分离模式
 
 `--disagg` 与容量规划组合使用时，必须恰好指定一个阶段的 SLO，容量推算以该阶段的仿真结果为依据：
 
@@ -472,7 +472,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --target-qps 500
 ```
 
-#### PD 配比模式
+#### 2.5.3 PD 配比模式
 
 ```bash
 # 固定每实例卡数
@@ -498,13 +498,13 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
     --target-qps 500
 ```
 
-#### 实践案例：DeepSeek-V4-Flash 目标 QPS 容量规划
+#### 2.5.4 实践案例：DeepSeek-V4-Flash 目标 QPS 容量规划
 
 本例估算 DeepSeek-V4-Flash 在 A3 设备上达到 `100 req/s` 所需的设备数，TTFT 和 TPOT 上限分别为 `2000 ms` 和 `50 ms`。
 
 省略 P/D 单实例设备数参数后，工具按 `--num-devices 32` 为两个阶段分别搜索 `8、16、32` die 的单实例规模。实例内搜索 `TP={2,4,8}`、`EP={8,16,32}`、`MOE-DP={1,2,4}` 和 `Batch=1–128`。
 
-##### 优化命令
+##### 2.5.4.1 优化命令
 
 ```bash
 python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
@@ -529,7 +529,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
     --log-level info
 ```
 
-##### 容量推算结果
+##### 2.5.4.2 容量推算结果
 
 下表比较 7 组 P/D 单实例规模，容量结果根据阶段日志按 5.3 的公式离线推算。
 
@@ -557,7 +557,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
 | 阶段时延 | TTFT 1826.075 ms | TPOT 39.011 ms |
 | 日志中的模拟 Memory Left | 14.51 GB | 37.12 GB |
 
-##### 容量结果解读
+##### 2.5.4.3 容量结果解读
 
 1. 两侧单实例指标均满足本例的仿真筛选条件。按目标 QPS 独立计算实例数，再取两侧扩容能力的较小值。以下使用显示值演示；实际取整使用未提前舍入的 QPS：
 
@@ -573,7 +573,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
 3. 同一轮的 `16 / 16` 子空间需要 `3P + 3D`、共 `96` die；表中 `8 / 32` 与 `16 / 32` 方案均需 `80` die，在满足同一目标 QPS 时少 `16` die（约 `16.7%`）。这是已覆盖候选中的仿真容量比较，不是实际吞吐提升或任意部署范围内的全局最优结论。
 4. 模拟显存余量为正，表示所选配置通过显存筛选。部署前应使用实际负载验证集群调度、P/D 间 KV 传输和尾时延。
 
-#### 约束
+#### 2.5.5 约束
 
 - `--target-qps` 必须为正数；只要传入即触发容量规划模式。
 - `--num-devices` 变为可选：
@@ -585,7 +585,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
 - 在容量规划模式下，`--tp-sizes`、`--pp-sizes`、`--ep-sizes` 等参数仍用于搜索实例内的并行配置。
 - 容量规划模式下 `--device` 只取第一个设备；传入多个设备时会在日志中给出告警。
 
-## 3 结果说明
+## 3. 结果说明
 
 命令执行成功后，终端会先打印输入配置和最优配置摘要，随后展示候选并行配置表。输出指标包括吞吐量、TTFT、TPOT、并发度，以及模式相关字段（如 QPS 或 PD 配比）。例如 2.1 PD 混部场景输出：
 
@@ -660,7 +660,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
   - PD 分离：在设置相应限制时，分别输出 Prefill 与 Decode 的跨硬件表。
   - PD 配比模式：在 TTFT/TPOT 限制下各设备的最佳均衡 QPS，包含 PD 配比；若设置 `--num-devices`，还可包含 P/D 实例数量。
 
-#### 使用多个 --device 时的示例输出
+#### 3.1.1 使用多个 --device 时的示例输出
 
 指定两个及以上设备画像时，优化器会先为每个配置打印单设备结果，再输出两张跨硬件表：
 
@@ -699,7 +699,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
 
 对于 PD 分离与 PD 配比模式，跨硬件汇总表包含对应阶段或 QPS 相关列。
 
-#### 终端扫描曲线（单设备）
+#### 3.1.2 终端扫描曲线（单设备）
 
 仅评估一个设备配置时，扫描结束后优化器可渲染**终端 ASCII 散点图**，用于查看吞吐量与并发度、延迟在各并行配置下的关系。
 
@@ -771,7 +771,7 @@ PD 配比模式下，摘要改为输出 `Topology`（形如 `xPyD`）、`P QPS`�
 
 若没有任何可行配置，摘要输出 `No feasible configuration found under the given constraints.`，并在日志中给出原因（模型放不下、无 SLO 达标配置、或所有预算超出设备 `comm_grid` 容量）。
 
-## 4 参数
+## 4. 参数
 
 ```bash
 Options:
@@ -995,7 +995,7 @@ KV Cache Offload Options:
 | --decode-devices-per-instance | PD Ratio Optimization Options | 条件必选 | 指定每个 Decode 实例的设备数，与 Prefill 参数成对提供；仅在设置 `--target-qps` 时可同时省略以自动搜索。<br>1. 类型：Int。<br>2. 取值范围：正整数。<br>3. 默认值：无。<br>4. 用于确定 Decode 阶段的并行配置搜索空间。 |
 | --enable-optimize-prefill-decode-ratio | PD Ratio Optimization Options | 可选 | 启用 Prefill/Decode 实例配比优化模式。<br>1. 类型：Bool。<br>2. 取值范围：开关参数。<br>3. 默认值：`False`。<br>4. 不能与 `--disagg` 同时使用。 |
 
-### 搜索维度与范围
+### 4.1 搜索维度与范围
 
 `throughput_optimizer` 根据提供的搜索参数决定搜索维度：
 
@@ -1032,7 +1032,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-30B-A3B --device TEST_DE
 python -m cli.inference.throughput_optimizer Qwen/Qwen3-30B-A3B --device TEST_DEVICE --num-devices 8 --input-length 3500 --output-length 1500 --tpot-limit 50 --ep-sizes 1 2 4 8
 ```
 
-### 性能模型选择
+### 4.2 性能模型选择
 
 `throughput_optimizer` 默认使用解析（Roofline）模型估算算子延迟。通过 `--performance-model` 可切换为基于实测算子 CSV 数据的 profiling 模型：
 

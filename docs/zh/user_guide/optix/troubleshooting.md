@@ -14,10 +14,10 @@
 
 | 变量 | 说明 |
 |------|------|
-| `OPTIX_DEPLOY_PATH` | 可选。部署环境根目录，其 `bin/` 会前置到剥离 msmodeling 虚拟环境后的 PATH；未找到命令时继续搜索原有 PATH。优先于 `config.toml` 的 `[deploy] path_prefix` |
+| `OPTIX_DEPLOY_PATH` | 可选。部署环境根目录，其 `bin/` 会前置到剥离 msModeling 虚拟环境后的 PATH；未找到命令时继续搜索原有 PATH。优先于 `config.toml` 的 `[deploy] path_prefix` |
 | `MIES_INSTALL_PATH` | MindIE 安装根目录，子进程会保留，不用为隔离而改 |
 
-部署根目录优先使用 `OPTIX_DEPLOY_PATH`，其次使用 `config.toml` 的 `[deploy] path_prefix`。命令先从该目录的 `bin/` 查找，再搜索剥离 msmodeling 虚拟环境后的原有 PATH。
+部署根目录优先使用 `OPTIX_DEPLOY_PATH`，其次使用 `config.toml` 的 `[deploy] path_prefix`。命令先从该目录的 `bin/` 查找，再搜索剥离 msModeling 虚拟环境后的原有 PATH。
 
 **日常启动**
 
@@ -40,9 +40,9 @@ msmodeling optix -e vllm -b ais_bench
 
 | 日志 | 含义 | 处理 |
 |------|------|------|
-| `当前未检测到虚拟环境` | 没用 venv 装 msmodeling | 在仓库根目录执行 `uv sync`（会自动创建 `.venv`）；别装到系统 Python，否则 `torch`、`transformers` 会冲掉部署栈 |
+| `当前未检测到虚拟环境` | 没用 venv 装 msModeling | 在仓库根目录执行 `uv sync`（会自动创建 `.venv`）；别装到系统 Python，否则 `torch`、`transformers` 会冲掉部署栈 |
 | `找不到部署命令：vllm` 或 `mindieservice_daemon` | 剥离 venv 后系统 PATH 里没有命令 | 先确认系统已装 vLLM 或 MindIE；必要时设 `OPTIX_DEPLOY_PATH` 或 `[deploy] path_prefix` |
-| `命令 vllm 解析到 msmodeling 虚拟环境` | msmodeling venv 里误装了 vllm | 在该 venv 里 `pip uninstall vllm`，改用系统里的 vLLM |
+| `命令 vllm 解析到 msModeling 虚拟环境` | msModeling venv 里误装了 vllm | 在该 venv 里 `pip uninstall vllm`，改用系统里的 vLLM |
 | `部署命令 vllm → ...` 且路径在系统侧 | 正常 | 不用改 |
 
 <a id="日志级别与查看"></a>

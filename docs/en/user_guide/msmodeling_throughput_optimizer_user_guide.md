@@ -1,6 +1,6 @@
 # Serving Performance Simulation User Guide
 
-## 1 Introduction
+## 1. Introduction
 
 The throughput optimizer is a tool for optimizing throughput under Service Level Objective (SLO) constraints. It automatically searches for the optimal model configuration (parallelism strategy, batch size) under specified SLO constraints (for example, limits on TTFT and TPOT) to maximize token throughput.
 This document is intended for developers, performance engineers, and capacity planners who need to evaluate LLM serving deployment plans, model serving throughput, parallelism strategies, and SLO constraint configurations. Before you start, complete the environment setup described in the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md) and confirm that the target model configuration can be loaded.
@@ -9,7 +9,7 @@ This document uses the Python module entry point `python -m cli.inference.throug
 
 For complete scenario commands and result interpretation, see [Throughput Optimizer Progressive Scenario Cases](throughput_optimizer_scenarios.md).
 
-## 2 Main Scenarios
+## 2. Main Scenarios
 
 The throughput optimizer can be used for hardware planning, throughput optimization under SLO constraints, PD-disaggregation deployment design, and capacity planning that back-calculates the minimum device count required to meet a target QPS. By deployment form, it mainly supports the following scenarios:
 
@@ -23,7 +23,7 @@ The throughput optimizer can be used for hardware planning, throughput optimizat
 
 Choose a mode based on your evaluation goal. To evaluate the overall throughput of P/D deployment on the same instance, use PD aggregation. To evaluate the processing capability of each phase separately, use PD disaggregation. To further plan the ratio of P/D instance counts, use PD ratio. A single instance can use multiple devices and is not limited to a single physical machine.
 
-You can add `--speculative-method {dflash,dspark}` to any of the preceding scenarios to enable speculative decoding. For MTP, you are advised to use the unified interface `--speculative-method mtp`. For details, see [Combining Speculative Decoding (Dflash/DSpark)](#combining-speculative-decoding-dflashdspark).
+You can add `--speculative-method {dflash,dspark}` to any of the preceding scenarios to enable speculative decoding. For MTP, you are advised to use the unified interface `--speculative-method mtp`. For details, see [Combining Speculative Decoding (DFlash/DSpark)](#224-combining-speculative-decoding-dflashdspark).
 
 `--max-concurrency` limits the total number of concurrent requests per optimizer instance. The value is an integer greater than or equal to 1, and the default value `None` means that this option does not limit concurrency. When you do not set this option, the original search strategy applies.
 
@@ -47,7 +47,7 @@ Aggregation mode calculates the following metrics from a finite-batch timeline. 
 
 `--ttft-limit` and `--tpot-limit` check TTFT and TPOT, respectively. TPOT measures only the average generation interval after the first token and does not include TTFT. QPS and output throughput use the drain time of the entire batch. Therefore, you cannot derive them directly from `TTFT + TPOT × O`. PP=1, PP>1, chunked prefill, and variable-length input all follow these definitions, and their respective scheduling timelines determine `first_i`, `finish_i`, and `M`. The Decode TPOT of PD disaggregation is a separate phase metric and does not use the per-request aggregation timeline described here.
 
-#### Example
+#### 2.1.1 Example
 
 ```bash
 python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
@@ -64,7 +64,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
 
 This example limits the number of concurrent requests per instance to at most 128. The actual results are also affected by the SLO and memory constraints.
 
-#### Using Prefix Cache
+#### 2.1.2 Using Prefix Cache
 
 If you want to estimate aggregation throughput with prefix cache enabled, add `--prefix-cache-hit-rate`:
 
@@ -81,7 +81,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --prefix-cache-hit-rate 0.5
 ```
 
-#### Constraints
+#### 2.1.3 Constraints
 
 - `--max-batched-tokens` sets the token budget for one prefill or mixed prefill/decode step of a single data parallelism (DP) replica. With multiple DP replicas, the optimizer lets each replica use this budget independently. When the parameter is not passed in PD aggregation mode, the optimizer first uses `4 * input_length` and, if the prefill phase runs out of memory (OOM), falls back to `2 * input_length` and then `1 * input_length` in sequence. When the parameter is not passed for fixed-length PD disaggregation and PD-ratio prefill, no scheduling budget is set. Instead, the optimizer models the full concurrency of the result row so that the result maps directly to `text_generate`. To specify a budget for these serving simulations, pass the parameter explicitly. After you set the budget, if `effective_input_length` is greater than the effective `max_batched_tokens`, the optimizer automatically splits prefill into chunks.
 
@@ -91,13 +91,13 @@ Disaggregation mode separates prefill and decode phases into independent optimiz
 
 When `--max-batched-tokens` is not set for PD disaggregation prefill, no token limit is set for group batching, and the optimizer continues to search concurrency under constraints such as TTFT and memory. When you set it explicitly, the value limits the number of tokens in a single prefill microbatch in each DP replica. After requests are grouped by effective query length, they enter PP scheduling, and the total concurrency of a candidate can exceed the capacity of a single group. Oversized inputs are split into chunks first, and each chunk is grouped by budget separately. `--max-batched-tokens` itself is not a concurrency limit.
 
-#### Prerequisites
+#### 2.2.1 Prerequisites
 
 To enable disaggregation mode, you must provide:
 
 - `--disagg`: Enables disaggregation mode.
 
-#### Prefill Mode
+#### 2.2.2 Prefill Mode
 
 Optimize prefill phase throughput under the Time-to-First-Token (TTFT) constraint, where TTFT is the first-token latency. In this mode, set both `--disagg` and `--ttft-limit`.
 
@@ -114,7 +114,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --ttft-limit 2000
 ```
 
-#### Decode Mode
+#### 2.2.3 Decode Mode
 
 Optimize decode phase throughput under Time-per-Output-Token (TPOT) constraints. In this mode, set both `--disagg` and `--tpot-limit`.
 
@@ -131,7 +131,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --tpot-limit 50
 ```
 
-#### Combining Speculative Decoding (Dflash/DSpark)
+#### 2.2.4 Combining Speculative Decoding (DFlash/DSpark)
 
 In PD aggregation, PD disaggregation, or PD ratio scenarios, you can add draft-based speculative decoding modeling through `--speculative-method {dflash,dspark}` to evaluate its impact on decode throughput and TPOT. This option is mutually exclusive with MTP (a non-zero `--num-mtp-tokens`). `--num-speculative-tokens`, `--acceptance-length`, `--num-draft-layers`, and `--draft-model-config-path` require `--speculative-method` to be set first. For DSpark, you can optionally use `--dspark-markov-rank` and `--dspark-markov-head` (defaults: 256 and `vanilla`).
 
@@ -193,7 +193,7 @@ Notes:
 
 PD ratio mode optimizes the prefill and decode phases separately, and then calculates the theoretical instance ratio based on the processing capability of a single instance. When the total device budget can accommodate both phases, the tool allocates an integer number of instances and ranks the candidates by the allocated Balanced QPS. This mode applies to disaggregated serving architectures where prefill and decode instances can be scaled independently. The recommended result is limited to the configured single-instance scale and search scope.
 
-#### Prerequisites
+#### 2.3.1 Prerequisites
 
 When `--target-qps` is not set, enabling PD ratio requires the following parameters. When `--target-qps` is set, you can omit both single-instance device count parameters at the same time to automatically search the instance scale (see 2.5):
 
@@ -201,7 +201,7 @@ When `--target-qps` is not set, enabling PD ratio requires the following paramet
 - `--prefill-devices-per-instance`: number of devices per prefill instance
 - `--decode-devices-per-instance`: number of devices per decode instance
 
-#### Example
+#### 2.3.2 Example
 
 ```bash
 python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
@@ -217,14 +217,14 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
     --log-level info
 ```
 
-#### Constraints
+#### 2.3.3 Constraints
 
 - `--enable-optimize-prefill-decode-ratio` cannot be used together with `--disagg`.
 - `--prefill-devices-per-instance` and `--decode-devices-per-instance` must be specified as a pair. You can omit both only when `--target-qps` is set. Do not specify just one of them.
 
-#### Practice Case and Result Analysis
+#### 2.3.4 Practice Case and Result Analysis
 
-##### DeepSeek-V4-Flash PD Ratio Optimization
+##### 2.3.4.1 DeepSeek-V4-Flash PD Ratio Optimization
 
 ###### Case Objective
 
@@ -360,7 +360,7 @@ Overall Best Configuration:
    When generating 512 output tokens, there are 511 decode intervals after the first token. The theoretical PD ratio is expressed as `P Instance:D Instance`. Therefore, 1.04 means that ideally about 1.04 prefill instances correspond to 1 decode instance. Under the conditions of 32 devices and 16 dies per instance, `1P + 1D` is the only feasible positive-integer allocation and is not obtained by directly rounding the theoretical ratio. The recommended configuration is determined jointly by the allocated balanced throughput and the ratio match. Do not replace the search result with the maximum feasible batch size. Actual deployment should be recalculated with the real device budget.
 4. The simulated `Memory Left` of the selected prefill and decode candidates in the log is about 30.63 GB and 29.75 GB, respectively. Both are positive, indicating that they pass the initial memory screening under the current device profile and estimation method. The log also notes that some operators have no dedicated attribute function and are therefore estimated as memory-bandwidth-limited. Negative `activation memory` estimates are truncated to 0. Therefore, the performance and memory results can only be used as a reference for plan screening, and the current summary is not sufficient to determine the specific operator, Cube, Vector, communication, or memory bandwidth bottleneck. The specific values may also change when the model revision, software version, or device profile changes.
 
-##### No Feasible Configuration
+##### 2.3.4.2 No Feasible Configuration
 
 The following configuration keeps `--num-devices 32` and the explicit single-DP-replica prefill token budget consistent with the normal case, shrinks the prefill and decode single instance from 16 dies to 8 dies, and disables linear layer quantization. To shorten the reproduction time, the search range is narrowed to `TP=2`, `EP=8`, `MOE-DP=1`, and `Batch=1 to 8`. This range adjustment is not the basis for determining insufficient memory in this example.
 
@@ -398,7 +398,7 @@ No PD ratio results found.
 
 In this example, the exit code is 0, but the `Memory Left` of the decode and prefill candidates is -19.19 GB and -19.55 GB, respectively. Neither phase has a valid candidate. Therefore, there is no combinable P/D result. `No PD ratio results found` may also be triggered by model loading failure or the absence of a valid parallelism configuration. Therefore, check the preceding warnings and error logs first during troubleshooting. If you confirm insufficient memory, first increase the number of devices per instance, enable a quantization configuration consistent with the actual deployment, or choose a device profile with more memory. If the memory overrun mainly comes from `KV cache` or `activation memory`, then consider reducing the batch size or context length.
 
-##### Parameter Conflict
+##### 2.3.4.3 Parameter Conflict
 
 PD ratio mode already performs prefill and decode optimization separately internally. Therefore, you cannot add `--disagg` to the preceding command. Otherwise, it outputs:
 
@@ -412,7 +412,7 @@ Remove `--disagg` and rerun the PD ratio command. This conflict triggers paramet
 
 Models the memory and transfer costs of KV cache offloading (Decode sparse/Prefill layerwise) into the search. Therefore, you can evaluate how TTFT, TPOT and the concurrency ceiling change with offload enabled. Currently targets DSA indexer-style models such as GLM-5.2 (the sparse window is read automatically from the model config `index_topk`, the indexer cache stays on device and is not offloaded, dense/GQA models do not support Decode offload, and PP>1 is mutually exclusive with offload).
 
-#### Example
+#### 2.4.1 Example
 
 ```bash
 # Offload on/off pair (fixed concurrency, compare delta TPOT, and long-context offload goes through the decode phase of PD disaggregation)
@@ -423,7 +423,7 @@ msmodeling inference throughput-optimizer zai-org/GLM-5.2 \
   --enable-decode-kv-offload --decode-offload-buffer-multiplier 2.0 --decode-offload-hit-rate 0.85
 ```
 
-#### Notes and Constraints
+#### 2.4.2 Notes and Constraints
 
 - The sparse window top-k is resolved from the model checkpoint config (GLM-5.2 `index_topk=2048`) and is not a CLI flag. Enabling Decode offload is rejected when the config declares none.
 - For long-context (such as 80K) decode offload scenarios, use `--disagg` and specify `--tpot-limit` (200 in the example is a demonstration value, and the simulated TPOT for batch 10/80K is about 151 ms. Therefore, adjust it according to the actual SLO). In aggregation mode, the prefill wave requires a single forward pass to cover all tokens in the wave. On A3, the activation memory of an 80K-level input alone exceeds the device margin, and all candidates run out of memory (OOM), resulting in no results (regardless of whether offload is enabled). Aggregation mode also does not support reducing `--max-batched-tokens` below the input length of a single request to work around this (any such setting is explicitly rejected when offload is enabled).
@@ -436,7 +436,7 @@ Capacity planning mode estimates the minimum number of devices required to meet 
 
 You enable capacity planning through `--target-qps`, and can combine it with PD aggregation, PD disaggregation, and PD ratio modes.
 
-#### Aggregation Mode
+#### 2.5.1 Aggregation Mode
 
 ```bash
 python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
@@ -448,7 +448,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --target-qps 1000
 ```
 
-#### PD Disaggregation Mode
+#### 2.5.2 PD Disaggregation Mode
 
 When you combine `--disagg` with capacity planning, you must specify exactly one phase SLO, and the capacity back-calculation uses the simulation results of that phase as the basis:
 
@@ -472,7 +472,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-32B \
     --target-qps 500
 ```
 
-#### PD Ratio Mode
+#### 2.5.3 PD Ratio Mode
 
 ```bash
 # Fixed devices per instance
@@ -498,13 +498,13 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
     --target-qps 500
 ```
 
-#### Practice Case: DeepSeek-V4-Flash Target QPS Capacity Planning
+#### 2.5.4 Practice Case: DeepSeek-V4-Flash Target QPS Capacity Planning
 
 This example estimates the number of devices required for DeepSeek-V4-Flash to reach 100 req/s on A3 devices, with TTFT and TPOT upper limits of 2000 ms and 50 ms, respectively.
 
 After you omit the P/D single-instance device count parameters, the tool searches the single-instance scale of 8, 16, and 32 dies for each phase based on `--num-devices 32`. Within an instance, it searches `TP={2,4,8}`, `EP={8,16,32}`, `MOE-DP={1,2,4}`, and `Batch=1 to 128`.
 
-##### Optimization Command
+##### 2.5.4.1 Optimization Command
 
 ```bash
 python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
@@ -529,7 +529,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V4-Flash \
     --log-level info
 ```
 
-##### Capacity Back-Calculation Results
+##### 2.5.4.2 Capacity Back-Calculation Results
 
 The following table compares 7 groups of P/D single-instance scales. The capacity results are back-calculated offline according to the formulas in 5.3 based on the phase logs.
 
@@ -557,7 +557,7 @@ Among these 7 covered candidate groups, the first-ranked configuration is as fol
 | Phase latency | TTFT 1826.075 ms | TPOT 39.011 ms |
 | Simulated Memory Left in the log | 14.51 GB | 37.12 GB |
 
-##### Interpretation of the Capacity Results
+##### 2.5.4.3 Interpretation of the Capacity Results
 
 1. The single-instance metrics of both sides meet the simulation filter conditions of this example. Calculate the number of instances independently for the target QPS, and then take the smaller scaling capability of the two sides. The following uses displayed values for demonstration. The actual rounding uses QPS values that are not rounded in advance:
 
@@ -573,7 +573,7 @@ Among these 7 covered candidate groups, the first-ranked configuration is as fol
 3. The `16 / 16` subspace in the same run requires `3P + 3D`, a total of 96 dies. Both the `8 / 32` and `16 / 32` plans in the table require 80 dies, which is 16 dies fewer (about 16.7%) while meeting the same target QPS. This is a simulation capacity comparison among the covered candidates, not an actual throughput improvement or a globally optimal conclusion within any deployment scope.
 4. The simulated memory margin is positive, indicating that the selected configuration passes the memory screening. Before deployment, use the actual workload to validate cluster scheduling, KV transfer between P and D, and tail latency.
 
-#### Constraints
+#### 2.5.5 Constraints
 
 - `--target-qps` must be a positive number. Passing it always triggers capacity planning mode.
 - `--num-devices` becomes optional:
@@ -585,7 +585,7 @@ Among these 7 covered candidate groups, the first-ranked configuration is as fol
 - In capacity planning mode, parameters such as `--tp-sizes`, `--pp-sizes`, and `--ep-sizes` are still used to search the parallelism configuration within an instance.
 - In capacity planning mode, `--device` takes only the first device. When you pass multiple devices, the tool logs a warning.
 
-## 3 Result Information
+## 3. Result Information
 
 After the command runs successfully, the terminal first prints the input configuration and the best configuration summary, then displays the candidate parallel configuration table. The output metrics include throughput, TTFT, TPOT, concurrency, and mode-specific fields (such as QPS or PD ratio). For example, the following is the output of the 2.1 PD aggregation scenario:
 
@@ -660,7 +660,7 @@ Behavior:
   - Disaggregation: separate prefill and decode cross-hardware tables when the corresponding limits are set.
   - PD ratio: best balanced QPS per device under TTFT/TPOT limits, including PD ratio and optional P/D instance counts when `--num-devices` is set.
 
-#### Example Output When Using Multiple `--device` Values
+#### 3.1.1 Example Output When Using Multiple `--device` Values
 
 When two or more device profiles are specified, the optimizer prints per-device results for each profile, followed by two additional cross-hardware tables:
 
@@ -699,7 +699,7 @@ A ranked table of the best configuration per device under the active SLO constra
 
 For PD Disaggregation and PD Ratio modes, the cross-hardware summary tables contain the corresponding phase-specific or QPS-related columns.
 
-#### Terminal Sweep Curves (Single Device)
+#### 3.1.2 Terminal Sweep Curves (Single Device)
 
 When exactly one device profile is evaluated, the optimizer can render **terminal ASCII scatter plots** after the sweep completes. These plots help inspect how throughput relates to concurrency and latency across parallel configurations.
 
@@ -771,7 +771,7 @@ In PD ratio mode, the summary reports `Topology` (in the form `xPyD`), `P QPS`, 
 
 If no feasible configuration exists, the summary outputs `No feasible configuration found under the given constraints.` and logs the reason (the model does not fit, no configuration meets the SLO, or all budgets exceed the `comm_grid` capacity of the device).
 
-## 4 Parameters
+## 4. Parameters
 
 ```bash
 Options:
@@ -995,7 +995,7 @@ The main parameters are described as follows:
 | --decode-devices-per-instance | PD Ratio Optimization Options | Conditionally required | Specifies the number of devices for each decode instance. Provide it together with the prefill parameter. You can omit both only when `--target-qps` is set, so that the instance scale is searched automatically.<br>1. Type: Int.<br>2. Value range: positive integer.<br>3. Default: none.<br>4. Determines the parallelism configuration search space for the decode phase. |
 | --enable-optimize-prefill-decode-ratio | PD Ratio Optimization Options | Optional | Enables the prefill/decode instance ratio optimization mode.<br>1. Type: Bool.<br>2. Value range: switch parameter.<br>3. Default: `False`.<br>4. Cannot be used together with `--disagg`. |
 
-### Search Dimensions and Ranges
+### 4.1 Search Dimensions and Ranges
 
 `throughput_optimizer` determines the search dimensions based on the provided search arguments:
 
@@ -1032,7 +1032,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-30B-A3B --device TEST_DE
 python -m cli.inference.throughput_optimizer Qwen/Qwen3-30B-A3B --device TEST_DEVICE --num-devices 8 --input-length 3500 --output-length 1500 --tpot-limit 50 --ep-sizes 1 2 4 8
 ```
 
-### Performance Model Selection
+### 4.2 Performance Model Selection
 
 `throughput_optimizer` uses the analytic (Roofline) model to estimate operator latency by default. You can switch to the profiling model backed by measured operator CSV data through `--performance-model`:
 
@@ -1047,7 +1047,7 @@ python -m cli.inference.throughput_optimizer Qwen/Qwen3-30B-A3B --device ATLAS_8
     --profiling-database-path tensor_cast/performance_model/profiling_database/data/ATLAS_800_A3_752T_128G_DIE/vllm_ascend/vllm0.18.0_torch2.9.0_cann8.5/
 ```
 
-## 5 Additional Notes
+## 5. Additional Notes
 
 ### 5.1 How to Calculate the Performance Metrics in Aggregation Mode
 

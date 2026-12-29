@@ -15,7 +15,7 @@ This document summarizes the currently supported model types and simulation feat
   - [OptiX Plugin Developer Guide](../msmodeling_optix_plugin_user_guide.md)
 - For experimental serving simulation capabilities, see the [Fine-Grained Serving Simulation User Guide](../msmodeling_serving_cast_simulation_user_guide.md).
 
-## Currently Supported Models
+## 1. Currently Supported Models
 
 > Note: OptiX supports all models that can be deployed on target serving frameworks and is not limited to the model scope in the following table.
 
@@ -33,9 +33,9 @@ This document summarizes the currently supported model types and simulation feat
 | Image generation/editing models | Diffusers DiT image models | FLUX.1-dev, Qwen-Image-Edit |
 | Video generation models | Diffusers DiT video models | Wan, HunyuanVideo, HunyuanVideo1.5 |
 
-## Feature Support
+## 2. Feature Support
 
-### Model Inference Performance Simulation
+### 2.1 Model Inference Performance Simulation
 
 | Feature | Description |
 | --- | --- |
@@ -61,7 +61,7 @@ This document summarizes the currently supported model types and simulation feat
 | Parallel CFG simulation | Models the cross-device collaboration and result aggregation behavior when the two CFG paths execute in parallel, and analyzes the benefit of parallel guidance over serial execution. |
 | DiT cache simulation | Models the cache strategy that reuses intermediate results by sampling step and block range during denoising, and evaluates the impact of the effective cache range on total time. |
 
-### Serving Performance Simulation
+### 2.2 Serving Performance Simulation
 
 | Feature | Description |
 | --- | --- |
@@ -83,7 +83,7 @@ This document summarizes the currently supported model types and simulation feat
 | Result visualization and export | Outputs candidate configuration curves, raw optimization results, and operator-level traces for comparing different parallelism and batch combinations. |
 | KV Cache Offload modeling | Models the memory and transfer costs of decode sparse/prefill layerwise KV cache offloading into the throughput search, evaluating TTFT, TPOT, and concurrency-ceiling changes when offload is enabled. Currently targets DSA indexer-style models such as GLM-5.2 (the sparse window is read from the model configuration, the indexer cache stays on device and does not participate in offloading, and PP>1 is mutually exclusive). |
 
-### Fine-Grained Serving Simulation
+### 2.3 Fine-Grained Serving Simulation
 
 > Note: This module is an experimental feature. See the [Fine-Grained Serving Simulation User Guide](../msmodeling_serving_cast_simulation_user_guide.md).
 
@@ -94,7 +94,7 @@ This document summarizes the currently supported model types and simulation feat
 | System metrics output | Aggregates request-level and system-level simulation results and outputs service metrics such as TTFT, TPOT, throughput, and E2E latency. |
 | Profiling collection | Collects profiling data during simulation for further analysis of operator latency and system behavior. |
 
-### Web UI
+### 2.4 Web UI
 
 | Feature | Description |
 | --- | --- |
@@ -104,7 +104,7 @@ This document summarizes the currently supported model types and simulation feat
 | Command preview and task cache | Supports previewing configuration results before running, and caches the results, logs, and detail cases of historical tasks. |
 | Result display and export | Parses simulation logs and generates charts, tables, memory analysis, bandwidth bottlenecks, and operator details, supporting Excel export. |
 
-### Measurement-Based Serving Optimization
+### 2.5 Measurement-Based Serving Optimization
 
 | Feature | Description |
 | --- | --- |

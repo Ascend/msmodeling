@@ -12,7 +12,7 @@ flowchart TB
         D["D · 工作节点"]
     end
     common --> env["② 各节点：准备 NPU、vLLM Ascend 容器和模型"]
-    A --> tools["③ A 节点：安装 msmodeling / OptiX"]
+    A --> tools["③ A 节点：安装 msModeling / OptiX"]
     tools --> agent["④ Agent 方式：安装 Agent，由其准备 AISBench"]
     tools --> cli["④ 命令行方式：安装 AISBench"]
     A -. "SSH 管理部署" .-> B
@@ -102,7 +102,7 @@ docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
 
 工具通过 SSH 登录宿主机并操作容器。下面示例映射每台机器的 16 个设备节点（0～15），卡号不同时修改对应 `--device`。
 
-示例在四台宿主机创建并挂载 `/data/msmodeling`，容器内路径为 `/workspace/msmodeling`。只需在 A 节点安装 msmodeling 和 OptiX。目录可自定义，需同步修改挂载命令和后续路径。
+示例在四台宿主机创建并挂载 `/data/msmodeling`，容器内路径为 `/workspace/msmodeling`。只需在 A 节点安装 msModeling 和 OptiX。目录可自定义，需同步修改挂载命令和后续路径。
 
 A 节点的容器需要挂载第 1 节准备的 SSH 密钥目录。示例命令也在其他节点挂载同一路径；如不需要，可在 B、C、D 节点删除该挂载行。容器名称 `optix-pd` 也可自定义；修改后同步替换所有 `docker exec` 命令及寻优配置中的容器名称。本文将宿主机 `/mnt/share/weights` 挂载到容器内的相同路径。
 
@@ -158,9 +158,9 @@ done
 
 在 A 节点宿主机执行 `docker exec -it optix-pd bash` 进入容器，以下命令在容器中执行。
 
-### 4.1 下载 msmodeling 工具
+### 4.1 下载 msModeling 工具
 
-msmodeling 就是包含 OptiX 和寻优 Skill 的工具仓库。下面将主仓 master 下载到上一节创建的挂载目录：
+msModeling 就是包含 OptiX 和寻优 Skill 的工具仓库。下面将主仓 master 下载到上一节创建的挂载目录：
 
 ```bash
 git clone --branch master https://gitcode.com/Ascend/msmodeling.git /tmp/msmodeling-source
@@ -174,7 +174,7 @@ cd /workspace/msmodeling
 
 安装依赖可能需要一段时间。下载较慢时，可使用国内 PyPI 镜像：`export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`。部分依赖有独立下载源。
 
-先按 [uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)安装 uv，然后在 msmodeling 仓库根目录执行：
+先按 [uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)安装 uv，然后在 msModeling 仓库根目录执行：
 
 ```bash
 uv sync
@@ -204,7 +204,7 @@ export PATH="/opt/optix-deploy/bin:$PATH"
 
 ### 4.4 验证部署命令
 
-命令行方式在完成 4.3 后保持环境变量生效，在 msmodeling 仓库根目录执行。Agent 方式可交由 Agent 检查：
+命令行方式在完成 4.3 后保持环境变量生效，在 msModeling 仓库根目录执行。Agent 方式可交由 Agent 检查：
 
 ```bash
 uv run python - <<'PY'

@@ -18,7 +18,7 @@ msmodeling optix [options]
 
 ### 1.2 注意事项
 
-- 启动寻优前，确认 `vllm` 或 `mindie` 以及 `ais_bench` 或 `vllm_benchmark` 已在系统部署环境里能正常运行，且未部署在 msmodeling 虚拟环境中。
+- 启动寻优前，确认 `vllm` 或 `mindie` 以及 `ais_bench` 或 `vllm_benchmark` 已在系统部署环境里能正常运行，且未部署在 msModeling 虚拟环境中。
 - 配置文件如 `config.toml` 中的模型路径、端口、数据集路径和服务启动参数需与实际部署环境保持一致，请参见[配置文件说明](configuration.md#7-配置文件说明)。
 - 服务化实测寻优会反复拉起服务化框架并执行测评，耗时通常较长（4-10h），建议在独占或资源稳定的环境中运行。
 - 环境隔离异常时，日志前缀 `[optix/env]` 会给出原因与修复建议，请参见[环境变量与排障](troubleshooting.md#环境变量与排障)。

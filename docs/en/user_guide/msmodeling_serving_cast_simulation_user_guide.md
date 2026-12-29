@@ -2,7 +2,7 @@
 
 > **Experimental feature**: The fine-grained serving simulation capability described in this guide is still under continuous iteration. Interfaces and behavior may change, and the simulation results are for evaluation reference only.
 
-## 1 Introduction
+## 1. Introduction
 
 The ServingCast simulation is based on YAML configuration. It simulates end-to-end serving scenarios with multiple instances and requests, and outputs system-level metrics such as throughput and latency (TTFT, TPOT). It describes instance groups, model architecture, request workload, and serving limits through YAML configuration, and outputs performance metrics such as TTFT, TPOT, throughput, and request count, helping you analyze service capacity and configuration bottlenecks before actual deployment.
 
@@ -19,11 +19,11 @@ The ServingCast simulation is based on YAML configuration. It simulates end-to-e
 - Support for heterogeneous instance groups
 - Comprehensive metrics: end-to-end latency, TTFT, TPOT, and token throughput
 
-## 2 Environment Requirements
+## 2. Environment Requirements
 
 Before running a ServingCast simulation, complete the environment setup (Python 3.10+ recommended). For details, see the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md).
 
-## 3 Input Configuration
+## 3. Input Configuration
 
 The service simulation relies on two YAML configuration files:
 
@@ -43,7 +43,7 @@ The service simulation relies on two YAML configuration files:
 | multi-process prediction | Not supported yet. Set `model_config.enable_multi_process: false`. |
 | Mixed Prefill/Decode in the same step | Serially split into homogeneous Prefill-only and Decode-only invocations. This does not represent real mixed-batch latency. |
 
-## 4 Running Simulation
+## 4. Running Simulation
 
 Its general usage is shown below:
 

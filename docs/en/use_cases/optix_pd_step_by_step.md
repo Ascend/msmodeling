@@ -16,7 +16,7 @@ If the complete PD service is already deployed and you only need to adjust the b
 
 <a id="preparing-the-environment-and-configuration-files"></a>
 
-## 1 Preparing the Environment and Configuration Files
+## 1. Preparing the Environment and Configuration Files
 
 First install OptiX as described in [Environment Preparation and Installation](../user_guide/optix/plugin_and_modes.md#2-environment-preparation-and-installation), and confirm that `vllm` and the benchmark tool you choose are available in the runtime environment.
 
@@ -24,7 +24,7 @@ This document uses `vllm_benchmark` as an example, with 16 devices, 4 devices pe
 
 <a id="step-1-searching-for-pd-serving-parameters"></a>
 
-## 2 Searching for P/D Serving Parameters
+## 2. Searching for P/D Serving Parameters
 
 <a id="1-setting-common-serving-information-and-the-run-mode"></a>
 
@@ -272,7 +272,7 @@ For the actual deployment, look at `instances.prefill` and `instances.decode`. T
 
 <a id="step-2-deploying-p-and-d-instances-and-the-proxy"></a>
 
-## 3 Deploying P and D Instances and the Proxy
+## 3. Deploying P and D Instances and the Proxy
 
 After you obtain the search results, deploy in the following order:
 
@@ -290,7 +290,7 @@ curl http://<proxy-host>:<proxy-port>/v1/models
 
 <a id="step-3-fine-tuning-the-complete-pd-service"></a>
 
-## 4 Fine-Tuning the Complete PD Service
+## 4. Fine-Tuning the Complete PD Service
 
 <a id="1-specifying-the-proxy-address-and-the-fine-tuning-range"></a>
 
@@ -369,7 +369,7 @@ This phase first measures the initial load and then tries to adjust the concurre
 
 <a id="faq"></a>
 
-## 5 FAQ
+## 5. FAQ
 
 | Symptom | Check Method |
 |---|---|

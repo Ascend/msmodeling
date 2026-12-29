@@ -2,7 +2,7 @@
 
 This document uses the same DeepSeek-V3.1 model to run the PD co-deployment, quantization, parallel strategy search, MTP, PD disaggregation, and PD ratio cases in sequence. Each section describes the service purpose, parameter meanings, complete commands, and a brief interpretation of the results.
 
-## 1 Preparation and Scenario Index
+## 1. Preparation and Scenario Index
 
 First complete the environment configuration in the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md). All cases use the following model, device profile, and request lengths:
 
@@ -27,7 +27,7 @@ If the model configuration has been downloaded locally through ModelScope, repla
 
 TTFT is the first token latency, and TPOT is the average output token interval after the first token. Throughput for co-deployment and Decode is expressed in output token/s. Throughput for Prefill is expressed in processed input token/s. The following values are simulation results.
 
-## 2 Basic PD Co-Deployment
+## 2. Basic PD Co-Deployment
 
 Use this case when Prefill and Decode share one service instance to estimate throughput under the specified request lengths and TPOT. An instance can use multiple devices. This first step searches only TP and keeps the default EP and MoE-DP configuration.
 
@@ -51,7 +51,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **Parameter relationships**: Request lengths and the number of devices are positive integers. TP candidates must satisfy the model and device partition constraints. `concurrency` is the total concurrency of the instance, and `batch_size` is the local batch size. In the cases in this document, where PP=1, the total concurrency is calculated as `batch_size × DP`.
 
-## 3 W8A8C8 Quantization
+## 3. W8A8C8 Quantization
 
 Use this case to evaluate the impact of quantization on throughput and memory under the same number of devices and request lengths. This section keeps the TP search range of section 2 and changes only the two quantization settings.
 
@@ -73,7 +73,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **Result interpretation**: This configuration satisfies the TPOT limit of `50 ms`. When you compare it with section 2, also observe `Throughput`, `weight_GB`, `kv_cache_GB`, and the feasible concurrency to determine the impact of quantization under the current workload.
 
-## 4 TP/EP/MoE-DP Parallel Strategy Search
+## 4. TP/EP/MoE-DP Parallel Strategy Search
 
 Use this case to further select the MoE parallel strategy for DeepSeek-V3.1. It expands three search dimensions on top of the quantization case:
 
@@ -98,7 +98,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **Run summary and interpretation**: The optimal result remains `TP=8`, `DP=8`, `EP=64`, and `MoE-DP=1`, with a throughput of `2195.50 token/s` and a TPOT of `49.34 ms`. Among the candidates covered in this section, expanding the EP/MoE-DP search range does not change the recommended configuration of section 3. You can compare other candidates in the ranking table.
 
-## 5 MTP Speculative Decoding
+## 5. MTP Speculative Decoding
 
 Use this case when the model supports MTP and you want to evaluate the impact of multi-token prediction on service throughput. The current mainline configures MTP through the unified speculative interface:
 
@@ -133,7 +133,7 @@ In this example, `n=3` and `A=2`. Therefore, each round outputs `1 + 2 = 3` toke
 
 **Result interpretation**: This configuration satisfies the TPOT limit of `50 ms`. MTP increases the prediction workload of each forward pass while increasing the average number of output tokens. On this basis, the optimizer searches for the concurrency again and calculates throughput. TTFT is still reported as the first token metric of the co-deployment service.
 
-## 6 PD Disaggregation
+## 6. PD Disaggregation
 
 Use this case when Prefill and Decode are deployed independently to find the parallelism and concurrency of both phases separately. It keeps W8A8C8, disables MTP, adds `--disagg`, and sets the TTFT and TPOT limits separately.
 
@@ -155,7 +155,7 @@ python -m cli.inference.throughput_optimizer deepseek-ai/DeepSeek-V3.1 \
 
 **Result interpretation**: The two phases satisfy `TTFT <= 2000 ms` and `TPOT <= 50 ms` respectively. Prefill and Decode recommend different TP and concurrency values. Therefore, they suit different instance configurations. Prefill throughput counts input tokens, and Decode throughput counts output tokens. The phase QPS of both is used to plan the P/D capability ratio in the next step.
 
-## 7 PD Ratio
+## 7. PD Ratio
 
 Use this case to plan the number of instances that meet the target request QPS after the scale of a single P/D instance is determined. This section sets the scale of a single P instance and a single D instance to `32` devices each and continues to use the same model, quantization configuration, and request lengths.
 

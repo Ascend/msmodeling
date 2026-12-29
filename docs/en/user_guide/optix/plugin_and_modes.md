@@ -4,9 +4,9 @@
 
 <a id="3-plugin-support"></a>
 
-## 1 Plugin Support
+## 1. Plugin Support
 
-Measurement-based serving optimization supports user-defined search parameter configuration and benchmark tools. You only need to adapt the plugin mode and register the corresponding plugin. Built-in plugins are released with the `optix` package and can be selected directly through `-e`/`-b`. You can also integrate custom plugins through the plugin mode.
+Measurement-based serving optimization supports user-defined search parameter configuration and benchmark tools. You only need to adapt the plugin mode and register the corresponding plugin. Built-in plugins are released with the `OptiX` package and can be selected directly through `-e`/`-b`. You can also integrate custom plugins through the plugin mode.
 
 **Built-in Plugins**:
 
@@ -35,7 +35,7 @@ Before you use `-b aisbench_auto`, prepare the `aisbench_test.py` file of the ex
 
 <a id="4-environment-preparation-and-installation"></a>
 
-## 2 Environment Preparation and Installation
+## 2. Environment Preparation and Installation
 
 <a id="environment-isolation-principles"></a>
 
@@ -43,7 +43,7 @@ Before you use `-b aisbench_auto`, prepare the `aisbench_test.py` file of the ex
 
 Confirm that vLLM/MindIE is deployed on the system. For example, in a vLLM serving container, install the OptiX measurement-based serving optimization tool. You are advised to install it in a virtual environment. Run `uv sync` in the repository root directory to automatically create `.venv` and complete the installation.
 
-Installing msmodeling also installs packages such as `torch` and `transformers`. If you install msmodeling in the system Python, it may conflict with the `torch` and `transformers` versions already installed in the system, which causes the following problems:
+Installing msModeling also installs packages such as `torch` and `transformers`. If you install msModeling in the system Python, it may conflict with the `torch` and `transformers` versions already installed in the system, which causes the following problems:
 
 - vLLM or MindIE fails to start or reports inference errors.
 - The versions do not match those verified on the Ascend inference stack.
@@ -59,7 +59,7 @@ uv sync
 ```
 
 > [!WARNING]
-> Do not install deployment packages such as `vllm` and `mindie_llm` with `pip install` in the msmodeling virtual environment, and do not install msmodeling in a system Python without a venv. If you have any questions, see [Recommended Practice: Environment and Deployment Stack for Serving Optimization Through Real-World Testing](../../install_guide/msmodeling_optix_env_and_deployment_stack.md).
+> Do not install deployment packages such as `vllm` and `mindie_llm` with `pip install` in the msModeling virtual environment, and do not install msModeling in a system Python without a venv. If you have any questions, see [Recommended Practice: Environment and Deployment Stack for Measurement-Based Serving Optimization](../../install_guide/msmodeling_optix_env_and_deployment_stack.md).
 
 <a id="installation-verification"></a>
 
@@ -81,7 +81,7 @@ uv pip uninstall msmodeling
 
 <a id="5-quick-start"></a>
 
-## 3 Quick Start
+## 3. Quick Start
 
 For complete operations for single-node standard optimization, see the [Single-Node Standard Optimization Guide](../../quick_start/optix_single_node.md).
 
@@ -99,7 +99,7 @@ For complete operations for single-node standard optimization, see the [Single-N
 
 <a id="6-optimization-modes-pso-and-agent"></a>
 
-## 4 Optimization Modes: PSO and Agent
+## 4. Optimization Modes: PSO and Agent
 
 Measurement-based serving optimization provides two optimization modes. Select a mode through the top-level `optimizer_strategy` field in the configuration file. The default is `pso`:
 
@@ -143,5 +143,5 @@ The fields of the `[agent_optimizer]` configuration section (all optional):
 You are advised to use agent mode through the **`optix-assistant` optimization skill**. This skill provides supporting scripts such as configuration preflight (`config_preflight`), context collection (`collect_context`), configuration parameter check (`check_search_space`), and optimal configuration export (`export_best_config`), and follows a unified behavior contract for candidate generation, failure analysis, and candidate comparison rules. Typical usage process:
 
 1. Complete the installation according to [Environment Preparation and Installation](#4-environment-preparation-and-installation), and confirm that the deployment stack is available.
-2. Install and start the AI Agent tool. You are advised to use [MindStudioAgent](https://gitcode.com/Ascend/msagent), or install OpenCode and configure the model service according to the [OpenCode official documentation](https://dev.opencode.ai/v2/docs). After you enter the msmodeling repository directory, enter the following in the Agent conversation: "Please read the `.agents/skills/optix-assistant/SKILL.md` in this repository and use optix-assistant for agent mode optimization." Then select the fully automatic or interactive execution method as prompted.
+2. Install and start the AI Agent tool. You are advised to use [MindStudioAgent](https://gitcode.com/Ascend/msagent), or install OpenCode and configure the model service according to the [OpenCode official documentation](https://dev.opencode.ai/v2/docs). After you enter the msModeling repository directory, enter the following in the Agent conversation: "Please read the `.agents/skills/optix-assistant/SKILL.md` in this repository and use optix-assistant for agent mode optimization." Then select the fully automatic or interactive execution method as prompted.
 3. After the configuration preflight and context collection are complete, the agent reads the method card according to the target routing. The base configuration is registered to TOML through `config_writer`, and `context.search_space` is updated in each round, while candidate `params` contain only the values. After validation, the agent runs real-world tests. After the process exits in each round, copy `context.json` to `context.round-N.json`, and then prepare the next round. After convergence, export the configuration from the context archive of the round to which the best result belongs. If the archive is missing or damaged, the export is rejected.

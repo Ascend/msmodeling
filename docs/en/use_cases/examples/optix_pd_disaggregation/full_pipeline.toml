@@ -1,5 +1,5 @@
-# DSv4 + vLLM + AISBench：PD 分离一键完整寻优模板
-# 配套指南：../../../quick_start/optix_pso_pd_disaggregation.md
+# DSv4 + vLLM + AISBench: PD disaggregation one-click complete optimization template
+# Companion guide: ../../../quick_start/optix_pso_pd_disaggregation.md
 n_particles = 10
 iters = 4
 optimizer_strategy = "pso"
@@ -8,12 +8,12 @@ skip_pso = false
 manage_simulator_lifecycle = true
 use_request_rate_calibration = false
 
-# 插件初始化配置；P/D 实际压测配置分别写在下方阶段中。
+# Plugin initialization configuration; the actual P/D benchmark configurations are written separately in the stages below.
 [ais_bench.command]
 models = "optix_dsv4_prefill"
 mode = "perf"
 
-# 插件初始化所需的服务信息；P/D 实际启动配置分别写在下方阶段中。
+# Service information required for plugin initialization; the actual P/D startup configurations are written separately in the stages below.
 [vllm.command]
 host = "127.0.0.1"
 port = "8900"
@@ -21,13 +21,13 @@ model = "/dl/weight/DeepSeek-V4-Flash-w8a8-mtp"
 served_model_name = "dsv4"
 
 [pd_disagg]
-total_devices = 24 # 24 仅为配比演示，必须按最终部署资源修改
+total_devices = 24 # 24 is for ratio demonstration only; modify it according to the final deployment resources
 prefill_devices_per_instance = 8
 decode_devices_per_instance = 8
-top_k = 0 # 不做候选微调，仍验证最优结果并计算实例配比
+top_k = 0 # Do not fine-tune candidates; still verify the optimal result and calculate the instance ratio
 use_full_device = true
 
-# Prefill：关闭 prefix caching，压测输出 1 个 token，关注 TTFT。
+# Prefill: prefix caching disabled, benchmark with 1 output token, focus on TTFT.
 [pd_disagg.prefill]
 benchmark_policy = "ais_bench"
 ttft_slo = 3
@@ -86,7 +86,7 @@ models = "optix_dsv4_prefill"
 mode = "perf"
 others = "--datasets gsm8k_gen_0_shot_cot_str_perf --num-prompts $NUM_PROMPTS"
 
-# Decode：开启 prefix caching，连续测两轮，关注 TPOT。
+# Decode: prefix caching enabled, benchmark two consecutive rounds, focus on TPOT.
 [pd_disagg.decode]
 benchmark_policy = "ais_bench"
 benchmark_run_count = 2
@@ -145,8 +145,8 @@ models = "optix_dsv4_decode"
 mode = "perf"
 others = "--datasets gsm8k_gen_0_shot_cot_str_perf --num-prompts $NUM_PROMPTS --summarizer stable_stage"
 
-# 自动完整链路：同一次运行中部署集群，并通过 Proxy 微调压测负载。
-# 按实际环境修改以下主机、卡号、通信网卡；auto 角色允许按推荐配比自动分配。
+# Automatic complete pipeline: deploy the cluster and fine-tune the benchmark load through the Proxy in the same run.
+# Modify the following hosts, device IDs, and communication NICs according to the actual environment; the auto role allows automatic allocation based on the recommended ratio.
 [pd_disagg.full_service]
 benchmark_policy = "ais_bench"
 ttft_slo = 3.0
@@ -185,7 +185,7 @@ max = 1000
 value = 0
 
 [vllm_pd]
-# 控制端须能免密 SSH 到各宿主机；容器场景填写各 host 的 docker_container_id。
+# The control node must be able to SSH to each host without a password; for container scenarios, fill in the docker_container_id of each host.
 
 [vllm_pd.proxy]
 hosts = "pd-a"

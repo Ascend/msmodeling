@@ -30,7 +30,7 @@ After startup, open `http://127.0.0.1:5173` in your browser. The frontend automa
 
 ---
 
-## 1 Tool Positioning
+## 1. Tool Positioning
 
 msModeling is a simulation tool for model inference performance analysis. Its core capabilities include:
 
@@ -52,7 +52,7 @@ The entry points most relevant to you in the repository are as follows:
 
 ---
 
-## 2 Environment Preparation
+## 2. Environment Preparation
 
 For the complete environment setup steps (cloning the repository, creating a virtual environment, installing dependencies, and configuring `PYTHONPATH` and Hugging Face access), see the [msModeling Installation Guide](../install_guide/msmodeling_install_guide.md).
 
@@ -83,7 +83,7 @@ This command installs frontend libraries such as Vue 3, Element Plus, ECharts, a
 
 <a id="web-ui-quick-start"></a>
 
-## 3 Web UI Quick Start
+## 3. Web UI Quick Start
 
 ### 3.1 Starting the Local Page
 
@@ -159,7 +159,7 @@ The workspace of each Tab is divided into an upper and a lower part:
 
 <a id="llm-vl-simulation"></a>
 
-## 4 LLM/VL Simulation Guide
+## 4. LLM/VL Simulation Guide
 
 Both LLM and VL simulations ultimately call:
 
@@ -354,7 +354,7 @@ For VL scenarios, focus on the following:
 
 <a id="video-generation-simulation"></a>
 
-## 5 Video Generation Simulation Guide
+## 5. Video Generation Simulation Guide
 
 Video generation entry point:
 
@@ -485,7 +485,7 @@ chrome://tracing
 
 <a id="optimizer-guide"></a>
 
-## 6 Optimizer Throughput Optimization Guide
+## 6. Optimizer Throughput Optimization Guide
 
 Throughput optimization entry point:
 
@@ -671,7 +671,7 @@ The Web UI also displays:
 
 <a id="results-guide"></a>
 
-## 7 Reading Result Charts and Detail Tables
+## 7. Reading Result Charts and Detail Tables
 
 The Web UI displays results with modular components, and each module has its own result view. The result pane supports light/dark themes, and charts adapt automatically.
 
@@ -760,7 +760,7 @@ Click **History** in the top navigation bar to enter the History page:
 
 ---
 
-## 8 Parameter Selection Recommendations
+## 8. Parameter Selection Recommendations
 
 ### 8.1 If You Don't Know Where to Start
 
@@ -840,7 +840,7 @@ Note: The simulation tool focuses on performance and resource estimation and doe
 
 ---
 
-## 9 Additional Notes for Developers
+## 9. Additional Notes for Developers
 
 If you plan to modify the Web UI, you are advised to first read the design document:
 
@@ -918,7 +918,7 @@ python web_ui/main.py
 
 ---
 
-## 10 Quick Command Index
+## 10. Quick Command Index
 
 Start the Web UI:
 

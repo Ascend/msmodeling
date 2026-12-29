@@ -1,8 +1,8 @@
 # 推荐实践：服务化实测寻优环境与部署栈
 
-典型场景：系统里已经部署好 vLLM 或 MindIE，msmodeling 单独装在 uv 虚拟环境里。
+典型场景：系统里已经部署好 vLLM 或 MindIE，msModeling 单独装在 uv 虚拟环境里。
 
-## 1. 安装 msmodeling（uv）
+## 1. 安装 msModeling（uv）
 
 ```bash
 cd /path/to/msmodeling
@@ -13,14 +13,14 @@ uv sync
 
 ## 2. 确认系统部署栈可用
 
-可先 `deactivate` 退出 msmodeling venv，再检查系统里的命令，例如：
+可先 `deactivate` 退出 msModeling venv，再检查系统里的命令，例如：
 
 ```bash
 which vllm
 vllm --help
 ```
 
-`which vllm` 应落在系统路径，例如 `/usr/local/bin/vllm`，而不是 msmodeling 的 `.venv/bin/vllm`。
+`which vllm` 应落在系统路径，例如 `/usr/local/bin/vllm`，而不是 msModeling 的 `.venv/bin/vllm`。
 
 MindIE 场景请确认 `mindieservice_daemon` 可用，或 `MIES_INSTALL_PATH` 指向的安装正确。
 
@@ -42,7 +42,7 @@ export OPTIX_DEPLOY_PATH=/path/to/custom-deploy-root
 path_prefix = "/path/to/custom-deploy-root"
 ```
 
-## 4. 在 msmodeling 虚拟环境中运行 OptiX
+## 4. 在 msModeling 虚拟环境中运行 OptiX
 
 ```bash
 source /path/to/msmodeling/.venv/bin/activate
@@ -53,7 +53,7 @@ msmodeling optix -e vllm -b ais_bench
 
 ## 5. 确认日志
 
-启动日志里出现 `[optix/env] ... 部署命令 vllm → /usr/local/bin/vllm` 一类信息，说明子进程走的是系统部署栈，而不是 msmodeling venv。
+启动日志里出现 `[optix/env] ... 部署命令 vllm → /usr/local/bin/vllm` 一类信息，说明子进程走的是系统部署栈，而不是 msModeling venv。
 
 > [!NOTE]
 > 默认不必再建部署专用 venv。只有 PATH 布局特殊时才需要 `OPTIX_DEPLOY_PATH` 或 `[deploy] path_prefix`。
