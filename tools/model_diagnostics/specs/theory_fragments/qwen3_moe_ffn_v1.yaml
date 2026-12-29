@@ -117,12 +117,17 @@ stages:
     activation: qwen3_5_moe_ffn
     modules:
       - name: mm
-        activation: qwen3_5_separate_shared_gate
+        activation: qwen3_5_combined_gate_up
         tensors:
           INPUT[0]: {shape: "[Tshared, H]", dtype: LINEAR_IN}
           # Qwen3.5 / Qwen3-Next shared expert appends a 1-wide gating logit
           # to gate/up.
           OUTPUT[0]: {shape: "[Tshared, 2 * FsharedLocal + 1]", dtype: OUT}
+      - name: mm
+        activation: qwen3_5_standalone_shared_gate
+        tensors:
+          INPUT[0]: {shape: "[Tshared, H]", dtype: LINEAR_IN}
+          OUTPUT[0]: {shape: "[Tshared, 2 * FsharedLocal]", dtype: OUT}
       - name: swiglu
         tensors:
           INPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: ACT}
@@ -132,9 +137,14 @@ stages:
         tensors:
           INPUT[0]: {shape: "[Tshared, FsharedLocal]", dtype: LINEAR_IN}
           OUTPUT[0]: {shape: "[Tshared, H]", dtype: OUT}
+      - name: mm
+        activation: qwen3_5_standalone_shared_gate
+        tensors:
+          INPUT[0]: {shape: "[Tshared, H]", dtype: LINEAR_IN}
+          OUTPUT[0]: {shape: "[Tshared, 1]", dtype: OUT}
     runtime:
-      # When gate/up merged into moe_gate, shared FFN starts at its activation.
-      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, w4a4_mxfp_linear, swiglu]
+      # With a merged router, packed gate/up splits just before SwiGLU.
+      boundary_operators: [mm, static_quant_linear, static_quant_linear_int4, fp8_linear, w4a4_mxfp_linear, aten.split.Tensor, swiglu]
       ignored_operator_groups: [norm_math_with_add, sigmoid_scaffold, quantization, dtype_cast, slice_select, cat_split, collective_communication, rms_norm_kernels, layout_permute, shape_views, tensor_storage, broadcast_shapes]
       ignored_operators:
         - index

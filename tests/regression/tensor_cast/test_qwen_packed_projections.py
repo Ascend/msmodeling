@@ -23,6 +23,7 @@ import torch
 from tensor_cast.core.model_builder import build_model
 from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
 from tensor_cast.core.user_config import UserInputConfig
+from tensor_cast.layers.moe_layer import FusedMoETensorCast
 from tensor_cast.layers.parallel_linear import ColumnParallelLinear
 from tensor_cast.transformers.builtin_model.qwen_packed_projections import _pack, pack_qwen_projections
 from tests.helpers.model_assets import vendored_model_config_path
@@ -66,6 +67,7 @@ def test_qwen_local_projections(size, tp):
     assert not hasattr(mlp, "gate_proj")
     if moe:
         assert mlp(x).shape == x.shape
+        assert layers[0].mlp.fused_moe.shared_experts_gate(x).shape == (1, 3, 1)
     else:
         with patch.object(torch.ops.tensor_cast, "swiglu", wraps=torch.ops.tensor_cast.swiglu) as swiglu:
             assert mlp(x).shape == x.shape
@@ -130,11 +132,13 @@ def test_qwen_attention_and_unsharded_shared_expert_match_split_outputs():
     root = torch.nn.Module()
     root.self_attn = Qwen3_5Attention(config, 0)
     root.shared_experts = Qwen3_5MoeMLP(config, 32)
+    root.shared_experts_gate = torch.nn.Linear(16, 1, bias=False)
     model = SimpleNamespace(_inner=root)
     x = torch.randn(2, 3, 16)
     positions = (torch.ones(2, 3, 4), torch.zeros(2, 3, 4))
     expected = root.self_attn(x, positions, None)[0]
     shared = root.shared_experts(x)
+    gated = torch.sigmoid(root.shared_experts_gate(x)) * shared
     count = sum(p.numel() for p in root.parameters())
     pack_qwen_projections(model)
     pack_qwen_projections(model)
@@ -143,6 +147,7 @@ def test_qwen_attention_and_unsharded_shared_expert_match_split_outputs():
     assert root.self_attn.qkv_proj.weight.shape == (48, 16)
     torch.testing.assert_close(root.self_attn(x, positions, None)[0], expected)
     torch.testing.assert_close(root.shared_experts(x), shared)
+    torch.testing.assert_close(FusedMoETensorCast._run_shared_experts(root, x), gated)
 
 
 def test_qwen_mixed_quantization_preserves_split_projections():

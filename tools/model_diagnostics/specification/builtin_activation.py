@@ -272,6 +272,27 @@ class Qwen35SeparateSharedGateActivation(Qwen35MergedSharedGateActivation):
         return not super().is_active(request)
 
 
+class Qwen35StandaloneSharedGateActivation:
+    """Packed W8A8 gate/up and the scalar gate use separate quantized projections."""
+
+    policy_id = "qwen3_5_standalone_shared_gate"
+
+    def is_active(self, request: OperatorActivationRequest) -> bool:
+        return (
+            request.context.model_config.get("model_type") == "qwen3_5_moe_text"
+            and request.context.quantization_config.get("action") == "W8A8_DYNAMIC"
+        )
+
+
+class Qwen35CombinedGateUpActivation(Qwen35SeparateSharedGateActivation):
+    """The router is separate, but the shared projection includes the scalar gate."""
+
+    policy_id = "qwen3_5_combined_gate_up"
+
+    def is_active(self, request: OperatorActivationRequest) -> bool:
+        return super().is_active(request) and not Qwen35StandaloneSharedGateActivation().is_active(request)
+
+
 class Qwen35LinearGdnActivation:
     """Qwen3.5 and Qwen3-Next expand GatedDeltaNet into projection/rule/output stages."""
 
@@ -311,5 +332,7 @@ def create_builtin_operator_activation_registry() -> OperatorActivationRegistry:
     registry.register(Qwen35MoeFfnActivation())
     registry.register(Qwen35MergedSharedGateActivation())
     registry.register(Qwen35SeparateSharedGateActivation())
+    registry.register(Qwen35StandaloneSharedGateActivation())
+    registry.register(Qwen35CombinedGateUpActivation())
     registry.register(Qwen35LinearGdnActivation())
     return registry

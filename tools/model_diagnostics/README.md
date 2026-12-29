@@ -559,6 +559,9 @@ Runtime 约束：
 - `boundary_operators` 太普通时容易误切分，应先捕获 Runtime HTML，优先选择稳定的语义
   wrapper。只有 Runtime 没有更具体的可观测边界时才使用 `mm` 等通用线性算子；DeepSeek V3
   shared expert 的首个 gate/up linear 就属于这一例外，并同时列出各量化形态；
+- Qwen3.5 MoE 在非量化全局 TP 编译时，路由与共享专家输入投影合并，`shared_ffn`
+  从拆分 gate/up 的 `aten.split.Tensor` 开始。使用 `W8A8_DYNAMIC` 时，分别核对
+  gate/up 投影的本地输出宽度 `2 * FsharedLocal` 和 down 投影之后的单列门控投影；
 - operator 名会进行统一规范化，例如 `aten.mm.default -> mm`。模型 Spec 只在必要时用
   `operator_aliases` 覆盖内置映射。
 

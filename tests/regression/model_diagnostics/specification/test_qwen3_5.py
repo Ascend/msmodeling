@@ -228,6 +228,29 @@ def test_qwen3_next_spec_materializes_decomposed_linear_attention() -> None:
     assert [operator.operator_name for operator in operators] == ["linear_attn_chunk_gated_delta_rule"]
 
 
+@pytest.mark.parametrize(
+    ("model_type", "action", "expected"),
+    [
+        ("qwen3_5_moe_text", "W8A8_DYNAMIC", ["mm", "swiglu", "mm", "mm"]),
+        ("qwen3_5_moe_text", "DISABLED", ["swiglu", "mm"]),
+        ("qwen3_next", "W8A8_DYNAMIC", ["mm", "swiglu", "mm"]),
+    ],
+)
+def test_qwen_shared_ffn_projection_layout(model_type, action, expected) -> None:
+    config = {**_NEXT_CONFIG, "model_type": model_type, "shared_expert_global_tp": True, "features": ["compiled"]}
+    context = replace(
+        _context(config=config, parallel=ParallelContext(tensor_parallel_size=2, moe_data_parallel_size=2)),
+        quantization_config={"action": action},
+    )
+    loader = _loader()
+    spec = loader.materialize(loader.load("qwen3_5_next_v1"), context)
+    language = next(region for region in spec.regions if region.region_id == "language")
+    for layer in language.layer_specs.values():
+        shared = next(stage for stage in layer.stages if stage.stage_id == "shared_ffn")
+        operators = shared.source_options[SourceKind.THEORY].operators
+        assert [operator.operator_name for operator in operators] == expected
+
+
 def test_qwen3_5_theory_env_doubles_query_head_dim() -> None:
     env = build_theory_env(_context())
 
