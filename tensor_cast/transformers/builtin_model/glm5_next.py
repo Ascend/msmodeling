@@ -197,16 +197,19 @@ def patch_method_for_glm5_next(_model) -> None:
         Glm5NextTextModel.forward = patched_text_model_forward
 
     tp_group = _model.parallel_group_manager.tp_group
-    # KDA head partitioning uses vllm-ascend's ``get_kda_parallel_size`` =
-    # ``TP x PCP``: the linearized grid is the head-parallel group whether or not
-    # TP is enabled, so each rank keeps one ``H / (TP * PCP)`` head shard. The
-    # token gather itself is unconditional for PCP > 1.
     pcp_group = _model.parallel_group_manager.pcp_group
-    kda_group = getattr(_model.parallel_group_manager, "tp_pcp_group", None) or tp_group
     for module in _model._inner.modules():
         if isinstance(module, Glm5NextTextLinearAttention):
-            module.tensor_cast_tp_size = kda_group.world_size
-            module.tensor_cast_tp_rank = kda_group.rank_in_group
+            module.tensor_cast_kda_head_projections = (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "b_proj",
+                "forget_gate.f_b_proj",
+                "g_b_proj",
+            )
+            module.tensor_cast_tp_size = tp_group.world_size
+            module.tensor_cast_tp_rank = tp_group.rank_in_group
             module.tensor_cast_tp_group = tp_group
             module.tensor_cast_pcp_group = pcp_group
         elif isinstance(module, Glm5NextTextModel):

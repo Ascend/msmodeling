@@ -325,6 +325,7 @@ def _(
     topk_indices: Optional[torch.Tensor] = None,
     *,
     is_decode_values: Optional[list[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     This op represents the core multi-head latent attention kernel: score
@@ -492,6 +493,7 @@ def multihead_latent_attention_hif8_kv(
     kv_scale: torch.Tensor,
     *,
     is_decode_values: Optional[List[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     validate_hif8_kv_payload(kv_cache, kv_scale)
     for x in (q, projected_kv, absorbed_q):
@@ -530,6 +532,7 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_decode_values: Optional[list[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantized core-attention variant of `multihead_latent_attention`.
@@ -584,6 +587,7 @@ def _(
     topk_indices: Optional[torch.Tensor] = None,
     *,
     is_decode_values: Optional[list[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
     prefill_latent_kv: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
@@ -636,6 +640,7 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_decode_values: Optional[list[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
     prefill_latent_kv: bool = False,
     packed_sparse_kv: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -695,6 +700,7 @@ def _(
     key_scale: Optional[torch.Tensor] = None,
     *,
     is_decode_values: Optional[list[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
 ) -> torch.Tensor:
     """LightningIndexer: scaled QK scores, learned head mixing and top-k.
 
@@ -726,6 +732,9 @@ def prolog(
     nope: int,
     extra: int,
     local_tokens: int,
+    *,
+    qa_dtype: Optional[torch.dtype] = None,
+    qa_group_size: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse quantized projections, RMSNorm, dense Q absorb and KV append.
 
@@ -733,11 +742,16 @@ def prolog(
     directly. No external Q absorption is needed in either phase.
     """
     t = x.shape[0]
+    dtype = torch.int8 if qa_dtype is None else qa_dtype
+    if qa_group_size < 0:
+        raise ValueError(f"qa_group_size must be non-negative, got {qa_group_size}")
+    groups = (qrank + qa_group_size - 1) // qa_group_size if qa_group_size else 1
+    scale_dtype = torch.float8_e8m0fnu if qa_group_size else torch.float32
     return (
         torch.empty((t, heads, latent), dtype=torch.bfloat16, device=x.device),
         torch.empty((t, heads, extra), dtype=torch.bfloat16, device=x.device),
-        torch.empty((t, qrank), dtype=torch.int8, device=x.device),
-        torch.empty((t, 1), dtype=torch.float32, device=x.device),
+        torch.empty((t, qrank), dtype=dtype, device=x.device),
+        torch.empty((t, groups), dtype=scale_dtype, device=x.device),
     )
 
 
@@ -757,6 +771,7 @@ def _(
     topk_indices: Optional[torch.Tensor] = None,
     *,
     is_decode_values: Optional[list[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Dense MLA core with FP32 decode LSE, usable by context-parallel merging."""
     del is_decode_values
@@ -794,6 +809,7 @@ def _(
     out_dtype: Optional[torch.dtype],
     *,
     is_decode_values: Optional[list[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Dense MLA core with FP32 decode LSE, usable by context-parallel merging."""
     del is_decode_values
@@ -823,6 +839,7 @@ def multihead_latent_attention_hif8_kv_with_lse(
     kv_scale: torch.Tensor,
     *,
     is_decode_values: Optional[List[bool]] = None,
+    context_pairs: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     validate_hif8_kv_payload(kv_cache, kv_scale)
     for x in (q, projected_kv, absorbed_q):

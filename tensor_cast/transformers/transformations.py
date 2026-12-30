@@ -1009,6 +1009,25 @@ def _get_shared_expert_tp_group(parallel_config, group_manager):
     return group_manager.tp_group
 
 
+def _add_kda_pcp_shard_plan(tp_plan, root, tp_group, pcp_group, tp_pcp_group):
+    modules = dict(root.named_modules())
+    for name, module in modules.items():
+        projections = getattr(module, "tensor_cast_kda_head_projections", ())
+        if not projections:
+            continue
+        if tp_pcp_group is None:
+            raise ValueError("KDA PCP TP plan requires the linearized TP x PCP group.")
+        prefix = f"{name}." if name else ""
+        col = {"tp_group": tp_pcp_group, "global_tp_group": tp_pcp_group, "head_num": module.num_heads}
+        for projection in projections:
+            path = f"{prefix}{projection}"
+            if path in modules:
+                tp_plan[strip_module_name(path)] = (COLWISE_LINEAR, dict(col))
+        tp_plan[strip_module_name(f"{prefix}o_proj")] = (ROWWISE_LINEAR, {**col, "reduce_output": False})
+        module.tensor_cast_tp_group = tp_group
+        module.tensor_cast_pcp_group = pcp_group
+
+
 def shard_model_by_tp(
     model: "ModelWrapperBase",
     report: PatchReport | None = None,
@@ -1459,30 +1478,15 @@ def shard_model_by_tp(
                         }
                     )
 
-            # GLM5Next KDA head partitioning under PCP (vllm-ascend
-            # ``Glm5NextLinearAttention``): ``get_kda_parallel_size`` is the
-            # linearized TP x PCP grid, so each KDA projection/state keeps one
-            # ``H / (TP * PCP)`` shard while the layer itself runs on the
-            # all-gathered global token batch. The o_proj row reduction is left
-            # to the layer, which sums TP partials and reduce_scatters the PCP
-            # partials back to its own rows.
-            # The full-attention layers keep Q/KV heads TP-local (replicated over
+            # GLM5Next full-attention layers keep Q/KV heads TP-local (replicated over
             # PCP) but shard their own output projection over PCP
             # (vllm-ascend ``enable_pcp_o_proj_weight_sharding``, default on).
             # These entries come last so they win over the broad TP-plan globs
             # that also cover the KDA projection names.
             if get_model_family(self.hf_config.model_type) == "glm5_next" and pcp_enabled:
                 linear_layer_types = getattr(config_info, "layer_types", None)
-                linear_num_heads = getattr(config_info, "linear_num_heads", None)
-                if linear_layer_types is None or linear_num_heads is None:
-                    raise ValueError("GLM5Next PCP TP plan requires layer_types and linear_num_heads.")
-                if tp_pcp_group is None:
-                    raise ValueError("GLM5Next PCP TP plan requires the linearized TP x PCP group.")
-                kda_col_params = {
-                    "tp_group": tp_pcp_group,
-                    "global_tp_group": tp_pcp_group,
-                    "head_num": linear_num_heads,
-                }
+                if linear_layer_types is None:
+                    raise ValueError("GLM5Next PCP TP plan requires layer_types.")
                 if o_proj_tp_group.world_size != tp_group.world_size:
                     raise ValueError(
                         "PCP o_proj weight sharding requires the o_proj TP degree to match TP, "
@@ -1496,32 +1500,10 @@ def shard_model_by_tp(
                 for layer_idx, block_type in enumerate(linear_layer_types):
                     attn_prefix = f"{language_layers}.{layer_idx}.self_attn"
                     if block_type != "linear_attention":
-                        # The resident weight is sharded over o_proj TP x PCP for
-                        # memory, but a PCP rank owns a different token slice, so
-                        # prefill gathers the weight back (FULL_WEIGHT) and runs
-                        # the full TP-local projection instead of all-reducing
-                        # partial products of different tokens.
                         tp_plan[f"{attn_prefix}.o_proj"] = (PCP_WEIGHT_SWITCH_LINEAR, dict(attn_o_params))
-                        continue
-                    tp_plan.update(
-                        {
-                            f"{attn_prefix}.{projection}": (COLWISE_LINEAR, dict(kda_col_params))
-                            # q/k/v/b and both up-projections carry the head
-                            # dimension; f_a/g_a stay replicated over TP x PCP.
-                            for projection in (
-                                "q_proj",
-                                "k_proj",
-                                "v_proj",
-                                "b_proj",
-                                "forget_gate.f_b_proj",
-                                "g_b_proj",
-                            )
-                        }
-                    )
-                    tp_plan[f"{attn_prefix}.o_proj"] = (
-                        ROWWISE_LINEAR,
-                        {**kda_col_params, "reduce_output": False},
-                    )
+
+            if pcp_enabled:
+                _add_kda_pcp_shard_plan(tp_plan, self._inner, tp_group, pcp_group, tp_pcp_group)
             return tp_plan
 
         return {"tp_plan": get_tp_plan()}

@@ -354,6 +354,8 @@ def qli(
     rank: int,
     topk: int,
     metadata: Optional[torch.Tensor] = None,
+    *,
+    visible_lengths: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Score every causal owner-local key, return padded local candidates."""
     shape = (q.shape[0], 1, topk)
@@ -388,6 +390,8 @@ def sparse_attention(
     extra: int,
     topk: int,
     quantization: int,
+    *,
+    visible_lengths: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Packed C8 SFA with the actual TP-local or DCP-gathered query heads.
 

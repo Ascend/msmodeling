@@ -270,3 +270,45 @@ def test_prolog_fuses_absorption_for_both_phases(tokens):
     assert out[2].dtype == torch.int8 and out[3].dtype == torch.float32
     assert p.compute_ops[torch.bfloat16].mma_ops == 2 * tokens * 6 * 128 * 512
     assert p.memory_write_bytes >= ((tokens + 15) // 16) * 656
+
+
+@pytest.mark.parametrize(
+    "group_size, expected_groups, expected_dtype",
+    [
+        (-1, None, None),
+        (0, 1, torch.float32),
+        (32, 2, torch.float8_e8m0fnu),
+    ],
+)
+def test_prolog_qa_group_size(group_size, expected_groups, expected_dtype):
+    tokens, hidden_size, qrank, latent = 2, 64, 33, 16
+    args = (
+        tensor(tokens, hidden_size, dtype=torch.int8),
+        tensor(tokens, 1, dtype=torch.float32),
+        tensor(qrank, hidden_size, dtype=torch.int8),
+        tensor(32, qrank, dtype=torch.int8),
+        tensor(32, hidden_size, dtype=torch.int8),
+        tensor(1, 16, latent),
+        tensor(qrank),
+        tensor(latent),
+        None,
+        None,
+        None,
+        tensor(1, 128, 32, dtype=torch.uint8),
+        tensor(tokens, dtype=torch.int64),
+        1,
+        qrank,
+        latent,
+        16,
+        16,
+        tokens,
+    )
+    op = torch.ops.tensor_cast.mla_prolog_v3.default
+    if group_size < 0:
+        with pytest.raises(ValueError, match="qa_group_size must be non-negative, got -1"):
+            op(*args, qa_group_size=group_size)
+        return
+
+    *_, scale = op(*args, qa_group_size=group_size)
+    assert scale.shape == (tokens, expected_groups)
+    assert scale.dtype == expected_dtype

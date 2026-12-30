@@ -2019,3 +2019,48 @@ def test_kimi_k3_fused_prefill_config(device, expert_action):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.nightly
+def test_kimi_k31_pcp_prefill_runs_production_kda(monkeypatch):
+    from tensor_cast.core import pcp
+    from tensor_cast.parallel_group import ParallelGroup
+
+    reductions = []
+    scatter = pcp.scatter_pcp_rows
+    all_reduce = ParallelGroup.all_reduce
+
+    def record_scatter(tensor, metadata, group, *args, **kwargs):
+        groups = []
+
+        def record_reduce(reduce_group, value):
+            groups.append(tuple(reduce_group.rank_group))
+            return all_reduce(reduce_group, value)
+
+        with monkeypatch.context() as patch_context:
+            patch_context.setattr(ParallelGroup, "all_reduce", record_reduce)
+            output = scatter(tensor, metadata, group, *args, **kwargs)
+        reductions.append(groups)
+        return output
+
+    monkeypatch.setattr(pcp, "scatter_pcp_rows", record_scatter)
+    user_input = UserInputConfig(
+        device="ATLAS_950_486T_96G",
+        model_id="moonshotai/Kimi-K3.1-Pro",
+        num_queries=1,
+        query_len=64,
+        context_length=128,
+        world_size=8,
+        pcp_size=8,
+        ep_size=8,
+        moe_tp_size=1,
+        moe_dp_size=1,
+        quantize_linear_action=QuantizeLinearAction.W4A8_MXFP,
+        quantize_non_expert_linear_action=QuantizeLinearAction.W8A8_MXFP,
+    )
+    result = ModelRunner(user_input).run_inference(generate_inputs_func=generate_inputs)
+    metrics = asdict(result) if isinstance(result, ModelRunnerMetrics) else result
+    assert "linear_attn_varlen_chunk_gated_delta_rule" in metrics["table_result"]
+    # Repeated layers replay representative regions, so the Python hook sees
+    # each captured region rather than every replayed layer.
+    assert reductions == [[tuple(range(8))]] * 2

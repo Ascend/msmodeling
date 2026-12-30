@@ -224,7 +224,9 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
     # permutations (mixed prefill/decode) keeps the rank-local path.
     pcp_group = getattr(self, "tensor_cast_pcp_group", None)
     restore_idx = getattr(metadata, "pcp_restore_idx", None)
-    restore_pcp_batch = pcp_group is not None and pcp_group.world_size > 1 and restore_idx is not None
+    head_group = getattr(self.o_proj, "tp_group", None)
+    manual_reduce = head_group is not None and not self.o_proj.reduce_output
+    restore_pcp_batch = manual_reduce and pcp_group is not None and pcp_group.world_size > 1 and restore_idx is not None
     token_dim = 1 if hidden_states.dim() == 3 else 0
     if restore_pcp_batch:
         hidden_states = pcp_group.all_gather(hidden_states, dim=token_dim)
@@ -238,9 +240,10 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
     else:
         query_lens, seq_lens = metadata.query_lens, metadata.seq_lens
 
-    heads = exact_division(self.num_heads, getattr(self, "tensor_cast_tp_size", 1))
+    head_group_size = head_group.world_size if manual_reduce else getattr(self, "tensor_cast_tp_size", 1)
+    heads = exact_division(self.num_heads, head_group_size)
     dim = self.head_dim
-    rank = getattr(self, "tensor_cast_tp_rank", 0)
+    rank = head_group.rank_in_group if manual_reduce else getattr(self, "tensor_cast_tp_rank", 0)
     shape = (*hidden_states.shape[:2], heads, dim)
     q, k, v, beta = project_owner_inputs(
         hidden_states,

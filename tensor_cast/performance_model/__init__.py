@@ -2104,6 +2104,9 @@ def _multihead_latent_attention_properties_helper(
         )
         prefill_context_sum = torch.sum(prefill_num_tokens_per_seq.to(prefill_attn_len.dtype) * prefill_attn_len).item()
 
+        if (pairs := op_invoke_info.kwargs.get("context_pairs")) is not None:
+            prefill_context_sum = sum(value for value, decode in zip(pairs, is_decode.tolist()) if not decode)
+
         # Op 2: Score calculation: `q @ K`
         prefill_op2_ops = prefill_context_sum * num_heads * q_head_dim * 2
 
@@ -2129,6 +2132,9 @@ def _multihead_latent_attention_properties_helper(
             else decode_request_total_seq_lens
         )
         decode_context_sum = torch.sum(decode_num_tokens_per_seq.to(decode_attn_len.dtype) * decode_attn_len).item()
+
+        if (pairs := op_invoke_info.kwargs.get("context_pairs")) is not None:
+            decode_context_sum = sum(value for value, decode in zip(pairs, is_decode.tolist()) if decode)
 
         # Core decode attention consumes the already absorbed query and latent KV.
         decode_op2_ops = decode_context_sum * num_heads * (kv_lora_rank + qk_rope_head_dim) * 2
@@ -5206,6 +5212,8 @@ def _dsa_indexer_properties(op_invoke_info):
         tables,
     )
     score_elements = sum(q_len * seq_len for q_len, seq_len, _ in requests)
+    if (pairs := op_invoke_info.kwargs.get("context_pairs")) is not None:
+        score_elements = sum(pairs)
     key_scale = get_named_args(op_invoke_info).get("key_scale")
     cache_traffic = _estimate_dsa_indexer_paged_cache_read_breakdown(
         hidden,
@@ -5298,7 +5306,9 @@ def _dsa_index_write_properties(info):
 def _dsa_qli_properties(info):
     a = get_named_args(info)
     q = a["q"]
-    local = causal_local_lengths(a["lengths"], a["queries"], a["owners"], a["rank"])
+    local = a.get("visible_lengths")
+    if local is None:
+        local = causal_local_lengths(a["lengths"], a["queries"], a["owners"], a["rank"])
     if len(local) != q.shape[0]:
         raise ValueError("K3.1 QLI token count disagrees with request metadata")
     p = info.get_memory_access_properties(exclude_input_ids={"cache", "scales"})
@@ -5345,7 +5355,9 @@ def _dsa_candidate_merge_properties(info):
 def _dsa_sparse_properties(info):
     a = get_named_args(info)
     q = a["q"]
-    local = causal_local_lengths(a["lengths"], a["queries"], a["owners"], a["rank"])
+    local = a.get("visible_lengths")
+    if local is None:
+        local = causal_local_lengths(a["lengths"], a["queries"], a["owners"], a["rank"])
     # Worst-rank selected candidates, not an unsupported K/owners uniformity.
     pairs = sum(min(a["topk"], n) for n in local)
     p = info.get_memory_access_properties(exclude_input_ids={"cache"})

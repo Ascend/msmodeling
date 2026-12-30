@@ -1911,11 +1911,10 @@ def _get_k3_class_from_source(class_ref: str, model_id: str, remote_source: str 
     on the model because the model references the first copy.
 
     To fix this, for any sub-module of the K3 package (i.e. class_ref whose
-    module name is not ``modeling_kimi_k3`` itself), we first scan
-    ``sys.modules`` for a module that shares the same package prefix as the
-    already-loaded ``modeling_kimi_k3`` module, and return the class from
-    that module. Only if no such module exists do we fall back to
-    ``get_class_from_dynamic_module``.
+    module name is not ``modeling_kimi_k3`` itself), we first resolve the
+    anchor class for the same ``model_id``/``remote_source`` and return the
+    sibling class from the anchor's package. Only if no such module exists do
+    we fall back to ``get_class_from_dynamic_module``.
     """
     module_name = class_ref.split(".", 1)[0]
     class_name = class_ref.split(".", 1)[1]
@@ -1933,7 +1932,7 @@ def _get_k3_class_from_source(class_ref: str, model_id: str, remote_source: str 
     # ``from .modeling_kimi_linear import ...``), not a separately-loaded
     # copy with a different package prefix.
     if module_name != "modeling_kimi_k3":
-        resolved_cls = _resolve_class_from_k3_package(module_name, class_name)
+        resolved_cls = _resolve_class_from_k3_package(module_name, class_name, model_id, remote_source)
         if resolved_cls is not None:
             return resolved_cls
 
@@ -2007,8 +2006,8 @@ def _load_k3_class_from_modelscope(class_ref: str, model_id: str):
     return getattr(module, class_name)
 
 
-def _resolve_class_from_k3_package(module_name: str, class_name: str):
-    """Return ``module_name.class_name`` from the K3 package in ``sys.modules``.
+def _resolve_class_from_k3_package(module_name: str, class_name: str, model_id: str, remote_source: str):
+    """Return ``module_name.class_name`` from the K3 package of ``model_id``.
 
     ``modeling_kimi_k3.py`` imports sibling modules via ``from .X import ...``.
     Once P6 has loaded ``modeling_kimi_k3`` (e.g. under
@@ -2017,29 +2016,28 @@ def _resolve_class_from_k3_package(module_name: str, class_name: str):
 
     A subsequent ``get_class_from_dynamic_module("modeling_kimi_linear.X",
     ...)`` would create a **different** package prefix and return a different
-    class object, so patching it has no effect on the model. This helper scans
-    ``sys.modules`` for a sibling module that shares the same package prefix
-    as the already-loaded ``modeling_kimi_k3`` module and returns the class
-    from there.
+    class object, so patching it has no effect on the model. This helper
+    resolves the anchor class ``modeling_kimi_k3.KimiK3ForConditionalGeneration``
+    for the *same* ``model_id``/``remote_source`` and returns the sibling class
+    from that anchor's package. Scanning ``sys.modules`` for the first
+    ``*.modeling_kimi_k3`` key is NOT safe: several K3 package generations
+    (local snapshot vs pinned Hub revision, K3 vs K3.1 config-only loads) can
+    coexist in one process, and the first match may belong to a different
+    model than the one being patched.
 
-    Returns ``None`` if no matching module is found (caller falls back to
-    ``get_class_from_dynamic_module``).
+    Returns ``None`` if the sibling cannot be resolved (caller falls back to
+    its own source-resolution logic).
     """
-    # Find the modeling_kimi_k3 module already loaded into sys.modules.
-    # P6 runs before , so by the time this is called for
-    # modeling_kimi_linear.* classes, modeling_kimi_k3 should be present.
-    k3_module_key = None
-    for mod_key in list(sys.modules.keys()):
-        if mod_key.endswith(".modeling_kimi_k3") and sys.modules[mod_key] is not None:
-            k3_module_key = mod_key
-            break
-
-    if k3_module_key is None:
-        # modeling_kimi_k3 not loaded yet — cannot resolve sibling.
+    try:
+        anchor = _get_k3_class_from_source("modeling_kimi_k3.KimiK3ForConditionalGeneration", model_id, remote_source)
+    except Exception:
         return None
-
-    # Derive the package prefix (e.g. "transformers_modules.master.<hash>").
-    package_prefix = k3_module_key.rsplit(".", 1)[0]
+    k3_module_name = getattr(anchor, "__module__", "") or ""
+    package_prefix, separator, _ = k3_module_name.rpartition(".")
+    if not separator:
+        # Plain (non-packaged) module, e.g. the ModelScope snapshot loader:
+        # no sibling package prefix to share.
+        return None
     target_module_key = f"{package_prefix}.{module_name}"
 
     # Best case: sibling module already loaded as part of the package.
@@ -2149,6 +2147,7 @@ def _k3_kda_state_bytes_per_layer(model, batch_size: int = 1) -> int:
 
         parallel_config = getattr(model_config, "parallel_config", None)
         tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+        tp_size *= int(getattr(parallel_config, "prefill_context_parallel_size", 1) or 1)
         if tp_size <= 0:
             tp_size = 1
         num_heads_per_rank = max(1, num_heads // tp_size)
@@ -2484,6 +2483,25 @@ def _remember_k3_verified_generation(model, generation) -> None:
     except (AttributeError, TypeError):
         # Wrappers with restrictive ``__setattr__`` simply keep the full probe.
         pass
+
+
+def _kimi_prefill_request_lengths(metadata, num_tokens):
+    """Resolve logical requests after PCP restoration, independently of SP."""
+    phases = getattr(metadata, "is_decode_values", None)
+    if not phases or any(phases):
+        return None, None
+    queries = getattr(metadata, "query_lens_values", None)
+    sequences = getattr(metadata, "seq_lens_values", None)
+    if (
+        not queries
+        or sequences is None
+        or len(queries) != len(sequences)
+        or len(phases) != len(queries)
+        or sum(queries) != num_tokens
+        or any(q < 1 or s < q for q, s in zip(queries, sequences))
+    ):
+        raise ValueError("Kimi KDA Prefill request lengths disagree with logical tokens or context")
+    return list(queries), [s - q for s, q in zip(sequences, queries)]
 
 
 def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
@@ -2942,6 +2960,24 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
         ):
             attention_meta = kwargs.pop("attention_meta", None)
             del kwargs, cache_params, attention_mask
+            pcp_metadata = attention_meta if getattr(attention_meta, "pcp_layout", None) is not None else None
+            pcp_group = getattr(self, "tensor_cast_pcp_group", None)
+            if pcp_metadata is not None:
+                from tensor_cast.core.pcp import gather_pcp_rows, global_pcp_metadata
+
+                head_group = getattr(self.o_proj, "tp_group", None)
+                tp_group = getattr(self, "tensor_cast_tp_group", None)
+                if (
+                    pcp_group is None
+                    or pcp_group.world_size != pcp_metadata.pcp_layout.size
+                    or tp_group is None
+                    or head_group is None
+                    or head_group.world_size != tp_group.world_size * pcp_group.world_size
+                    or getattr(self.o_proj, "reduce_output", True)
+                ):
+                    raise ValueError("Kimi KDA PCP layout requires a matching manual reduction plan")
+                hidden_states = gather_pcp_rows(hidden_states, pcp_metadata, pcp_group, dim=1)
+                attention_meta = global_pcp_metadata(pcp_metadata)
 
             # TP-local head counts: q_proj is COLWISE-sharded by the mla_config
             # TP branch (head_num=96), carrying a ``tp_size`` attribute after
@@ -2969,13 +3005,9 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # per-request lengths (every request contributes exactly 1 new
             # token on top of a non-empty context).
             has_previous_state = _k3_kda_has_previous_state(cache_position)
-            prefill_queries = None
-            prefill_contexts = None
-            if getattr(self, "_kimi_varlen_prefill", False) and attention_meta is not None:
-                phases = getattr(attention_meta, "is_decode_values", None)
-                if phases and not any(phases):
-                    prefill_queries = attention_meta.query_lens_values
-                    prefill_contexts = [s - q for s, q in zip(attention_meta.seq_lens_values, prefill_queries)]
+            prefill_queries, prefill_contexts = None, None
+            if pcp_metadata is not None or getattr(self, "_kimi_varlen_prefill", False):
+                prefill_queries, prefill_contexts = _kimi_prefill_request_lengths(attention_meta, batch_size * seq_len)
             _cp_absent = cache_position is None
             _cp_is_meta = bool(getattr(cache_position, "is_meta", False))
             _is_decode = _k3_is_decode_batch(attention_meta)
@@ -3141,8 +3173,26 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # --- 7. Output projection (→ aten.mm) ---
             core_attn_out = core_attn_out.reshape(core_batch_size * core_seq_len, -1)
             output = self.o_proj(core_attn_out)
-            return output.reshape(batch_size, seq_len, -1)
+            output = output.reshape(batch_size, seq_len, -1)
+            if pcp_metadata is not None:
+                from tensor_cast.core.pcp import scatter_pcp_rows
 
+                tp_group = getattr(self, "tensor_cast_tp_group", None)
+                if tp_group is not None:
+                    output = tp_group.all_reduce(output)
+                output = scatter_pcp_rows(output, pcp_metadata, pcp_group, dim=1, reduce=True, reduce_mode="all_reduce")
+            return output
+
+        kda_cls.tensor_cast_kda_head_projections = (
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "b_proj",
+            "f_b_proj",
+            "f_proj",
+            "g_proj",
+            "g_b_proj",
+        )
         kda_cls.forward = _patched_kda_forward
         patched = True
 
@@ -3868,7 +3918,7 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
     # =================================================================
     try:
         from tensor_cast.transformers.model import ModelWrapper
-        from tensor_cast.layers.sampler import select_lm_head_hidden_states
+        from tensor_cast.layers.sampler import restore_pcp_lm_head_rows, select_lm_head_hidden_states
 
         if not getattr(ModelWrapper, "_patched_for_k3_mtp", False):
             _original_mw_forward_k3 = ModelWrapper.forward
@@ -3915,12 +3965,15 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                     )
                     intermediate_hidden_states = body_outputs.last_hidden_state
                     hidden_states = select_lm_head_hidden_states(
-                        intermediate_hidden_states,
+                        restore_pcp_lm_head_rows(intermediate_hidden_states, sampling_metadata),
                         sampling_metadata,
                         mode="target",
                     )
                     logits = lm.lm_head(hidden_states)
                     return logits, intermediate_hidden_states
+
+                if sampling_metadata is not None and sampling_metadata.pcp_attention_metadata is not None:
+                    raise ValueError("Kimi PCP sampling requires hidden states before the LM head")
 
                 # Fallback for image / embedding MTP paths: run the full VL
                 # forward with output_hidden_states and extract the last
@@ -4907,6 +4960,17 @@ def _configure_kimi_pipeline_stage(stage_config, stage_spec):
             if stage_spec.layer_start < i <= stage_spec.layer_end
         ]
     text.num_hidden_layers = stage_spec.num_layers
+    full = text.linear_attn_config["full_attn_layers"]
+    kda = text.linear_attn_config["kda_layers"]
+    if (
+        len(full) != len(set(full))
+        or len(kda) != len(set(kda))
+        or set(full) & set(kda)
+        or set(full) | set(kda) != set(range(1, stage_spec.num_layers + 1))
+    ):
+        raise ValueError("Kimi PP stage KDA and full Attention indices must partition the local decoder stack")
+    if getattr(text, "dsa_config", None) and set(text.dsa_config["dsa_layers"]) != set(full):
+        raise ValueError("Kimi PP stage DSA indices must match its full Attention indices")
     if config.compilation.passes.enable_sequence_parallel and stage_config.parallel_config.tensor_parallel_size > 1:
         stage_config.hf_config._kimi_pipeline_stage = stage_spec
 

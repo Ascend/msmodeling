@@ -173,6 +173,10 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
         super().__init__(*args, **kwargs)
         # Unlike DS-V3.2, this variant uses BF16 indexer preparation/keys.
         self.indexer = DeepseekSparseAttentionIndexer(self._inner.indexer, split_bf16=True)
+        # super().__init__ wired pcp_group onto the indexer it created; this
+        # replacement must carry it over, otherwise PCP>1 indexer collectives
+        # raise AttributeError (the fresh indexer has no pcp_group).
+        self.indexer.pcp_group = self.pcp_group
         # PROLOG_V3's Q absorption remains dense, independently of cache dtype.
         # Keep the original view while the existing quantizer owns W_UV.
         self._prolog_wuk = self.W_UK_T
@@ -192,15 +196,28 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
         wqb, sqb, _ = self.extract_qparams(self.q_b_proj)
         wkv, skv, _ = self.extract_qparams(self.kv_a_proj_with_mqa)
         if (
-            wqa.dtype != torch.int8
-            or wqb.dtype != torch.int8
-            or wkv.dtype != torch.int8
+            wqa.dtype != wqb.dtype
+            or wqa.dtype != wkv.dtype
             or wqa.shape[-1] != hidden.shape[-1]
             or wqb.shape[-1] != self.q_lora_rank
             or wkv.shape[-1] != hidden.shape[-1]
         ):
-            raise ValueError("K3.1 PROLOG_V3 currently requires W8A8_DYNAMIC main projections")
-        x, scale = torch.ops.tensor_cast.dynamic_quantize_symmetric(hidden, [-1])
+            raise ValueError("K3.1 PROLOG_V3 requires compatible projection formats and dimensions")
+        mx = sqa is not None and sqa.dtype == torch.float8_e8m0fnu
+        if mx:
+            if wqa.dtype != torch.float8_e4m3fn or any(
+                s is None or s.dtype != torch.float8_e8m0fnu for s in (sqb, skv)
+            ):
+                raise ValueError("K3.1 MX PROLOG_V3 requires W8A8_MXFP projections")
+            x, scale = torch.ops.tensor_cast.dynamic_quantize_mxfp8(hidden, 32)
+        elif wqa.dtype == torch.int8:
+            x, scale = torch.ops.tensor_cast.dynamic_quantize_symmetric(hidden, [-1])
+        elif wqa.dtype == torch.float8_e4m3fn:
+            x, scale = torch.ops.tensor_cast.dynamic_quantize_symmetric(hidden, [-1], torch.float32, wqa.dtype)
+        elif wqa.dtype in (torch.bfloat16, torch.float16):
+            x, scale = hidden, hidden.new_empty(0, dtype=torch.float32)
+        else:
+            raise ValueError(f"Unsupported K3.1 PROLOG_V3 projection dtype: {wqa.dtype}")
         return torch.ops.tensor_cast.mla_prolog_v3(
             x,
             scale,
@@ -221,6 +238,8 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
             self.qk_nope_head_dim,
             self.qk_rope_head_dim,
             local_tokens,
+            qa_dtype=wqa.dtype,
+            qa_group_size=32 if mx else 0,
         )
 
     def _local_indexer(
@@ -237,26 +256,55 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
         owners,
         local_tokens,
         metadata=None,
+        pcp_metadata=None,
     ):
         indexer = self.indexer
         k = indexer.wk(hidden)
+        # Schedule both independent projections before K normalization so the
+        # compiler can emit the measured joint Indexer MatMul.
+        weights = indexer.weights_proj(hidden)
         k = torch.ops.tensor_cast.layer_norm(
             k.float(), indexer.k_norm_weight, indexer.k_norm_bias, indexer.k_norm_eps
         ).to(hidden.dtype)
-        weights = indexer.weights_proj(hidden)
         # PROLOG_V3 already quantized Q latent. Reuse its scale, as the runtime
         # quant-matmul does, instead of dynamically quantizing it a second time.
         wq, wq_scale, wq_offset = self.extract_qparams(indexer.wq_b)
-        if wq.dtype != torch.int8 or wq_scale is None or wq.shape[-1] != qa.shape[-1]:
-            raise ValueError("K3.1 PROLOG_V3 requires W8A8_DYNAMIC indexer Q projection")
-        q = torch.ops.tensor_cast.static_quant_linear(
-            qa, wq.t(), wq_scale, wq_offset, qa_scale, None, None, hidden.dtype
-        ).view(-1, indexer.num_heads, indexer.head_dim)
+        if wq.shape[-1] != qa.shape[-1]:
+            raise ValueError("K3.1 indexer Q projection input dimension disagrees with PROLOG_V3")
+        if wq.dtype == torch.int8 and qa.dtype == torch.int8:
+            q = torch.ops.tensor_cast.static_quant_linear(
+                qa, wq.t(), wq_scale, wq_offset, qa_scale, None, None, hidden.dtype
+            )
+        elif wq.dtype == qa.dtype == torch.float8_e4m3fn:
+            if wq_scale is not None and wq_scale.dtype == torch.float8_e8m0fnu:
+                q = torch.ops.tensor_cast.w8a8_mxfp_linear(qa, wq.t(), qa_scale, wq_scale, None, hidden.dtype)
+            else:
+                q = torch.ops.tensor_cast.fp8_linear(qa, wq.t(), qa_scale, wq_scale, None, hidden.dtype)
+        elif wq.dtype == qa.dtype and qa.dtype in (torch.bfloat16, torch.float16):
+            q = torch.nn.functional.linear(qa, wq)
+        else:
+            raise ValueError("K3.1 indexer Q projection must match the PROLOG_V3 quantization format")
+        q = q.view(-1, indexer.num_heads, indexer.head_dim)
         q = torch.matmul(q, self._index_hadamard)
         k = torch.matmul(k, self._index_hadamard)
         q, qs = torch.ops.tensor_cast.dynamic_quantize_symmetric(q, [-1], torch.float32, cache.dtype)
         k, ks = torch.ops.tensor_cast.dynamic_quantize_symmetric(k, [-1], torch.float32, cache.dtype)
         qs = qs.view(q.shape[0], q.shape[1])
+        visible = None
+        if getattr(pcp_metadata, "pcp_layout", None) is not None:
+            from tensor_cast.core.pcp import gather_pcp_rows
+
+            k = gather_pcp_rows(k, pcp_metadata, self.pcp_group)
+            ks = gather_pcp_rows(ks, pcp_metadata, self.pcp_group)
+            slots = pcp_metadata.pcp_slot_mapping
+            local_tokens = sum(
+                (seq + owners - 1 - self.dcp_group.rank_in_group) // owners
+                - (seq - query + owners - 1 - self.dcp_group.rank_in_group) // owners
+                for seq, query in zip(pcp_metadata.pcp_layout.seq_lens, pcp_metadata.pcp_layout.query_lens)
+            )
+            visible = pcp_metadata.pcp_layout.visible_lengths(
+                self.pcp_group.rank_in_group, owners, self.dcp_group.rank_in_group
+            )
         torch.ops.tensor_cast.index_cache_write(k, ks, cache, scale_cache, slots, local_tokens)
         ids, scores = torch.ops.tensor_cast.quant_lightning_indexer_local(
             q,
@@ -271,6 +319,7 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
             self.dcp_group.rank_in_group,
             indexer.topk_limit,
             metadata,
+            **({"visible_lengths": visible} if visible is not None else {}),
         )
         if owners == 1:
             return ids
@@ -315,6 +364,16 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
             (s + owners - 1 - rank) // owners - (s - n + owners - 1 - rank) // owners for s, n in zip(lengths, queries)
         )
         q, extra, qa, qa_scale = self._prolog_v3(hidden, cache, slots, local_tokens)
+        early_gate = None
+        if getattr(getattr(self, "_inner", None), "tensor_cast_k31_fused_gate", False):
+            from ...layers.kda_projection_tp import project_owner_inputs
+
+            group = self._inner.tensor_cast_gproj_group
+            (early_gate,) = project_owner_inputs(hidden_states, group, self._inner.g_proj)
+        if getattr(attention_meta, "pcp_layout", None) is not None:
+            from tensor_cast.core.pcp import exchange_pcp_cache_rows
+
+            exchange_pcp_cache_rows(cache, attention_meta, self.pcp_group)
         # Head-major communication leaves a strided token-major view, as in
         # the runtime. Serialized collectives remain a conservative overlap model.
         joined = torch.ops.tensor_cast.query_gather_prep_head_major(q, extra)
@@ -360,6 +419,7 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
             owners,
             local_tokens,
             metadata_cache[metadata_key],
+            **({"pcp_metadata": attention_meta} if getattr(attention_meta, "pcp_layout", None) is not None else {}),
         )
         # Quantized SFA accepts the actual TP-local / DCP-gathered head count.
         # Do not carry the legacy FP8 head padding into the native C8 path.
@@ -375,6 +435,15 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
             self.qk_rope_head_dim,
             self.indexer.topk_limit,
             1 if cache_dtype == torch.float8_e4m3fn else 2,
+            **(
+                {
+                    "visible_lengths": attention_meta.pcp_layout.visible_lengths(
+                        self.pcp_group.rank_in_group, owners, rank
+                    )
+                }
+                if getattr(attention_meta, "pcp_layout", None) is not None
+                else {}
+            ),
         )
         if owners > 1:
             packed = torch.ops.tensor_cast.attention_cp_pack(out, maximum, total, owners)
@@ -383,7 +452,10 @@ class KimiK31SparseAttention(DeepseekSparseAttention):
         # Deliberately retain V recovery, gating and O projection behavior.
         out = torch.ops.tensor_cast.mla_v_up_projection_quant(out, self.W_UV)
         out = out.reshape(*hidden_states.shape[:-1], -1)
-        out = self._postprocess_attention_output(out, hidden_states)
+        if early_gate is not None:
+            out = torch.ops.tensor_cast.kimi_k31_post_sfa_gate(out, early_gate)
+        else:
+            out = self._postprocess_attention_output(out, hidden_states)
         return self._format_forward_output(self.o_proj(out), None, ids)
 
     @property
@@ -480,8 +552,29 @@ def _restore_bf16_linear(owner, name):
         inner.to(dtype=torch.bfloat16)
 
 
+def _apply_requested_precision(owner, name, quant_config):
+    """Rebuild only excluded deployment linears; never infer INT from bitwidth."""
+    if quant_config is None:
+        _restore_bf16_linear(owner, name)
+        return
+    linear = getattr(owner, name)
+    inner = linear._inner if isinstance(linear, ParallelLinearBase) else linear
+    if isinstance(inner, QuantLinearBase) and inner.quant_config is quant_config:
+        return
+    source = nn.Linear(
+        inner.in_features, inner.out_features, bias=inner.bias is not None, dtype=torch.bfloat16, device="meta"
+    )
+    converted = TensorCastQuantLinear(source, deepcopy(quant_config))
+    if isinstance(linear, ParallelLinearBase):
+        linear._inner = converted
+        linear.is_quant = True
+        linear.inner_weight_name = "qweight"
+    else:
+        setattr(owner, name, converted)
+
+
 def configure_deployment_precision(model):
-    """Locked K3.1 deployment rules override coarse CLI defaults after sharding."""
+    """Preserve requested quantization and apply K3.1 BF16 deployment exceptions."""
     hf = model.hf_config
     text = hf.get_text_config() if hasattr(hf, "get_text_config") else getattr(hf, "text_config", hf)
     if hf.model_type != "kimi_k31" and not (hf.model_type == "kimi_k3" and getattr(text, "dsa_config", None)):
@@ -489,6 +582,10 @@ def configure_deployment_precision(model):
     if getattr(model, "_k31_precision_configured", False):
         return
     root = model._inner
+    model_config = getattr(model, "model_config", None)
+    configs = getattr(getattr(model_config, "quant_config", None), "linear_configs", {})
+    non_expert = configs.get("*.self_attn.*")
+    use_mxfp = getattr(non_expert, "quant_type", None) == LinearQuantType.MXFP8
     for name, module in list(root.named_modules()):
         if not isinstance(module, (nn.Linear, QuantLinearBase, ParallelLinearBase)):
             continue
@@ -501,14 +598,26 @@ def configure_deployment_precision(model):
             owner_name, _, attr = name.rpartition(".")
             owner = root.get_submodule(owner_name) if owner_name else root
             _restore_bf16_linear(owner, attr)
-        elif ".shared_experts." in name:
-            _replace_quant(root, name, module, group_size=None)
-        elif name.endswith(("routed_expert_down_proj", "routed_expert_up_proj")):
-            _replace_quant(root, name, module)
-        elif ".experts." in name and name.endswith(("w1", "w2", "w3")):
+        elif ".shared_experts." in name or name.endswith(("routed_expert_down_proj", "routed_expert_up_proj")):
+            if use_mxfp:
+                owner_name, _, attr = name.rpartition(".")
+                _apply_requested_precision(root.get_submodule(owner_name), attr, non_expert)
+            elif ".shared_experts." in name:
+                _replace_quant(root, name, module, group_size=None)
+            else:
+                _replace_quant(root, name, module)
+        elif not use_mxfp and ".experts." in name and name.endswith(("w1", "w2", "w3")):
             _replace_quant(root, name, module, bits=4, scale_dtype=torch.uint8)
     for module in list(root.modules()):
         if isinstance(module, KimiK31SparseAttention):
+            if use_mxfp:
+                for attr in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa"):
+                    field = getattr(module.mla_config.field_names, attr, attr)
+                    owner = getattr(module, "_inner", module)
+                    if hasattr(owner, field):
+                        _apply_requested_precision(owner, field, non_expert)
+                if hasattr(module, "indexer"):
+                    _apply_requested_precision(module.indexer, "wq_b", non_expert)
             # Native deployment keeps post-attention gate and O projections BF16.
             for attr in ("g_proj", "o_proj"):
                 inner = getattr(module, "_inner", None)
@@ -520,7 +629,10 @@ def configure_deployment_precision(model):
         if not all(attr in module._modules for attr in ("q_conv1d", "f_a_proj", "f_b_proj")):
             continue
         for attr in ("q_proj", "k_proj", "v_proj"):
-            _replace_quant(module, attr, getattr(module, attr))
+            if use_mxfp:
+                _apply_requested_precision(module, attr, non_expert)
+            else:
+                _replace_quant(module, attr, getattr(module, attr))
         for attr in ("q_conv1d", "k_conv1d", "v_conv1d"):
             getattr(module, attr).to(dtype=torch.float32)
         for attr in ("A_log", "dt_bias"):

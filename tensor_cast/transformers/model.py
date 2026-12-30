@@ -38,7 +38,7 @@ from tensor_cast.transformers.transformations import (
     wrap_model,
 )
 from ..layers.attention import flash_attention_forward
-from ..layers.sampler import select_lm_head_hidden_states
+from ..layers.sampler import restore_pcp_lm_head_rows, select_lm_head_hidden_states
 from ..layers.utils import ModelWrapperBase
 from ..model_config import ModelConfig, config_has_draft_spec
 from ..parallel_group import ParallelGroupManager
@@ -198,7 +198,8 @@ class CausalLmWrapper(ModelWrapperBase):
             )
             intermediate_hidden_states = last_hidden
             sampling_metadata: Optional[SamplingMetadata] = kwargs.get("sampling_metadata")
-            logits = self.lm_head(select_lm_head_hidden_states(last_hidden, sampling_metadata, mode="target"))
+            lm_head_input = restore_pcp_lm_head_rows(last_hidden, sampling_metadata)
+            logits = self.lm_head(select_lm_head_hidden_states(lm_head_input, sampling_metadata, mode="target"))
             if output_intermediate_hidden_states:
                 return logits, intermediate_hidden_states, aux_hiddens
             return logits, aux_hiddens
@@ -213,6 +214,7 @@ class CausalLmWrapper(ModelWrapperBase):
         )[0]
         intermediate_hidden_states = hidden_states
         sampling_metadata: Optional[SamplingMetadata] = kwargs.get("sampling_metadata")
+        hidden_states = restore_pcp_lm_head_rows(hidden_states, sampling_metadata)
         hidden_states = select_lm_head_hidden_states(hidden_states, sampling_metadata, mode="target")
         hidden_states = self.lm_head(hidden_states)
         if output_intermediate_hidden_states:
@@ -254,7 +256,8 @@ class VLModelWrapper(ModelWrapperBase):
 
         hidden_states = outputs.last_hidden_state
         sampling_metadata: Optional[SamplingMetadata] = kwargs.get("sampling_metadata")
-        logits = self.lm_head(select_lm_head_hidden_states(hidden_states, sampling_metadata, mode="target"))
+        lm_head_input = restore_pcp_lm_head_rows(hidden_states, sampling_metadata)
+        logits = self.lm_head(select_lm_head_hidden_states(lm_head_input, sampling_metadata, mode="target"))
 
         if want_aux:
             all_hidden = getattr(outputs, "hidden_states", None)
@@ -313,6 +316,8 @@ class ModelWrapper(ModelWrapperBase):
                 output_aux_hidden_state_layer_ids,
                 num_layers=resolve_decoder_num_layers(cfg),
             )
+            if sampling_metadata is not None and sampling_metadata.pcp_attention_metadata is not None:
+                raise ValueError("PCP auxiliary output requires selecting hidden states before the LM head")
             logits = select_lm_head_hidden_states(logits, sampling_metadata, mode="target")
             if output_intermediate_hidden_states:
                 if last_hidden is None:
@@ -553,7 +558,9 @@ class TransformerModel(ModelWrapperBase):
             hidden = body.forward_pipeline(input_ids, position_ids, inputs_embeds, stage, **full_kwargs)
             if not stage.is_last:
                 return hidden
-            selected = select_lm_head_hidden_states(hidden, kwargs.get("sampling_metadata"), mode="target")
+            sampling_metadata = kwargs.get("sampling_metadata")
+            hidden = restore_pcp_lm_head_rows(hidden, sampling_metadata)
+            selected = select_lm_head_hidden_states(hidden, sampling_metadata, mode="target")
             return self._inner.lm_head(selected)
 
         context = contextlib.nullcontext()

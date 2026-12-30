@@ -265,6 +265,46 @@ class TestPcpCommunicationGroups:
         assert manager.pcp_group.world_size == 1
         assert manager.tp_pcp_group.rank_groups == manager.tp_group.rank_groups
 
+    @pytest.mark.parametrize(
+        "world_size,tp,pcp,ep,moe_dp",
+        [
+            (16, 2, 4, 2, 1),  # moe_dp * ep == dp: moe_tp spans one DP replica's PCP x TP domain
+            (32, 2, 2, 2, 2),  # moe_dp * ep != dp: the MoE reshape must still align exactly
+        ],
+    )
+    def test_moe_groups_partition_stage_domain_with_pcp_and_ep(self, world_size, tp, pcp, ep, moe_dp):
+        from tensor_cast.parallel_group import ParallelGroupManager
+
+        config = ParallelConfig(
+            world_size=world_size,
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=pcp,
+            expert_parallel_size=ep,
+            moe_data_parallel_size=moe_dp,
+        )
+        # ParallelConfig folds PCP into moe_tp (moe_dp * ep * moe_tp == world / pp),
+        # so the stage-local MoE block size always equals the per-stage domain
+        # dp * pcp * tp; the reshape never mismatches and never crosses stages.
+        assert config.moe_data_parallel_size * ep * config.moe_tensor_parallel_size == (
+            config.data_parallel_size * pcp * tp
+        )
+        manager = ParallelGroupManager(config)
+        for group, size in (
+            (manager.ep_group, ep),
+            (manager.moe_tp_group, config.moe_tensor_parallel_size),
+            (manager.moe_dp_group, moe_dp),
+        ):
+            groups = group.rank_groups
+            assert len(groups) == world_size // size
+            assert all(len(ranks) == size for ranks in groups)
+            assert sorted(rank for ranks in groups for rank in ranks) == list(range(world_size))
+        if moe_dp * ep == config.data_parallel_size:
+            # moe_tp == pcp * tp: each MoE TP group is one DP replica's contiguous
+            # PCP x TP block, and EP pairs the same (pcp, tp) slot across replicas.
+            block = pcp * tp
+            assert manager.moe_tp_group.rank_groups == [list(range(i, i + block)) for i in range(0, world_size, block)]
+            assert manager.ep_group.rank_groups == [[i, i + block] for i in range(block)]
+
 
 class TestPcpDualChunkSwapIndices:
     """A4: the gather/scatter permutations that restore causal token order."""
@@ -435,6 +475,101 @@ class TestPcpCachedPrefix:
         assert meta.pcp_local_context_lens.tolist() == [1000]
         assert meta.slot_mapping.numel() == local_query
         del torch
+
+
+class TestPcpVisibleLengths:
+    """Owner-local causal lengths for every physical row (padding=0)."""
+
+    def test_padding_zero_and_decode_replicated(self):
+        from tensor_cast.core.pcp import PCPBatchLayout
+
+        # Prefill q=7 pads to 4 local rows (rank0: head [0,1] + tail [6,-1]);
+        # the decode row is replicated on every rank with its full context.
+        layout = PCPBatchLayout((7, 1), (7, 5), (False, True), 2)
+        assert layout.visible_lengths(0) == [1, 2, 7, 0, 5]
+        assert layout.visible_lengths(1) == [3, 4, 5, 6, 5]
+
+    def test_owner_interleave_splits_visible_context(self):
+        from tensor_cast.core.pcp import PCPBatchLayout
+
+        layout = PCPBatchLayout((7, 1), (7, 5), (False, True), 2)
+        assert layout.visible_lengths(0, owners=2, owner_rank=0) == [1, 1, 4, 0, 3]
+        assert layout.visible_lengths(0, owners=2, owner_rank=1) == [0, 1, 3, 0, 2]
+
+    def test_total_visible_matches_causal_pairs(self):
+        from tensor_cast.core.pcp import PCPBatchLayout
+
+        # Ragged batch with cached prefixes and non-aligned final chunks: the
+        # per-row visible lengths must sum to the exact causal pair count.
+        layout = PCPBatchLayout((4096, 13), (122060, 19), (False, False), 8)
+        for rank in range(layout.size):
+            assert sum(layout.visible_lengths(rank)) == layout.causal_pairs(rank)
+
+
+class TestPcpCacheRowExchange:
+    """exchange_pcp_cache_rows: fused-prolog packed rows -> local cache writes."""
+
+    @staticmethod
+    def _group(pcp=2):
+        from tensor_cast.parallel_group import ParallelGroupManager
+
+        return ParallelGroupManager(
+            ParallelConfig(world_size=pcp, tensor_parallel_size=1, prefill_context_parallel_size=pcp)
+        ).pcp_group
+
+    def test_decode_only_or_missing_layout_skips_exchange(self):
+        from types import SimpleNamespace
+
+        from tensor_cast.core.pcp import PCPBatchLayout, exchange_pcp_cache_rows
+        from tensor_cast.device import TEST_DEVICE
+        from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
+        from tensor_cast.runtime import Runtime
+
+        cache = torch.empty((16, 8), dtype=torch.bfloat16, device="meta")
+        group = self._group()
+        decode = PCPBatchLayout((1, 1), (5, 9), (True, True), 2)
+        with torch.no_grad(), Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+            exchange_pcp_cache_rows(cache, SimpleNamespace(pcp_layout=decode), group)
+            exchange_pcp_cache_rows(cache, SimpleNamespace(pcp_layout=None), group)
+        assert not runtime.event_list
+
+    def test_exchange_reads_produced_rows_and_writes_global_slots(self):
+        from types import SimpleNamespace
+
+        from tensor_cast.core.pcp import PCPBatchLayout, exchange_pcp_cache_rows
+        from tensor_cast.device import TEST_DEVICE
+        from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
+        from tensor_cast.runtime import Runtime
+
+        layout = PCPBatchLayout((7, 1), (7, 5), (False, True), 2)
+        local_rows = sum(layout.local_lens)  # 4 prefill rows (1 padded) + 1 decode
+        global_rows = sum(layout.query_lens)
+        group = self._group()
+        metadata = SimpleNamespace(
+            **layout.metadata(),
+            slot_mapping=torch.arange(local_rows, dtype=torch.long, device="meta"),
+        )
+        cache = torch.empty((4, 16, 8), dtype=torch.bfloat16, device="meta")
+        with torch.no_grad(), Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+            exchange_pcp_cache_rows(cache, metadata, group)
+
+        events = [e.op_invoke_info for e in runtime.event_list]
+        read = next(i for i in events if i.func == torch.ops.tensor_cast.sfa_c8_cache_index_select.default)
+        assert read.args[0].shape == (64, 8)
+        assert read.args[1] is metadata.slot_mapping
+        assert read.out.shape == (local_rows, 8)
+        gather = next(i for i in events if i.func == torch.ops.tensor_cast.all_gather.default)
+        assert gather.args[3] == list(group.rank_group)
+        write = next(i for i in events if i.func == torch.ops.tensor_cast.siso_reshape_and_cache.default)
+        assert write.args[0].shape == (global_rows, 8)
+        assert write.args[2].shape == (global_rows,)
+
+        # Read cost covers the produced rows plus the slot map, never the full
+        # cache capacity; the rows are also written once.
+        properties = read.get_perf_properties()
+        row_bytes = local_rows * 8 * cache.element_size()
+        assert properties.memory_read_bytes == row_bytes + local_rows * 8
+        assert properties.memory_write_bytes == row_bytes
 
 
 class TestPcpTemplateCaptureGuard:
@@ -988,8 +1123,18 @@ class TestPcpShardPlan:
         inner = torch.nn.Module()
         language = torch.nn.Module()
         layers = torch.nn.ModuleList()
-        for _ in range(len(layer_types)):
+        for layer_type in layer_types:
             attn = torch.nn.Module()
+            if layer_type == "linear_attention":
+                attn.num_heads = hf.linear_num_heads
+                attn.tensor_cast_kda_head_projections = (
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "b_proj",
+                    "forget_gate.f_b_proj",
+                    "g_b_proj",
+                )
             for name in ("q_proj", "k_proj", "v_proj", "b_proj", "g_b_proj", "o_proj"):
                 attn.add_module(name, torch.nn.Linear(8, 8, device="meta"))
             gate = torch.nn.Module()
@@ -1078,22 +1223,17 @@ class TestPcpShardPlan:
         assert isinstance(kda_o, RowParallelLinear) and kda_o.tp_size == 4
         assert kda_o.reduce_output is False
 
-    def test_plan_requires_layer_types_and_linear_heads(self):
+    def test_plan_requires_layer_types(self):
         import copy
 
         from tensor_cast.transformers.transformations import shard_model_by_tp
 
-        for missing in ("layer_types", "linear_num_heads"):
-            model = self._model(pcp_size=2)
-            # Give the stub its own config object first: ``hf_config`` and
-            # ``text_config`` must not alias, or mutating one hides the other.
-            config_info = copy.copy(model.text_config)
-            model.hf_config = config_info
-            model.text_config = copy.copy(config_info)
-            setattr(model.text_config, missing, None)
-            model.is_vl_model = True  # the plan reads ``text_config`` for VL models
-            with pytest.raises(ValueError, match="layer_types and linear_num_heads"):
-                shard_model_by_tp(model)
+        model = self._model(pcp_size=2)
+        model.text_config = copy.copy(model.hf_config)
+        model.text_config.layer_types = None
+        model.is_vl_model = True  # the plan reads text_config for VL models
+        with pytest.raises(ValueError, match="requires layer_types"):
+            shard_model_by_tp(model)
 
 
 class TestPcpUserConfigWorldBounds:

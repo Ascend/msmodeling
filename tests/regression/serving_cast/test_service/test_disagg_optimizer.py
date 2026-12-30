@@ -2036,6 +2036,26 @@ class TestDecodeWithLengthDistribution(unittest.TestCase):
         self.assertGreater(row["tpot"], 0)
 
 
+def test_pp4_pcp8_prefill_normalizes_throughput_by_physical_cards():
+    strategy = _make_pp_disagg_strategy(dp=1, pp=4, tp=1, microbatch_size=1)
+    strategy.pcp = 8
+    profile = _pp_profile((2.0, 2.0, 2.0, 2.0), include_transfers=False)
+    data = OptimizerData(
+        ttft_limits=100000,
+        tpot_limits=None,
+        batch_size=4,
+        input_length=1024,
+        output_length=8,
+        max_batched_tokens=None,
+        serving_cost=0,
+    )
+    with patch.object(strategy, "_get_forward_info", return_value=_PPMetrics(profile)):
+        summary = strategy.get_inference_info(data)
+    row = summary.get_summary_df().iloc[0]
+    assert not summary.check_early_stop_flag()
+    assert abs(row["token/s/device"] - row["token/s"] / 32) <= 0.001
+
+
 def _run_pp_prefill_breakdown_case(breakdowns):
     """Evaluate one dp=2, pp=2, batch=3, input=8 PP>1 prefill candidate."""
     strategy = _make_pp_disagg_strategy(dp=2, pp=2, tp=1)

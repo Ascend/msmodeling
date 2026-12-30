@@ -50,6 +50,8 @@ class SamplingMetadata:
     )
     spec_decode_metadata: Optional[SpecDecodeMetadata] = None
     top_k: Optional[int] = None  # None for greedy search
+    pcp_attention_metadata: object = None
+    pcp_group: object = None
     # TODO: add more sampling params, e.g. top-k/top-p
 
 
@@ -129,6 +131,22 @@ def _validate_spec_decode_indices(spec_metadata: SpecDecodeMetadata) -> None:
             f"{spec_metadata.num_active_requests} requests and {spec_metadata.num_speculative_tokens} "
             f"speculative tokens; expected {expected_indices}."
         )
+
+
+def restore_pcp_lm_head_rows(
+    hidden_states: torch.Tensor, sampling_metadata: Optional[SamplingMetadata]
+) -> torch.Tensor:
+    """Restore logical token rows before applying the vocabulary projection."""
+    if sampling_metadata is None or sampling_metadata.pcp_attention_metadata is None:
+        return hidden_states
+
+    from ..core.pcp import gather_pcp_rows
+
+    return gather_pcp_rows(
+        hidden_states.reshape(-1, hidden_states.size(-1)),
+        sampling_metadata.pcp_attention_metadata,
+        sampling_metadata.pcp_group,
+    )
 
 
 def select_lm_head_hidden_states(

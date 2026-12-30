@@ -438,7 +438,7 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
 
         if device_memory_available_gb < 0:
             output_throughput = 0.0
-        token_s_device = output_throughput / self.dp / self.pp / self.tp
+        token_s_device = output_throughput / self.dp / self.pp / self.tp / self.pcp
         parallel = format_parallel_label(
             self.model_runner.model.model_config.parallel_config,
             self.is_moe_model,
@@ -653,7 +653,7 @@ class DisaggThroughputOptimizer(BaseThroughputOptimizer):
             if throughput_interval_s > 0 and not wave.memory_exceeded
             else 0.0
         )
-        token_s_device = output_throughput / self.dp / self.pp / self.tp
+        token_s_device = output_throughput / self.dp / self.pp / self.tp / self.pcp
         parallel = format_parallel_label(
             self.model_runner.model.model_config.parallel_config,
             self.is_moe_model,

@@ -141,6 +141,8 @@ class AttentionMetadataBase:
         dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]]
     ] = None
     """QFA block table, lengths, causal mask and schedule buffer by physical page size."""
+    pcp_layout: Optional[object] = None
+    """Immutable logical requests and rank-local padding/ownership under PCP."""
 
     pcp_restore_idx: Optional[torch.Tensor] = None
     """Row permutation undoing DualChunkSwap after a PCP-group all_gather.

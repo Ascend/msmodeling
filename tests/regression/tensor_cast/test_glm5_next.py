@@ -213,8 +213,8 @@ def test_glm5_next_kda_pcp_gathers_tokens_and_shards_heads(pcp_size):
     assert not any(info.func == torch.ops.tensor_cast.reduce_scatter.default for info in events)
 
 
-def test_glm5_next_patch_uses_the_tp_pcp_head_group():
-    """The KDA head grid is TP x PCP even when TP is enabled."""
+def test_glm5_next_patch_declares_kda_projections_for_sharding():
+    """The adapter declares the projections and leaves group choice to sharding."""
     modeling_glm5_next = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
     from types import SimpleNamespace
 
@@ -233,9 +233,9 @@ def test_glm5_next_patch_uses_the_tp_pcp_head_group():
     inner.add_module("attn", linear_attn)
     patch_method_for_glm5_next(SimpleNamespace(_inner=inner, parallel_group_manager=manager))
 
-    # get_kda_parallel_size = TP x PCP: H/(2 x 2) heads per rank.
-    assert linear_attn.tensor_cast_tp_size == 4
-    assert linear_attn.tensor_cast_tp_rank == manager.tp_pcp_group.rank_in_group
+    assert linear_attn.tensor_cast_tp_size == 2
+    assert linear_attn.tensor_cast_tp_rank == manager.tp_group.rank_in_group
+    assert "forget_gate.f_b_proj" in linear_attn.tensor_cast_kda_head_projections
     assert linear_attn.tensor_cast_tp_group is manager.tp_group
     assert linear_attn.tensor_cast_pcp_group is manager.pcp_group
 
@@ -261,15 +261,24 @@ def test_glm5_next_kda_pcp_shards_heads_over_tp_pcp():
     head_group = ParallelGroup(0, [list(range(tp_size * pcp_size))], tp_size * pcp_size)
     with torch.device("meta"):
         module = modeling_glm5_next.Glm5NextTextLinearAttention(cfg, 0).to(torch.bfloat16)
-    module.tensor_cast_tp_size = tp_size * pcp_size
-    module.tensor_cast_tp_rank = 0
-    module.tensor_cast_tp_group = tp_group
-    module.tensor_cast_pcp_group = pcp_group
-    for parent, name in [(module, n) for n in ("q_proj", "k_proj", "v_proj", "b_proj", "g_b_proj")] + [
-        (module.forget_gate, "f_b_proj")
-    ]:
-        setattr(parent, name, ColumnParallelLinear(getattr(parent, name), head_group, head_group, head_num=4))
-    module.o_proj = RowParallelLinear(module.o_proj, head_group, head_group, head_num=4, reduce_output=False)
+    from tensor_cast.transformers.transformations import _add_kda_pcp_shard_plan
+
+    module.tensor_cast_kda_head_projections = (
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "b_proj",
+        "forget_gate.f_b_proj",
+        "g_b_proj",
+    )
+    plan = {}
+    _add_kda_pcp_shard_plan(plan, module, tp_group, pcp_group, head_group)
+    for path, (_, kwargs) in plan.items():
+        parent_path, _, name = path.rpartition(".")
+        parent = module.get_submodule(parent_path)
+        wrapper = RowParallelLinear if name == "o_proj" else ColumnParallelLinear
+        assert kwargs["tp_group"] is head_group
+        setattr(parent, name, wrapper(getattr(parent, name), **kwargs))
     metadata = SimpleNamespace(
         query_lens=torch.tensor([local_tokens]),
         seq_lens=torch.tensor([global_tokens]),

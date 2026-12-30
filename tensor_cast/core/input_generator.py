@@ -48,8 +48,35 @@ from ..performance_model import bytes_of_tensor
 from ..transformers.utils import get_attention_quant_config, logger
 from ..utils import exact_division
 from .cache_layout import MXFP8_KV_PAGE_SIZE, mxfp_cache_shapes, owner_local_page_count
-from .pcp import build_pcp_batch_metadata, project_pcp_prefill_lengths
+from .pcp import (
+    PCPBatchLayout,
+    UnsupportedPCPConfigurationError,
+    build_pcp_batch_metadata,
+    project_pcp_prefill_lengths,
+)
 from .vision_geometry import VISION_IMAGE_BOUNDARY_TOKEN_COUNT
+
+
+def _configure_pcp_sampling(sampling, attention, model):
+    layout = getattr(attention, "pcp_layout", None)
+    if layout is None:
+        return
+    if sampling.spec_decode_metadata is not None:
+        raise UnsupportedPCPConfigurationError("PCP speculative verification layout is not implemented")
+    output_model = model.stages[-1].model if hasattr(model, "stages") else model
+    manager = getattr(output_model, "parallel_group_manager", None)
+    pcp_group = getattr(manager, "pcp_group", None)
+    if pcp_group is None or pcp_group.world_size != layout.size:
+        raise UnsupportedPCPConfigurationError("Output model PCP group does not match the request PCP layout")
+    sampling.pcp_attention_metadata = attention
+    sampling.pcp_group = pcp_group
+    indices = []
+    offset = 0
+    for length, decode in zip(layout.query_lens, layout.is_decode):
+        indices.extend(range(offset, offset + length) if decode else [offset + length - 1])
+        offset += length
+    sampling.selected_token_indices = torch.tensor(indices, dtype=torch.long, device="meta")
+
 
 # Qwen2-VL / Qwen3-VL preprocessor_config.json defaults when no local config is available.
 _QWEN_VL_DEFAULT_MIN_PIXELS = 65536
@@ -278,13 +305,16 @@ def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
     parallel_config = model_config.parallel_config
     batch_size = (concurrency + parallel_config.data_parallel_size - 1) // parallel_config.data_parallel_size
 
-    # PCP head-tail (DualChunkSwap): each rank processes ~L/PCP tokens during prefill.
-    # SFA/DSA/MLA Q heads stay TP-local and are replicated across PCP ranks;
-    # only the token dimension is reduced here. KDA head sharding is model-specific.
-    # local_tokens = 2 * ceil(L / (2 * PCP))  -- two chunks (head + tail) per rank.
     pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
     pcp_metadata = {}
-    if pcp_size > 1 and not is_decode:
+    if pcp_size > 1 and model_config.hf_config.model_type in ("kimi_k3", "kimi_k31"):
+        if is_decode:
+            raise UnsupportedPCPConfigurationError("Kimi K3/K3.1 PCP > 1 supports pure Prefill only")
+        layout = PCPBatchLayout((query_len,) * batch_size, (seq_len,) * batch_size, (is_decode,) * batch_size, pcp_size)
+        query_len = layout.local_lens[0]
+        seq_len = max(seq_len, context_length + query_len)
+        pcp_metadata = layout.metadata()
+    elif pcp_size > 1 and not is_decode:
         # The cached prefix is history, not new tokens: it stays unsharded and
         # ``start_pos`` keeps pointing at the end of the prefix, while only the
         # new token block is DualChunkSwap-projected.
@@ -410,6 +440,7 @@ def generate_inputs(model, requests: list[RequestInfo], block_size: int = 128):
             query_len - 1, batch_size * query_len, query_len, device="meta"
         )
 
+    _configure_pcp_sampling(sampling_metadata, attn_meta, model)
     kwargs = {
         "input_ids": input_ids,
         "position_ids": position_ids,
@@ -2565,15 +2596,24 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
                 _VARLEN_TEXT_ONLY_WARNED_MODELS.add(model_id)
     num_tokens = sum(query_lens)
 
-    # PCP head-tail (DualChunkSwap): each rank processes ~L/PCP tokens during prefill.
-    # SFA/DSA/MLA Q heads stay TP-local and are replicated across PCP ranks;
-    # only the token dimension is reduced here. KDA head sharding is model-specific.
-    # local_tokens = 2 * ceil(L / (2 * PCP))  -- two chunks (head + tail) per rank.
     parallel_config = model_config.parallel_config
     pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
     pcp_metadata = {}
     pcp_start_pos = None
-    if pcp_size > 1:
+    if pcp_size > 1 and model_config.hf_config.model_type in ("kimi_k3", "kimi_k31"):
+        if any(is_decode_list):
+            raise UnsupportedPCPConfigurationError("Kimi K3/K3.1 PCP > 1 supports pure Prefill only")
+        layout = PCPBatchLayout(tuple(query_lens), tuple(seq_lens), tuple(is_decode_list), pcp_size)
+        contexts = {seq - query for query, seq in zip(query_lens, seq_lens)}
+        if len(contexts) == 1:
+            pcp_start_pos = next(iter(contexts))
+        query_lens = list(layout.local_lens)
+        seq_lens = [
+            max(seq, seq - query + local) for seq, query, local in zip(layout.seq_lens, layout.query_lens, query_lens)
+        ]
+        num_tokens = sum(query_lens)
+        pcp_metadata = layout.metadata()
+    elif pcp_size > 1:
         projected = [
             (ql, sl, max(sl - ql, 0)) if is_decode else project_pcp_prefill_lengths(ql, sl, max(sl - ql, 0), pcp_size)
             for ql, sl, is_decode in zip(query_lens, seq_lens, is_decode_list)
@@ -2739,6 +2779,8 @@ def generate_inputs_varlen(model, requests: list[RequestInfo], block_size):
                 selected_token_indices.append(pos + ql - 1)
             pos += ql
         sampling_meta.selected_token_indices = torch.tensor(selected_token_indices, dtype=torch.long, device="meta")
+
+    _configure_pcp_sampling(sampling_meta, attn_meta, model)
 
     kwargs = {
         "input_ids": input_ids,

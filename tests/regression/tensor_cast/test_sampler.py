@@ -282,3 +282,30 @@ def test_mtp_wrapper_forward_feeds_bonus_token_and_projects_mtp_proposal_rows():
     )
 
     assert output.tolist() == [[2, 0], [2, 1]]
+
+
+def test_pcp_restores_hidden_before_projection_but_does_not_gather_logits():
+    from tensor_cast.core.pcp import PCPBatchLayout
+    from tensor_cast.layers.sampler import restore_pcp_lm_head_rows
+
+    class Group:
+        world_size = 2
+        calls = 0
+
+        def all_gather(self, local, dim=0):
+            self.calls += 1
+            return torch.cat((local, torch.tensor([[20.0], [30.0]])), dim=dim)
+
+    layout = PCPBatchLayout((4,), (4,), (False,), 2)
+    group = Group()
+    metadata = SamplingMetadata(
+        selected_token_indices=torch.tensor([3]),
+        pcp_attention_metadata=SimpleNamespace(pcp_layout=layout, pcp_restore_idx=layout.restore_indices()),
+        pcp_group=group,
+    )
+    local = torch.tensor([[[10.0], [40.0]]])
+    restored = restore_pcp_lm_head_rows(local, metadata)
+    torch.testing.assert_close(restored, torch.tensor([[10.0], [20.0], [30.0], [40.0]]))
+    logits = restored * 2
+    torch.testing.assert_close(select_lm_head_hidden_states(logits, metadata), torch.tensor([[80.0]]))
+    assert group.calls == 1

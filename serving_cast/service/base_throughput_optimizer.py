@@ -138,6 +138,7 @@ class BaseThroughputOptimizer(ABC):
         self.num_mtp_tokens: int = 0
         self.dp: int = 1
         self.tp: int = 1
+        self.pcp: int = 1
         self.pp: int = 1
         self.ep: int = 1
         self.moe_tp: int = 1
@@ -161,6 +162,10 @@ class BaseThroughputOptimizer(ABC):
         self.num_mtp_tokens = model_config.mtp_config.num_mtp_layers if model_config.mtp_config is not None else 0
         self.dp = parallel_config.data_parallel_size
         self.tp = parallel_config.tensor_parallel_size
+        pcp = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        self.pcp = pcp if isinstance(pcp, int) else 1
+        if self.pcp < 1:
+            raise ValueError("prefill_context_parallel_size must be positive")
         self.pp = parallel_config.pipeline_parallel_size
         self.ep = parallel_config.expert_parallel_size
         self.moe_tp = parallel_config.moe_tensor_parallel_size

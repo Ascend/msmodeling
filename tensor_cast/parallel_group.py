@@ -150,6 +150,7 @@ class ParallelGroupManager:
         all_ranks = np.arange(world_size)
         # Dense axes [DP, PP, PCP, TP] must match the pipeline runner's rank projection.
         dense_ranks = all_ranks.reshape(data_parallel_size, pipeline_parallel_size, pcp_size, tensor_parallel_size)
+        stage_ranks = dense_ranks.transpose(1, 0, 2, 3).reshape(pipeline_parallel_size, -1)
 
         def initialize_parallel(rank_grid, axis):
             # Ranks vary along axis within a group; all other coordinates identify the group.
@@ -162,11 +163,17 @@ class ParallelGroupManager:
             data_parallel_size,
             expert_parallel_size=1,
             pipeline_parallel_size=1,
+            context_parallel_size=1,
+            stage_local_domain=False,
         ):
-            rank_groups_raw = all_ranks.reshape(
+            domain_ranks = stage_ranks if stage_local_domain and pcp_size > 1 else all_ranks
+            if stage_local_domain and pcp_size > 1:
+                pipeline_parallel_size = 1
+            rank_groups_raw = domain_ranks.reshape(
                 -1,
                 data_parallel_size,
                 pipeline_parallel_size,
+                context_parallel_size,
                 expert_parallel_size,
                 tensor_parallel_size,
             )
@@ -174,8 +181,8 @@ class ParallelGroupManager:
             axis = {
                 ParallelGroupType.DATA_PARALLEL: 1,
                 ParallelGroupType.PIPELINE_PARALLEL: 2,
-                ParallelGroupType.EXPERT_PARALLEL: 3,
-                ParallelGroupType.TENSOR_PARALLEL: 4,
+                ParallelGroupType.EXPERT_PARALLEL: 4,
+                ParallelGroupType.TENSOR_PARALLEL: 5,
             }[parallel_type]
             return initialize_parallel(rank_groups_raw, axis)
 
@@ -221,6 +228,7 @@ class ParallelGroupManager:
             world_size // pipeline_parallel_size,
             1,
             pipeline_parallel_size=pipeline_parallel_size,
+            stage_local_domain=True,
         )
 
         self.ep_group = initialize_legacy_parallel(
@@ -229,6 +237,7 @@ class ParallelGroupManager:
             self.parallel_config.moe_data_parallel_size,
             expert_parallel_size=self.parallel_config.expert_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
+            stage_local_domain=True,
         )
         self.moe_tp_group = initialize_legacy_parallel(
             ParallelGroupType.TENSOR_PARALLEL,
@@ -236,6 +245,7 @@ class ParallelGroupManager:
             self.parallel_config.moe_data_parallel_size,
             expert_parallel_size=self.parallel_config.expert_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
+            stage_local_domain=True,
         )
         self.moe_dp_group = initialize_legacy_parallel(
             ParallelGroupType.DATA_PARALLEL,
@@ -243,6 +253,7 @@ class ParallelGroupManager:
             self.parallel_config.moe_data_parallel_size,
             expert_parallel_size=self.parallel_config.expert_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
+            stage_local_domain=True,
         )
 
         self.vision_tp_group = initialize_legacy_parallel(
@@ -256,4 +267,5 @@ class ParallelGroupManager:
             self.parallel_config.vision_tensor_parallel_size,
             self.parallel_config.vision_data_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
+            context_parallel_size=pcp_size,
         )

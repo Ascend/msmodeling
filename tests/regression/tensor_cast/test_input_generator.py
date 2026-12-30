@@ -1809,6 +1809,53 @@ def test_image_groups_follow_per_rank_requests_under_data_parallelism():
         model.model_config.parallel_config.data_parallel_size = 1
 
 
+@pytest.mark.parametrize("generate_fn", [generate_inputs, generate_inputs_varlen])
+def test_kimi_pcp_short_prefill_pads_physical_length_only(
+    qwen3_32b_lmhead_attention_transformer, generate_fn, monkeypatch
+):
+    model = qwen3_32b_lmhead_attention_transformer
+    monkeypatch.setattr(model.model_config.hf_config, "model_type", "kimi_k31")
+    monkeypatch.setattr(model.model_config.parallel_config, "prefill_context_parallel_size", 8)
+    monkeypatch.setattr(model.parallel_group_manager, "pcp_group", SimpleNamespace(world_size=8))
+    request = RequestInfo(query_len=1, seq_len=128, context_length=127, concurrency=1, is_decode=False)
+    inputs = generate_fn(model, [request], block_size=128)
+    meta = inputs["attention_meta"]
+    assert meta.query_lens_values == [2]
+    assert meta.seq_lens_values == [129]
+    assert meta.max_total_seq_len == 129
+    assert meta.block_table_tensor.size(-1) == 2
+    assert meta.pcp_layout.query_lens == (1,)
+    assert meta.pcp_layout.seq_lens == (128,)
+    assert meta.pcp_global_seq_lens.tolist() == [128]
+
+
+@pytest.mark.parametrize(
+    "generate_fn,query_len,mixed",
+    [
+        (generate_inputs, 1, False),
+        (generate_inputs, 4, False),
+        (generate_inputs_varlen, 1, False),
+        (generate_inputs_varlen, 4, False),
+        (generate_inputs_varlen, 1, True),
+    ],
+)
+def test_kimi_pcp_rejects_decode_requests(
+    qwen3_32b_lmhead_attention_transformer, generate_fn, query_len, mixed, monkeypatch
+):
+    from tensor_cast.core.pcp import UnsupportedPCPConfigurationError
+
+    model = qwen3_32b_lmhead_attention_transformer
+    monkeypatch.setattr(model.model_config.hf_config, "model_type", "kimi_k31")
+    monkeypatch.setattr(model.model_config.parallel_config, "prefill_context_parallel_size", 8)
+    if query_len == 4:
+        monkeypatch.setattr("tensor_cast.core.input_generator._mtp_token_count", lambda _: 3)
+    requests = [RequestInfo(query_len=query_len, seq_len=128, concurrency=1, is_decode=True)]
+    if mixed:
+        requests.insert(0, RequestInfo(query_len=16, seq_len=16, concurrency=1, is_decode=False))
+    with pytest.raises(UnsupportedPCPConfigurationError, match="supports pure Prefill only"):
+        generate_fn(model, requests, block_size=128)
+
+
 @pytest.mark.parametrize("working_dtype", [torch.bfloat16, torch.float16])
 def test_pp_fp8_target_preserves_generic_gqa_draft_cache_dtype(working_dtype):
     draft_cfg = SimpleNamespace(num_key_value_heads=1, num_attention_heads=2, hidden_size=8, head_dim=3)

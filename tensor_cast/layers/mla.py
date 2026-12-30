@@ -311,6 +311,8 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         return None
 
     def _use_mlapo_fusion(self) -> bool:
+        if self.pcp_group.world_size > 1:
+            return False  # The legacy fused prolog cannot express PCP cache exchange.
         if self.quant_config is not None and self.quant_config.is_hif8_kv:
             return False  # Existing MLAPO contracts do not encode HIF8 cache writes.
         return config.compilation.fusion_patterns.enable_mlapo
@@ -470,13 +472,14 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             attention_meta.slot_mapping,
             getattr(attention_meta, "pcp_slot_mapping", None),
             already_global=already_global,
+            metadata=attention_meta,
         )
 
-    def _write_unfused_mla_cache(self, kv, rope, cache, slots, pcp_slots=None, already_global=False):
+    def _write_unfused_mla_cache(self, kv, rope, cache, slots, pcp_slots=None, already_global=False, metadata=None):
         if slots is None:
             return
         values = torch.cat((kv, rope), dim=-1)
-        values, slots = self._pcp_gather_kv(values, slots, pcp_slots, already_global=already_global)
+        values, slots = self._pcp_gather_kv(values, slots, pcp_slots, already_global=already_global, metadata=metadata)
         # Reuse the dedicated cache-write op. A bare ``aten.index_copy_`` has no
         # registered op-properties functor, so the analytic model falls back to
         # the generic bandwidth functor and charges the entire ``kv_cache`` as a
@@ -484,7 +487,7 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         # appended rows. This is the default path whenever MLAPO is disabled.
         torch.ops.tensor_cast.siso_reshape_and_cache(values, cache, slots.reshape(-1))
 
-    def _pcp_gather_kv(self, values, slots, pcp_slots, already_global=False):
+    def _pcp_gather_kv(self, values, slots, pcp_slots, already_global=False, metadata=None):
         """Return the global KV rows and the matching PCP-expanded slot mapping.
 
         PCP splits the query sequence across ranks but keeps the KV cache
@@ -502,6 +505,10 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             return values, slots
         if already_global:
             return values, pcp_slots
+        if getattr(metadata, "pcp_layout", None) is not None:
+            from tensor_cast.core.pcp import gather_pcp_rows
+
+            return gather_pcp_rows(values, metadata, self.pcp_group), pcp_slots
         return self.pcp_group.all_gather(values, dim=0), pcp_slots
 
     def _compute_fused_mla_prolog(
@@ -767,9 +774,11 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
             if kv_cache is None or attention_meta is None:
                 raise ValueError("HIF8 KV MLA requires attention metadata and a latent KV cache")
             values = torch.cat((kv_c_normed, k_rot), dim=-1)
-            torch.ops.tensor_cast.hif8_kv_cache_write(
-                values, None, kv_cache, attention_meta.slot_mapping.reshape(-1), self.quant_config.kv_scale
+            slots = attention_meta.slot_mapping.reshape(-1)
+            values, slots = self._pcp_gather_kv(
+                values, slots, getattr(attention_meta, "pcp_slot_mapping", None), metadata=attention_meta
             )
+            torch.ops.tensor_cast.hif8_kv_cache_write(values, None, kv_cache, slots, self.quant_config.kv_scale)
         elif self.quant_config is not None and prepared is None:
             quant_config = self.quant_config
             out_dtype = self.quant_config.get_quant_dtype()
@@ -796,6 +805,7 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
                     if pcp_mode is None or pcp_mode == "global"
                     else None,
                     already_global=pcp_mode == "global",
+                    metadata=attention_meta,
                 )
         if can_write_sfa and not latent_prefill:
             self._write_prefill_mla_cache(kv_c_normed, k_rot, kv_cache, attention_meta, **cache_write_kwargs)
@@ -1022,7 +1032,11 @@ class MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionBase):
         attention_meta: Optional[AttentionMetadataBase] = None,
     ) -> dict:
         """Hook for subclasses to inject attention-metadata-derived arguments."""
-        return {"is_decode_values": _get_request_phase_values(attention_meta)}
+        result = {"is_decode_values": _get_request_phase_values(attention_meta)}
+        if (layout := getattr(attention_meta, "pcp_layout", None)) is not None:
+            cap = getattr(getattr(self, "indexer", None), "topk_limit", None)
+            result["context_pairs"] = layout.pairs_by_request(self.pcp_group.rank_in_group, cap)
+        return result
 
     def _get_attention_op(self, quant_enabled: bool):
         """Return the TC op to use for attention. Subclasses override for non-dense paths."""
@@ -1129,6 +1143,7 @@ class DeepseekSparseAttention(MultiheadLatentAttentionTensorCast):
                 config=getattr(self._inner, "config", None),
             ),
         )
+        self.indexer.pcp_group = self.pcp_group
 
     def _get_backend_kwargs(self, pre_attn_out) -> dict:
         """
@@ -1278,6 +1293,11 @@ class DeepseekSparseAttentionIndexer(ModelWrapperBase):
         slots = k_slots
         if slots is None and attention_meta is not None:
             slots = attention_meta.slot_mapping
+        if k_slots is None and getattr(attention_meta, "pcp_layout", None) is not None:
+            from tensor_cast.core.pcp import gather_pcp_rows
+
+            k = gather_pcp_rows(k, attention_meta, self.pcp_group)
+            slots = attention_meta.pcp_slot_mapping
         if slots is not None:
             torch.ops.tensor_cast.siso_reshape_and_cache(k, indexer_cache, slots.reshape(-1))
         if not compute_topk:
@@ -1310,5 +1330,10 @@ class DeepseekSparseAttentionIndexer(ModelWrapperBase):
             topk,
             _get_request_query_lens(attention_meta),
             is_decode_values=_get_request_phase_values(attention_meta),
+            context_pairs=(
+                attention_meta.pcp_layout.pairs_by_request(self.pcp_group.rank_in_group)
+                if getattr(attention_meta, "pcp_layout", None) is not None
+                else None
+            ),
             **scales,
         ).view(hidden_states.shape[0], -1, topk)

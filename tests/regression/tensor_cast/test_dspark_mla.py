@@ -355,3 +355,35 @@ def test_geometry_parser_missing_is_explicit(monkeypatch):
     monkeypatch.setattr(draft_registry, "_ATTENTION_PARSERS", {})
     with pytest.raises(ValueError, match="No draft attention parser registered"):
         normalize_draft_config({"attention_type": "mla"})
+
+
+def test_dspark_mla_forwards_pcp_cache_metadata(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, sentinel
+
+    from tensor_cast.layers.dspark_mla import DsparkMLAAttention
+    from tensor_cast.layers.mla import MultiheadLatentAttentionTensorCast
+
+    write = Mock(return_value=sentinel.result)
+    monkeypatch.setattr(MultiheadLatentAttentionTensorCast, "_write_unfused_mla_cache", write)
+    attention = DsparkMLAAttention.__new__(DsparkMLAAttention)
+    object.__setattr__(attention, "dcp_group", SimpleNamespace(world_size=1))
+    result = attention._write_unfused_mla_cache(
+        sentinel.kv,
+        sentinel.rope,
+        sentinel.cache,
+        sentinel.slots,
+        sentinel.pcp_slots,
+        already_global=True,
+        metadata=sentinel.metadata,
+    )
+    assert result is sentinel.result
+    write.assert_called_once_with(
+        sentinel.kv,
+        sentinel.rope,
+        sentinel.cache,
+        sentinel.slots,
+        sentinel.pcp_slots,
+        already_global=True,
+        metadata=sentinel.metadata,
+    )

@@ -16,9 +16,191 @@
 
 """Shared Prefill Context Parallel shape rules."""
 
+from dataclasses import dataclass
 from typing import Optional, Sequence
 
 import torch
+
+
+class UnsupportedPCPConfigurationError(ValueError):
+    """An explicitly requested PCP layout cannot be modeled safely."""
+
+
+@dataclass(frozen=True)
+class PCPBatchLayout:
+    """Logical requests and rank-major physical rows; -1 identifies padding.
+
+    Decode requests are replicated. Prefill rows use head/tail chunks. Original
+    sequence lengths and context offsets never change when physical rows pad.
+    """
+
+    query_lens: tuple[int, ...]
+    seq_lens: tuple[int, ...]
+    is_decode: tuple[bool, ...]
+    size: int
+
+    def __post_init__(self):
+        if self.size < 1 or not (len(self.query_lens) == len(self.seq_lens) == len(self.is_decode)):
+            raise ValueError("PCP requires matching request lengths, phases and a positive size")
+        if any(q < 1 or s < q for q, s in zip(self.query_lens, self.seq_lens)):
+            raise ValueError("PCP requires positive query lengths and seq_len >= query_len")
+
+    @property
+    def local_lens(self) -> tuple[int, ...]:
+        return tuple(
+            q if d else compute_pcp_local_tokens(q, self.size) for q, d in zip(self.query_lens, self.is_decode)
+        )
+
+    def rank_rows(self, rank: int) -> tuple[int, ...]:
+        if not 0 <= rank < self.size:
+            raise ValueError("PCP rank out of range")
+        result = []
+        offset = 0
+        for q, local, decode in zip(self.query_lens, self.local_lens, self.is_decode):
+            if decode or self.size == 1:
+                positions = range(q)
+            else:
+                chunk = local // 2
+                positions = [
+                    *range(rank * chunk, (rank + 1) * chunk),
+                    *range((2 * self.size - 1 - rank) * chunk, (2 * self.size - rank) * chunk),
+                ]
+            result.extend(offset + i if i < q else -1 for i in positions)
+            offset += q
+        return tuple(result)
+
+    def restore_indices(self) -> torch.Tensor:
+        # A replicated decode row appears on every rank: keep one copy.
+        source = {}
+        for rank in range(self.size):
+            for i, row in enumerate(self.rank_rows(rank)):
+                if row >= 0:
+                    source.setdefault(row, rank * sum(self.local_lens) + i)
+        return torch.tensor([source[i] for i in range(sum(self.query_lens))], dtype=torch.long)
+
+    def output_indices(self) -> torch.Tensor:
+        # The caller appends a zero row at this sentinel before packing.
+        sentinel = sum(self.query_lens)
+        return torch.tensor(
+            [i if i >= 0 else sentinel for rank in range(self.size) for i in self.rank_rows(rank)], dtype=torch.long
+        )
+
+    def causal_pairs(self, rank: int, window: int | None = None) -> int:
+        """Exact valid Q/K interactions, excluding padding and other ranks' Q."""
+        if not 0 <= rank < self.size or (window is not None and window < 1):
+            raise ValueError("invalid PCP rank or attention window")
+        total = 0
+        for q, seq, local, decode in zip(self.query_lens, self.seq_lens, self.local_lens, self.is_decode):
+            context = seq - q
+            if decode or self.size == 1:
+                intervals = [(0, q)]
+            else:
+                chunk = local // 2
+                intervals = [
+                    (rank * chunk, (rank + 1) * chunk),
+                    ((2 * self.size - 1 - rank) * chunk, (2 * self.size - rank) * chunk),
+                ]
+            for start, stop in intervals:
+                start, stop = min(start, q), min(stop, q)
+                if window is None:
+                    split = stop
+                else:
+                    split = min(stop, max(start, window - context))
+                n = split - start
+                total += n * (context + 1) + (start + split - 1) * n // 2
+                if window is not None:
+                    total += (stop - split) * window
+        return total
+
+    def metadata(self) -> dict:
+        return {
+            "pcp_layout": self,
+            "pcp_restore_idx": self.restore_indices().to("meta"),
+            "pcp_output_idx": self.output_indices().to("meta"),
+            "pcp_global_query_lens": torch.tensor(self.query_lens, dtype=torch.long),
+            "pcp_global_seq_lens": torch.tensor(self.seq_lens, dtype=torch.long),
+            "pcp_slot_mapping": torch.empty(sum(self.query_lens), dtype=torch.long, device="meta"),
+        }
+
+    def pairs_by_request(self, rank: int, window: int | None = None) -> list[int]:
+        return [
+            PCPBatchLayout((q,), (s,), (d,), self.size).causal_pairs(rank, window)
+            for q, s, d in zip(self.query_lens, self.seq_lens, self.is_decode)
+        ]
+
+    def visible_lengths(self, rank: int, owners: int = 1, owner_rank: int = 0) -> list[int]:
+        """Owner-local causal lengths for every physical local query, padding=0."""
+        rows = self.rank_rows(rank)
+        result = []
+        offset = 0
+        for query, seq, local in zip(self.query_lens, self.seq_lens, self.local_lens):
+            for row in rows[len(result) : len(result) + local]:
+                visible = seq - query + row - offset + 1 if row >= 0 else 0
+                result.append(max(0, (visible + owners - 1 - owner_rank) // owners))
+            offset += query
+        return result
+
+
+def gather_pcp_rows(tensor, metadata, group, dim=0):
+    """Gather padded/replicated rows and restore only logical valid rows."""
+    layout = getattr(metadata, "pcp_layout", None)
+    if group.world_size == 1 or layout is None or all(layout.is_decode):
+        return tensor
+    return torch.index_select(group.all_gather(tensor, dim=dim), dim, metadata.pcp_restore_idx)
+
+
+def scatter_pcp_rows(tensor, metadata, group, dim=0, reduce=False, reduce_mode="reduce_scatter"):
+    """Return the owner's padded rows, with optional head-partial reduction."""
+    layout = getattr(metadata, "pcp_layout", None)
+    if group.world_size == 1 or layout is None:
+        return tensor
+    if all(layout.is_decode):
+        return group.all_reduce(tensor) if reduce else tensor
+    shape = list(tensor.shape)
+    shape[dim] = 1
+    tensor = torch.cat((tensor, tensor.new_zeros(shape)), dim=dim)
+    packed = torch.index_select(tensor, dim, metadata.pcp_output_idx)
+    if not reduce:
+        return group.slice(packed, dim)
+    if reduce_mode == "all_reduce":
+        # The measured Kimi K3.1 KDA path all-reduces all rows across the PCP group
+        # and restores the owner rows locally.
+        return group.slice(group.all_reduce(packed), dim)
+    return group.reduce_scatter(packed, dim)
+
+
+def global_pcp_metadata(metadata):
+    """A new logical metadata view for recurrent/whole-context consumers."""
+    from dataclasses import replace
+
+    layout = metadata.pcp_layout
+    starts = [0]
+    for query in layout.query_lens:
+        starts.append(starts[-1] + query)
+    offsets = [s - q for q, s in zip(layout.query_lens, layout.seq_lens)]
+    return replace(
+        metadata,
+        pcp_layout=None,
+        query_start_loc=torch.tensor(starts, dtype=torch.long),
+        query_lens=metadata.pcp_global_query_lens,
+        seq_lens=metadata.pcp_global_seq_lens,
+        query_lens_values=list(layout.query_lens),
+        seq_lens_values=list(layout.seq_lens),
+        slot_mapping=metadata.pcp_slot_mapping,
+        compressed_slot_mapping=metadata.pcp_slot_mapping,
+        max_total_seq_len=max(layout.seq_lens),
+        start_pos=offsets[0] if len(set(offsets)) == 1 else None,
+    )
+
+
+def exchange_pcp_cache_rows(cache, metadata, group):
+    """Exchange packed rows produced by a fused prolog with local cache writes."""
+    if getattr(metadata, "pcp_layout", None) is None or all(metadata.pcp_layout.is_decode):
+        return
+    cache_rows = cache.view(-1, cache.shape[-1])
+    values = torch.ops.tensor_cast.sfa_c8_cache_index_select(cache_rows, metadata.slot_mapping)
+    values = gather_pcp_rows(values, metadata, group)
+    torch.ops.tensor_cast.siso_reshape_and_cache(values, cache, metadata.pcp_slot_mapping)
 
 
 def compute_pcp_local_tokens(query_len: int, pcp_size: int) -> int:
