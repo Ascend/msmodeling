@@ -43,7 +43,7 @@ _PYTEST_XDIST_ARGS: Final = ("-n", "auto", "--dist", "worksteal")
 # Not env vars — internal layout. ``{branch}`` is the source branch name.
 TEST_MAP_SUFFIXES: Final = (".json", ".sqlite")
 _DEFAULT_TEST_MAP_REPOSITORY: Final = "eveyin1/msmodeling_pr"
-TEST_MAP_GATE_FORMAT: Final[Literal["json", "sqlite"]] = "json"
+TEST_MAP_GATE_FORMAT: Final[Literal["json", "sqlite"]] = "sqlite"
 _TEST_MAP_URL_TEMPLATE: Final = "https://gitcode.com/api/v5/repos/{repository}/raw/{filename}?ref=test-map/{branch}"
 _TEST_MAP_ALLOWED_HOSTS: Final = frozenset({"gitcode.com"})
 

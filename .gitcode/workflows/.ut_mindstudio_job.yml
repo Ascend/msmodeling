@@ -28,7 +28,7 @@ on:
       MSMODELING_TEST_MAP_PATH:
         required: false
         type: string
-        default: '/test_map.json'
+        default: '/test_map.sqlite'
 
 jobs:
   JOB_UT_mindstudio:

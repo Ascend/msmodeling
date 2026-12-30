@@ -19,7 +19,7 @@ env:
   REMOTE_URL: ${{ atomgit.repositoryurl }}
   PR_ID: ${{ atomgit.event.pull_request.number }}
   MSMODELING_TEST_WEIGHTS_PRUNE: 1
-  MSMODELING_TEST_MAP_PATH: '/test_map.json'
+  MSMODELING_TEST_MAP_PATH: '/test_map.sqlite'
 
 permissions:
   project: read
