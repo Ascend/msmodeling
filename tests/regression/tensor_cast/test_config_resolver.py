@@ -30,7 +30,10 @@ from tensor_cast.core.config_resolver import (
     _resolve_model_quant_config,
     _resolve_text_config,
 )
-from tensor_cast.core.quantization.datatypes import QuantizeAttentionAction, QuantizeLinearAction
+from tensor_cast.core.quantization.datatypes import (
+    QuantizeAttentionAction,
+    QuantizeLinearAction,
+)
 from tensor_cast.core.user_config import UserInputConfig
 from tensor_cast.model_config import ParallelConfig, QuantConfig
 
@@ -303,7 +306,10 @@ class ModelDtypeResolutionTestCase(unittest.TestCase):
 
     def test_falls_back_to_fp16_for_missing_or_unsupported_dtype(self):
         self.assertIs(_resolve_model_dtype(SimpleNamespace()), torch.float16)
-        self.assertIs(_resolve_model_dtype(SimpleNamespace(torch_dtype="float8_e4m3fn")), torch.float16)
+        self.assertIs(
+            _resolve_model_dtype(SimpleNamespace(torch_dtype="float8_e4m3fn")),
+            torch.float16,
+        )
 
     @patch("tensor_cast.core.config_resolver.AutoModelConfigLoader")
     def test_config_resolver_passes_declared_dtype_to_model_config(self, loader_cls):
@@ -412,7 +418,11 @@ class DsaCpStructureTestCase(unittest.TestCase):
                 self.assertEqual(config.moe_config.swiglu_limit, 10.0 if enabled else None)
 
     def test_v4_paged_cache_contract_is_independent_of_device(self):
-        for device in ("TEST_DEVICE", "ATLAS_800_A3_752T_128G_DIE", "ATLAS_800_A2_280T_64G"):
+        for device in (
+            "TEST_DEVICE",
+            "ATLAS_800_A3_752T_128G_DIE",
+            "ATLAS_800_A2_280T_64G",
+        ):
             with self.subTest(device=device):
                 user = self._v4_user(device=device)
                 config = ConfigResolver(user_input=user).resolve().mla_config
@@ -477,7 +487,12 @@ class DsaCpStructureTestCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "op_mapping.yaml"
             for op in required_ops:
-                for field in ("missing", "kernel_type", "query_mode", "physical_projection"):
+                for field in (
+                    "missing",
+                    "kernel_type",
+                    "query_mode",
+                    "physical_projection",
+                ):
                     with self.subTest(op=op, field=field):
                         changed = copy.deepcopy(metadata)
                         mappings = changed["operator_mappings"]
@@ -553,7 +568,11 @@ class DraftSpecRepetitionTestCase(unittest.TestCase):
         from tensor_cast.core.user_config import UserInputConfig
 
         captured = self._resolve_with(
-            UserInputConfig(speculative_method="dspark", num_speculative_tokens=7, disable_repetition=False)
+            UserInputConfig(
+                speculative_method="dspark",
+                num_speculative_tokens=7,
+                disable_repetition=False,
+            )
         )
         self.assertTrue(captured["enable_repetition"])
 
@@ -561,7 +580,11 @@ class DraftSpecRepetitionTestCase(unittest.TestCase):
         from tensor_cast.core.user_config import UserInputConfig
 
         captured = self._resolve_with(
-            UserInputConfig(speculative_method="dflash", num_speculative_tokens=7, disable_repetition=False)
+            UserInputConfig(
+                speculative_method="dflash",
+                num_speculative_tokens=7,
+                disable_repetition=False,
+            )
         )
         self.assertTrue(captured["enable_repetition"])
 
@@ -579,7 +602,14 @@ class DsparkDefaultsTestCase(unittest.TestCase):
 
         resolver = object.__new__(ConfigResolver)
         resolver.hf_config = hf_config
-        resolver.model_config = ModelConfig(ParallelConfig(), QuantConfig())
+        from tensor_cast.transformers import custom_model_registry
+
+        resolver.model_config = ModelConfig(
+            ParallelConfig(),
+            QuantConfig(),
+            profile_provider=lambda model_type: custom_model_registry.get_model_profile(model_type),
+        )
+        resolver.model_config.hf_config = hf_config
         return resolver
 
     @staticmethod
@@ -594,7 +624,11 @@ class DsparkDefaultsTestCase(unittest.TestCase):
 
     def test_native_defaults_do_not_load_generic_draft(self):
         text = self._native_config()
-        for config in (text, SimpleNamespace(text_config=text), SimpleNamespace(get_text_config=lambda: text)):
+        for config in (
+            text,
+            SimpleNamespace(text_config=text),
+            SimpleNamespace(get_text_config=lambda: text),
+        ):
             with self.subTest(config=repr(config)):
                 resolver = self._resolver(config)
                 with patch("tensor_cast.layers.dspark.apply_cli_overrides_to_dspark_config") as generic:
@@ -651,14 +685,19 @@ class DsparkDefaultsTestCase(unittest.TestCase):
                 self.assertEqual(resolver.model_config.dspark_config.num_draft_layers, 2)
                 self.assertEqual(resolver.model_config.dspark_config.dspark_block_size, 4)
                 resolver.update_dspark_config(
-                    dspark=True, draft_model_config_path=str(config_path), num_draft_layers=3, dspark_block_size=6
+                    dspark=True,
+                    draft_model_config_path=str(config_path),
+                    num_draft_layers=3,
+                    dspark_block_size=6,
                 )
                 self.assertEqual(resolver.model_config.dspark_config.num_draft_layers, 3)
                 self.assertEqual(resolver.model_config.dspark_config.dspark_block_size, 6)
 
     def test_resolved_checkpoint_defaults_build_native_draft(self):
         from tensor_cast.layers.deepseek_v41_dspark import DeepseekV41NativeDsparkDraft
-        from tensor_cast.transformers.builtin_model.deepseek_v41 import DeepseekV41Config
+        from tensor_cast.transformers.builtin_model.deepseek_v41 import (
+            DeepseekV41Config,
+        )
 
         checkpoint = Path(__file__).resolve().parents[2] / "assets/model_config/deepseek_v41_flash"
         config = DeepseekV41Config.from_pretrained(checkpoint)
@@ -788,6 +827,54 @@ class DeepseekV41SpeculativeEntryTestCase(unittest.TestCase):
                 self.assertEqual(user.query_len, expected_tokens + 1)
                 self.assertEqual(config.dspark_config.dspark_block_size, expected_tokens + 1)
                 self.assertEqual(config.dspark_config.num_draft_layers, 3)
+
+
+class CapabilitySpeculativeEntryTestCase(unittest.TestCase):
+    def _resolver(self, model_type, user_input):
+        resolver = DsparkDefaultsTestCase._resolver(
+            SimpleNamespace(
+                model_type=model_type,
+                get_text_config=DsparkDefaultsTestCase._native_config,
+            )
+        )
+        resolver.user_input = user_input
+        for name in (
+            "update_hf_config",
+            "update_moe_config",
+            "update_mla_config",
+            "update_mtp_config",
+            "update_parallel_config",
+            "validate_moe_parallel_config",
+        ):
+            setattr(resolver, name, MagicMock())
+        return resolver
+
+    def test_declared_false_capabilities_reject_without_model_type_branch(self):
+        from tensor_cast.model_capabilities import SPECULATIVE_DFLASH, SPECULATIVE_MTP
+
+        capabilities = {SPECULATIVE_MTP: False, SPECULATIVE_DFLASH: False}
+        profile = SimpleNamespace(support=capabilities.get)
+        with patch(
+            "tensor_cast.transformers.custom_model_registry.get_model_profile",
+            return_value=profile,
+        ):
+            for options, pattern in (
+                ({"num_mtp_tokens": 2}, "generic MTP"),
+                ({"speculative_method": "dflash"}, "generic DFlash"),
+            ):
+                with self.subTest(options=repr(options)):
+                    resolver = self._resolver("synthetic_capability_model", UserInputConfig(**options))
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        resolver.resolve()
+
+    def test_undeclared_capability_allows_the_option(self):
+        profile = SimpleNamespace(support=lambda feature: None)
+        with patch(
+            "tensor_cast.transformers.custom_model_registry.get_model_profile",
+            return_value=profile,
+        ):
+            resolver = self._resolver("synthetic_undeclared_model", UserInputConfig(num_mtp_tokens=2))
+            resolver.resolve()
 
 
 def test_update_mtp_config_uses_profile_and_native_physical_layers():

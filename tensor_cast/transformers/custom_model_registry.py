@@ -21,7 +21,17 @@ import importlib
 import logging
 import operator
 import os
-from typing import Any, Callable, Dict, Iterable, List, Optional, Type, TYPE_CHECKING, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Type,
+    TYPE_CHECKING,
+    Union,
+)
 
 import torch
 
@@ -325,6 +335,31 @@ class ModelProfile:
     # Mapping for linear layers (MLP/FFN) inside the vision encoder blocks.
     # Used to locate specific weights like fc1/fc2 within vision transformer layers.
     visual_mlp_linear_mapping: Optional[Dict[str, Any]] = dataclasses.field(default_factory=dict)
+
+    # Declared model capabilities: category -> feature -> bool. Names come from
+    # ``tensor_cast.model_capabilities``. Missing entries mean "not declared"
+    # (``support()`` returns None); False means explicitly unsupported.
+    capabilities: Optional[Dict[str, Dict[str, bool]]] = None
+
+    def support(self, feature: str) -> Optional[bool]:
+        """Return the declared support state for ``feature``.
+
+        True: declared supported. False: declared unsupported.
+        None: not declared on this profile.
+        """
+        if not self.capabilities:
+            return None
+        for features in self.capabilities.values():
+            if isinstance(features, dict) and feature in features:
+                return features[feature]
+        return None
+
+    def support_of(self, category: str) -> Optional[Dict[str, bool]]:
+        """Return the declared support map for ``category`` as a dict, or None."""
+        if not self.capabilities:
+            return None
+        features = self.capabilities.get(category)
+        return dict(features) if isinstance(features, dict) else None
 
     def _build_field_names(self, base_class: Type, override_dict: Optional[Dict[str, Any]]) -> Any:
         if not override_dict:

@@ -17,6 +17,7 @@
 import dataclasses
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from tensor_cast.model_capabilities import KNOWN_CAPABILITIES
 from tensor_cast.model_config import MlaFieldNames, MoEFieldNames
 
 
@@ -183,6 +184,65 @@ def validate_profile(profile: Any) -> ProfileValidationReport:
             issues.append(ProfileValidationIssue(field, "must be callable"))
     if profile.custom_expert_module_type is not None and not callable(profile.custom_expert_module_type):
         issues.append(ProfileValidationIssue("custom_expert_module_type", "must be callable"))
+
+    capabilities = getattr(profile, "capabilities", None)
+    if capabilities is not None:
+        if not isinstance(capabilities, dict):
+            issues.append(ProfileValidationIssue("capabilities", "must be a dict of category -> dict[feature, bool]"))
+        else:
+            seen_features: Dict[str, str] = {}
+            for category, features in capabilities.items():
+                if not isinstance(category, str) or not category.strip():
+                    issues.append(ProfileValidationIssue("capabilities", "category name must be a non-empty string"))
+                    continue
+                if category not in KNOWN_CAPABILITIES:
+                    issues.append(
+                        ProfileValidationIssue(
+                            f"capabilities.{category}",
+                            "unknown capability category; declare it in tensor_cast/model_capabilities.py",
+                        )
+                    )
+                    continue
+                if not isinstance(features, dict):
+                    issues.append(
+                        ProfileValidationIssue(
+                            f"capabilities.{category}",
+                            "must be a dict of feature string to bool",
+                        )
+                    )
+                    continue
+                known_features = KNOWN_CAPABILITIES[category]
+                for feature, value in features.items():
+                    if not isinstance(feature, str) or not feature.strip():
+                        issues.append(
+                            ProfileValidationIssue(
+                                f"capabilities.{category}",
+                                "feature name must be a non-empty string",
+                            )
+                        )
+                        continue
+                    if feature not in known_features:
+                        issues.append(
+                            ProfileValidationIssue(
+                                f"capabilities.{category}.{feature}",
+                                "unknown capability; declare it in tensor_cast/model_capabilities.py",
+                            )
+                        )
+                    if feature in seen_features:
+                        issues.append(
+                            ProfileValidationIssue(
+                                f"capabilities.{category}.{feature}",
+                                f"feature already declared in category {seen_features[feature]!r}",
+                            )
+                        )
+                    seen_features[feature] = category
+                    if not isinstance(value, bool):
+                        issues.append(
+                            ProfileValidationIssue(
+                                f"capabilities.{category}.{feature}",
+                                "must be a bool",
+                            )
+                        )
 
     return ProfileValidationReport(
         model_type=str(profile.model_type),

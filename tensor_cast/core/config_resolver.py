@@ -30,6 +30,7 @@ from ..core.quantization.datatypes import QuantizeAttentionAction, QuantizeLinea
 from ..core.user_config import UserInputConfig
 from ..layers.attention import AttentionTensorCast
 from ..layers.quant_linear import TensorCastQuantLinear
+from ..model_capabilities import SPECULATIVE_DFLASH, SPECULATIVE_MTP
 from ..model_config import (
     DflashConfig,
     DsparkConfig,
@@ -229,6 +230,7 @@ class ConfigResolver:
             dtype=_resolve_model_dtype(self.hf_config),
             attention_cls=AttentionTensorCast,
             quant_linear_cls=TensorCastQuantLinear,
+            profile_provider=get_model_profile,
             device_name=user_input.device if user_input is not None else None,
         )
         self.model_config.hf_config = self.hf_config
@@ -280,16 +282,10 @@ class ConfigResolver:
                 "Its CSA2 sparse attention keeps BF16 compute/output semantics while "
                 "using fixed FP8 window KV and FP4 compressed/index KV storage."
             )
-        if model_type == "deepseek_v41" and int(self.user_input.num_mtp_tokens or 0) > 0:
-            raise ValueError(
-                "DeepSeek V4.1-Flash does not support the generic MTP path. "
-                "Use --speculative-method dspark to enable its native DSpark draft model."
-            )
-        if model_type == "deepseek_v41" and speculative_method == "dflash":
-            raise ValueError(
-                "DeepSeek V4.1-Flash does not currently support the generic DFlash draft model. "
-                "Use --speculative-method dspark to enable its native DSpark draft model."
-            )
+        if int(self.user_input.num_mtp_tokens or 0) > 0 and self.model_config.support(SPECULATIVE_MTP) is False:
+            raise ValueError(self.model_config.unsupported_message("generic MTP path"))
+        if speculative_method == "dflash" and self.model_config.support(SPECULATIVE_DFLASH) is False:
+            raise ValueError(self.model_config.unsupported_message("generic DFlash draft model"))
         self.update_mtp_config(num_mtp_tokens=self.user_input.num_mtp_tokens)
         if (
             model_type == "deepseek_v41"
@@ -431,10 +427,26 @@ class ConfigResolver:
             mappings = (yaml.safe_load(stream) or {}).get("operator_mappings", {})
         required = {
             "compressor.default": ("Compressor", "v4_physical", "v4_requests_v2"),
-            "sparse_attn_sharedkv.default": ("SparseAttnSharedkv", "v4_physical", "v4_requests_v2"),
-            "scatter_nd_update_mla.default": ("ScatterNdUpdateV2", "scatter_nd_update_mla", None),
-            "quant_lightning_indexer.default": ("VllmQuantLightningIndexer", "attention_lightning_indexer", None),
-            "grouped_matmul_quant.packed": ("GroupedMatmul", "v4_grouped_moe", "ascend_v4_grouped_v1"),
+            "sparse_attn_sharedkv.default": (
+                "SparseAttnSharedkv",
+                "v4_physical",
+                "v4_requests_v2",
+            ),
+            "scatter_nd_update_mla.default": (
+                "ScatterNdUpdateV2",
+                "scatter_nd_update_mla",
+                None,
+            ),
+            "quant_lightning_indexer.default": (
+                "VllmQuantLightningIndexer",
+                "attention_lightning_indexer",
+                None,
+            ),
+            "grouped_matmul_quant.packed": (
+                "GroupedMatmul",
+                "v4_grouped_moe",
+                "ascend_v4_grouped_v1",
+            ),
             "grouped_matmul_quant_swiglu.quantized": (
                 "GroupedMatmulSwigluQuant",
                 "v4_grouped_moe",
@@ -574,7 +586,10 @@ class ConfigResolver:
             draft_model_config_path = str(MINIMAX_M31_DRAFT_CONFIG)
         # Only supported native DSpark adapters own these defaults. A positive
         # num_nextn_predict_layers on another model may describe generic MTP.
-        native_dspark = getattr(text_config, "model_type", None) in ("deepseek_v41", "deepseek_v41_text")
+        native_dspark = getattr(text_config, "model_type", None) in (
+            "deepseek_v41",
+            "deepseek_v41_text",
+        )
         native_layers = int(getattr(text_config, "num_nextn_predict_layers", 0) or 0) if native_dspark else 0
         native_target_ids = ()
         if native_dspark:

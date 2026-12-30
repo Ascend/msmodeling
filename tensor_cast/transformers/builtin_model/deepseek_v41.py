@@ -16,6 +16,12 @@ from ...layers.deepseek_v41 import (
     resolve_csa2_layer_role,
 )
 from ...layers import COLWISE_LINEAR, ROWWISE_LINEAR
+from ...model_capabilities import (
+    CAPABILITY_CATEGORY_SPECULATIVE,
+    SPECULATIVE_DFLASH,
+    SPECULATIVE_DSPARK,
+    SPECULATIVE_MTP,
+)
 from ...layers.deepseek_v4 import compute_v4_gate_scores, route_v4_gate_tail
 from .deepseek_v4 import (
     DeepseekV4Compressor,
@@ -739,6 +745,13 @@ register_model_profile(
         visual_mlp_linear_mapping={
             "vision.blocks.*.mlp.w1": COLWISE_LINEAR,
             "vision.blocks.*.mlp.w2": ROWWISE_LINEAR,
+        },
+        capabilities={
+            CAPABILITY_CATEGORY_SPECULATIVE: {
+                SPECULATIVE_MTP: False,
+                SPECULATIVE_DFLASH: False,
+                SPECULATIVE_DSPARK: True,
+            },
         },
     )
 )

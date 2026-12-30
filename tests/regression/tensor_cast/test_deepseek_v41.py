@@ -51,6 +51,7 @@ from tensor_cast.layers.moe_layer import MoELayer
 from tensor_cast.layers.quant_linear import QuantLinearBase, TensorCastQuantLinear
 from tensor_cast.layers.sampler import SamplingMetadata, SpecDecodeMetadata
 from tensor_cast.layers.utils import ModelWrapperBase
+from tensor_cast.model_capabilities import SPECULATIVE_DFLASH, SPECULATIVE_DSPARK, SPECULATIVE_MTP
 from tensor_cast.model_config import DsparkConfig, MlaConfig, MoEConfig, ModelConfig, ParallelConfig, QuantConfig
 from tensor_cast.performance_model.op_invoke_info import OpInvokeInfo
 from tensor_cast.quantize_utils import LinearQuantType
@@ -192,6 +193,10 @@ def test_profile_is_v41_specific_and_does_not_fallback_to_v4() -> None:
     assert profile.visual_module_path == "vision"
     assert profile.visual_layers_path_str == "vision.blocks"
     assert profile.visual_merger_linear_mapping["aligner.w1"] == "colwise"
+    assert profile.support(SPECULATIVE_MTP) is False
+    assert profile.support(SPECULATIVE_DFLASH) is False
+    assert profile.support(SPECULATIVE_DSPARK) is True
+    assert profile.support("unregistered-capability") is None
     assert get_model_profile("deepseek_v4") is not profile
 
 

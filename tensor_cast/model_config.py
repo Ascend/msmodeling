@@ -22,7 +22,7 @@ try:
 except ImportError:
     # Fallback for Python 3.10
     from strenum import StrEnum
-from typing import Callable, Dict, List, Optional, Type, Union
+from typing import Callable, Dict, Iterable, List, Optional, Type, Union
 
 import torch
 
@@ -101,7 +101,12 @@ class LinearQuantConfig:
         """Make the scale and offset buffers private to a materialized Linear."""
         qparams = {
             name: tensor.clone()
-            for name in ("weight_scale", "weight_offset", "activation_scale", "activation_offset")
+            for name in (
+                "weight_scale",
+                "weight_offset",
+                "activation_scale",
+                "activation_offset",
+            )
             if (tensor := getattr(self, name)) is not None
         }
         return dataclasses.replace(self, **qparams) if qparams else self
@@ -166,9 +171,15 @@ class LinearQuantConfig:
             self.weight_quant_granularity = QuantGranularity.PER_CHANNEL
         if self.dynamic_quant_granularity is None:
             self.dynamic_quant_granularity = QuantGranularity.PER_SAMPLE
-        if self.weight_quant_granularity not in (QuantGranularity.PER_TENSOR, QuantGranularity.PER_CHANNEL):
+        if self.weight_quant_granularity not in (
+            QuantGranularity.PER_TENSOR,
+            QuantGranularity.PER_CHANNEL,
+        ):
             raise ValueError("HIF8 weights support PER_TENSOR or PER_CHANNEL granularity")
-        if self.dynamic_quant_granularity not in (QuantGranularity.PER_TENSOR, QuantGranularity.PER_SAMPLE):
+        if self.dynamic_quant_granularity not in (
+            QuantGranularity.PER_TENSOR,
+            QuantGranularity.PER_SAMPLE,
+        ):
             raise ValueError("HIF8 activations support PER_TENSOR or PER_SAMPLE granularity")
         if self.weight_quant_scheme != QuantScheme.SYMMETRIC or self.dynamic_quant_scheme != QuantScheme.SYMMETRIC:
             raise ValueError("HIF8 only supports symmetric quantization")
@@ -772,6 +783,9 @@ class ModelConfig:
     is_compile_enabled: bool = False
     """Whether the model will be compiled after construction. Compiled MTP layers
     must run directly because region replay can lose its begin marker."""
+    profile_provider: Optional[Callable[[str], object]] = None
+    """Callable returning the ModelProfile for a model_type, injected by the
+    caller (ConfigResolver) so this module never imports the model registry."""
     device_name: Optional[str] = None
 
     def __post_init__(self):
@@ -801,6 +815,67 @@ class ModelConfig:
         if self.dflash_config is not None:
             return int(self.dflash_config.dflash_block_size)
         return 0
+
+    def _model_profile(self):
+        hf_config = self.hf_config
+        model_type = getattr(hf_config, "model_type", None) if hf_config is not None else None
+        if not model_type or self.profile_provider is None:
+            return None
+        return self.profile_provider(str(model_type))
+
+    def support(self, features: Union[str, Iterable[str]], mode: str = "isAny") -> Optional[bool]:
+        """Return whether the model supports the given capability feature(s).
+
+        ``features`` may be one feature string or several. ``mode`` combines
+        multiple results: ``"isAny"`` (default) is True when any feature is
+        supported, ``"isAll"`` is True only when every feature is supported.
+        Undefined features (not declared on the profile) follow three-valued
+        logic: ``isAny`` returns None when no feature is True and some are
+        undefined (False only when every feature is explicitly False),
+        ``isAll`` returns None only when no feature is False and some are
+        undefined.
+        """
+        if mode not in ("isAny", "isAll"):
+            raise ValueError(f"support mode must be 'isAny' or 'isAll', got {mode!r}")
+        if isinstance(features, str):
+            requested = (features,)
+        else:
+            requested = tuple(features)
+        if not requested:
+            return None
+        profile = self._model_profile()
+        values = [profile.support(feature) if profile is not None else None for feature in requested]
+        if mode == "isAny":
+            if any(value is True for value in values):
+                return True
+            if all(value is False for value in values):
+                return False
+            return None
+        if any(value is False for value in values):
+            return False
+        if all(value is True for value in values):
+            return True
+        return None
+
+    def support_of(self, category: str, as_text: bool = False):
+        """Return the capability declaration for ``category``.
+
+        Returns a ``{feature: bool}`` dict (or None when undeclared). With
+        ``as_text=True`` returns a readable text summary instead.
+        """
+        profile = self._model_profile()
+        status = profile.support_of(category) if profile is not None else None
+        if not as_text:
+            return status
+        if status is None:
+            return f"{category}: undefined"
+        details = ", ".join(f"{feature}={value}" for feature, value in status.items())
+        return f"{category}: {details}"
+
+    def unsupported_message(self, what: str) -> str:
+        hf_config = self.hf_config
+        model_type = str(getattr(hf_config, "model_type", "")) if hf_config is not None else ""
+        return f"Model {model_type!r} does not support the {what}."
 
 
 def config_has_draft_spec(model_config) -> bool:
