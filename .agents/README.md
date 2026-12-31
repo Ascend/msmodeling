@@ -22,6 +22,7 @@
 - [text-generate-executor](#text-generate-executor)
 - [throughput-optimizer-executor](#throughput-optimizer-executor)
 - [throughput-optimizer-explainer](#throughput-optimizer-explainer)
+- [vllm-serve-import](#vllm-serve-import)
 - [sig-review](#sig-review)
 
 ## AI Native 工作流
@@ -455,6 +456,39 @@ Microbench Run Script 生成器——从 profiling CSV 生成可在 NPU 上重�
 - 只有宏观输出时，只能做部署、阶段和策略层面的推断，不能断言具体 operator 或真实 kernel 瓶颈。
 - `text_generate --dump-op-bound-results` 是 TensorCast 模拟 operator 归因，必须与真实 profiler/kernel 证据区分。
 - aggregation throughput 不是单次 forward TPS；解释和复验时必须拆成 Prefill 与 Decode 两条验证命令。
+
+---
+
+## vllm-serve-import
+
+vLLM/vLLM-Ascend 服务化部署导入。解析 `vllm serve` 命令、部署脚本、recipes YAML 和 benchmark JSON，按目标模块生成等价的 `text_generate` / `throughput_optimizer` 仿真命令与警告清单。
+
+### What it does
+
+面向“把线上 vLLM 部署转成 msmodeling 仿真”的场景：提取拓扑、卡数、量化、投机解码、PD 分离等中性部署事实，按模块以 [自动]/[默认]/[导入]/[跳过] 决策表映射，收集用户导入字段，输出 CLI 命令 + 警告清单。规则以 msmodeling registry 为准（含 PCP 原生建模），不可映射的事实必须挂警告，禁止静默丢弃。
+
+### File layout
+
+| File | Purpose |
+| ---- | ------- |
+| `vllm-serve-import/SKILL.md` | 总入口与路由、工作流、输出契约、硬规则摘要与完成标准 |
+| `vllm-serve-import/references/common-rules.md` | 模块无关公共规则：输入解析（含多命令归组）、卡数与 PCP、EP/MoE 切分、PD 分相、警告信号、禁映与冲突归一化、静默丢弃、设备名约束 |
+| `vllm-serve-import/references/dialog-flow.md` | 客户端中立交互契约、model-id 确认流程、两模块字段收集分组 |
+| `vllm-serve-import/references/text-generate-rules.md` | `text_generate` 字段映射决策表 |
+| `vllm-serve-import/references/throughput-optimizer-rules.md` | `throughput_optimizer` 字段映射决策表 |
+| `vllm-serve-import/references/quantization-options.md` | 量化选项、DISABLED 语义与源端事实 → 推荐值推导（跨模块复用） |
+
+### Quick start
+
+给出一条 `vllm serve` 命令、launcher 脚本、recipes YAML 或 benchmark JSON，并说明目标模块（端对端吞吐评估 → `throughput_optimizer`；单请求 / 算子性能分析 → `text_generate`），agent 会展示解析事实、按 dialog-flow 收集导入字段，并生成命令与警告清单。
+
+### Key constraints
+
+- 只做解析与命令生成，不执行：执行 handoff 到 `text-generate-executor` / `throughput-optimizer-executor`；结果解释 handoff 到 `throughput-optimizer-explainer`。
+- 生成命令必须通过目标模块 registry 校验；`<model-id>` 一律经确认，禁止盲搬权重路径 / 非标准 id。
+- 源端 speculative method 不在白名单（mtp / dflash / dspark）时禁止搬运：跳过整组并警告，或按用户明确选择做近似替换。
+- PD 分离部署按相位生成命令，拓扑或标量不同的相位不得压进单条命令。
+- 不承担 msmodeling registry 维护；映射决策审计结果已固化在规则文件中。
 
 ---
 
