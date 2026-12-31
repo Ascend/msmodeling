@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -105,6 +106,9 @@ class SubprocessRunCapture:
             return self._run_uv_version(cmd, **kwargs)
         if len(cmd) >= 2 and Path(cmd[0]).name == "uv" and cmd[1] == "sync":
             return self._run_uv_sync(cmd, **kwargs)
+        if cmd[1:] == ["run", "--no-sync", "python", "-m", "scripts.helpers.build.test_map_fetch"]:
+            path = kwargs["env"]["MSMODELING_TEST_MAP_PATH"]
+            return _completed(cmd, 0, json.dumps({"path": path}))
         if cmd and cmd[0] == "bash":
             return self._run_bash(cmd, **kwargs)
         msg = f"unexpected subprocess.run command: {cmd!r}"

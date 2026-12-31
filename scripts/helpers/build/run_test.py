@@ -25,12 +25,12 @@ from typing import TYPE_CHECKING, Final
 
 from scripts.helpers._paths import REPO_ROOT
 from scripts.helpers.build.argv import BuildSuite
-from scripts.helpers.build.bootstrap import bootstrap, fail_fast
+from scripts.helpers.build.bootstrap import bootstrap
 from scripts.helpers.build.runtime_env import apply_test_defaults
-from scripts.helpers.build.test_map_fetch import MapFetchError, resolve_test_map_path
+from scripts.helpers.build.test_map_fetch import MapFetchError
 from scripts.helpers.common._logging import setup_logger
 from scripts.helpers.common.subprocess_stream import run_merged_output
-from scripts.helpers.defaults import DEFAULT_BASE_BRANCH, PYTEST_XDIST_ARGS
+from scripts.helpers.defaults import PYTEST_XDIST_ARGS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -118,6 +118,7 @@ def _run_full_suite(
     """Run ``pytest tests`` with pyproject markers plus xdist worksteal."""
     uv_path = uv_path or bootstrap("test")
     env = _apply_extras(apply_test_defaults(), options)
+    env["UV_NO_SYNC"] = "1"
     log_path = _TEST_REPORTS_DIR / "full_suite.log"
     started = time.monotonic()
     cmd = [uv_path, "run", "pytest", "tests", *xdist_args]
@@ -153,6 +154,27 @@ def _run_named_suite(options: BuildOptions) -> int:
     return exit_code
 
 
+def _resolve_gate_map(*, uv_path: str, env: dict[str, str]) -> str:
+    """Run validation in the synced project, never in the bootstrap interpreter."""
+    result = subprocess.run(
+        [uv_path, "run", "--no-sync", "python", "-m", "scripts.helpers.build.test_map_fetch"],
+        cwd=REPO_ROOT,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        check=True,
+        timeout=300,
+    )
+    # Only an explicit artifact error may select the full-suite fallback.
+    match json.loads(result.stdout):
+        case {"path": str(path)} if path:
+            return path
+        case {"error": str(message)}:
+            raise MapFetchError(message)
+        case _:
+            raise ValueError("invalid test_map resolver response")
+
+
 def _run_ci_gate(options: BuildOptions) -> int:
     """Resolve test_map (download if needed) then run scripts/run_ci_gate.sh."""
     # Before bootstrap/sync: ci_gate script is not checked in fail_fast (suite-dependent).
@@ -164,35 +186,23 @@ def _run_ci_gate(options: BuildOptions) -> int:
         )
         return 1
 
-    # Cheap prerequisites before network I/O (test_map download) or uv sync.
-    fail_fast(mode="test")
-
+    uv_path = bootstrap("test")
     env = _apply_extras(apply_test_defaults(), options)
-    configured = options.extras.get("test_map_path") or env.get("MSMODELING_TEST_MAP_PATH")
-    base_branch = env.get("MSMODELING_TEST_BASE_BRANCH", DEFAULT_BASE_BRANCH)
-    cache_dir = env.get("MSMODELING_CACHE")
-    logger.info(
-        "suite=ci_gate base_branch=%s; resolving test_map (download only if needed)",
-        base_branch,
-    )
+    env["UV_NO_SYNC"] = "1"
+    if options.extras.get("test_map_path"):
+        env["MSMODELING_TEST_MAP_PATH"] = options.extras["test_map_path"]
+    logger.info("suite=ci_gate base_branch=%s; resolving test_map", env["MSMODELING_TEST_BASE_BRANCH"])
     try:
-        test_map_path = resolve_test_map_path(
-            configured=configured,
-            base_branch=base_branch,
-            cache_dir=cache_dir,
-        )
+        test_map_path = _resolve_gate_map(uv_path=uv_path, env=env)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.error("test_map resolver failed in the CI environment: %s", exc)
+        return 1
     except MapFetchError as exc:
         logger.warning(
             "test_map unavailable (%s); running the full test suite instead of the incremental gate. "
             "For a GitCode URL set ATOMGIT_TOKEN, or set MSMODELING_TEST_MAP_PATH to a local map.",
             exc,
         )
-        # pytest_runner is stdlib-only at import time (ConfigError comes from
-        # scripts.helpers._errors), so the xdist args can be computed in a
-        # launching interpreter without project deps. Bootstrap once here and
-        # reuse the uv path in _run_full_suite so the fallback does not sync
-        # twice.
-        uv_path = bootstrap("test")
         from scripts.helpers.common.pytest_runner import schedulable_cpu_count, xdist_worker_args
 
         return _run_full_suite(
@@ -201,18 +211,16 @@ def _run_ci_gate(options: BuildOptions) -> int:
             uv_path=uv_path,
         )
 
-    bootstrap("test")
-    env["UV_NO_SYNC"] = "1"
-    env["MSMODELING_TEST_MAP_PATH"] = str(test_map_path)
-    env["MSMODELING_TEST_BASE_BRANCH"] = base_branch
-
+    # common.sh must reuse uv rather than an inherited launcher interpreter.
+    env.pop("PYTHON", None)
+    env["MSMODELING_TEST_MAP_PATH"] = test_map_path
     log_path = _TEST_REPORTS_DIR / "ci_gate.log"
     started = time.monotonic()
     exit_code = _run_teed(["bash", str(script)], env=env, log_path=log_path)
     _write_summary(
         exit_code=exit_code,
         mode="ci_gate",
-        test_map_path=str(test_map_path),
+        test_map_path=test_map_path,
         started=started,
     )
     return exit_code

@@ -223,12 +223,17 @@ def _validate_test_map_file(path: Path, *, as_sqlite: bool, source: str, thoroug
     if as_sqlite:
         from scripts.helpers._errors import ConfigError
 
-        try:
-            from scripts.helpers.ci_gate.policy import load_product_roots
-            from scripts.helpers.common.test_map_sqlite import SQLiteTestMap
+        from scripts.helpers.ci_gate.policy import load_product_roots
+        from scripts.helpers.common.test_map_sqlite import SQLiteTestMap
 
-            SQLiteTestMap(path, check=thorough, roots=load_product_roots())
-        except (ConfigError, ImportError) as exc:
+        # Missing dependencies and invalid gate policy are not artifact failures.
+        try:
+            roots = load_product_roots()
+        except OSError as exc:
+            raise ConfigError(f"Cannot read gate_policy.yaml for test_map validation: {exc}") from exc
+        try:
+            SQLiteTestMap(path, check=thorough, roots=roots)
+        except ConfigError as exc:
             raise MapFetchError(f"test_map SQLite validation failed for {source}: {exc}") from exc
         return
     try:
@@ -243,3 +248,30 @@ def _cleanup_tmp(tmp: Path) -> None:
         tmp.unlink(missing_ok=True)
     except OSError:
         return
+
+
+def _main() -> int:
+    """Return a JSON result on stdout and keep diagnostics on stderr."""
+    from scripts.helpers._errors import ConfigError
+    from scripts.helpers.common._logging import setup_logger
+    from scripts.helpers.defaults import DEFAULT_BASE_BRANCH
+
+    setup_logger("build.test_map")
+    try:
+        path = resolve_test_map_path(
+            configured=os.environ.get("MSMODELING_TEST_MAP_PATH"),
+            base_branch=os.environ.get("MSMODELING_TEST_BASE_BRANCH", DEFAULT_BASE_BRANCH),
+            cache_dir=os.environ.get("MSMODELING_CACHE"),
+        )
+    except MapFetchError as exc:
+        print(json.dumps({"error": str(exc)}))
+    except (ImportError, ConfigError) as exc:
+        logger.error("Cannot initialize test_map validation in the CI environment: %s", exc)
+        return 1
+    else:
+        print(json.dumps({"path": str(path)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -88,7 +88,10 @@ scripts/
    preserve the existing file mode. Re-download older 0600 cache files to apply
    the new mode. Locally generated JSON still follows the process umask.
    Cache entries have no TTL. Remove the branch cache to force a refresh.
-4. If resolution fails, `build.py test --suite ci_gate` falls back to the full suite.
+4. `build.py test --suite ci_gate` syncs the CI dependency group once before resolving
+   the map. It runs the resolver in the project interpreter via `uv run --no-sync`.
+   Download failures and invalid artifacts still fall back to the full suite.
+   Environment, dependency and policy initialization errors fail the job.
    The direct shell entry point requires a local artifact.
 
 ### When to refresh the map

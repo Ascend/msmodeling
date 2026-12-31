@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -32,6 +33,7 @@ import pytest
 from scripts.helpers import defaults
 from scripts.helpers.build.test_map_fetch import (
     MapFetchError,
+    _main,
     _validate_test_map_file,
     download_test_map,
     resolve_test_map_path,
@@ -568,13 +570,12 @@ def test_reject_unsupported_format_before_download(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.parametrize("dependency", ["scripts.helpers.ci_gate.policy", "scripts.helpers.common.test_map_sqlite"])
-def test_sqlite_missing_dependency_is_fetch_error(
+def test_sqlite_missing_dependency_is_not_an_artifact_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dependency: str
 ) -> None:
     monkeypatch.setitem(sys.modules, dependency, None)
-    with pytest.raises(MapFetchError, match="SQLite validation failed") as error:
+    with pytest.raises(ImportError):
         _validate_test_map_file(tmp_path / "test_map.sqlite", as_sqlite=True, source="cache")
-    assert isinstance(error.value.__cause__, ImportError)
 
 
 @pytest.mark.usefixtures("json_mode")
@@ -616,3 +617,88 @@ def test_sqlite_requires_literal_template_suffix(monkeypatch: pytest.MonkeyPatch
         monkeypatch.setattr(defaults, "TEST_MAP_GATE_FORMAT", "sqlite")
     with pytest.raises(ValueError, match="must end in .sqlite"):
         build_test_map_url("branch.sqlite")
+
+
+def test_resolver_reports_dependency_failure_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = tmp_path / "map.sqlite"
+    path.touch()
+    monkeypatch.setenv("MSMODELING_TEST_MAP_PATH", str(path))
+    monkeypatch.setitem(sys.modules, "scripts.helpers.ci_gate.policy", None)
+    monkeypatch.setattr("scripts.helpers.build.test_map_fetch._fetch", lambda _: pytest.fail("unexpected retry"))
+    assert _main() != 0
+    assert not capsys.readouterr().out
+    assert "Cannot initialize test_map validation" in caplog.text
+
+
+def test_resolver_returns_path_or_artifact_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "map.sqlite"
+    write_sqlite_test_map(path, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
+    monkeypatch.setenv("MSMODELING_TEST_MAP_PATH", str(path))
+    assert _main() == 0
+    assert json.loads(capsys.readouterr().out) == {"path": str(path)}
+    monkeypatch.setenv("MSMODELING_TEST_MAP_PATH", str(tmp_path / "bad.txt"))
+    assert _main() == 0
+    assert "error" in json.loads(capsys.readouterr().out)
+
+
+def _sqlite_bytes(tmp_path: Path) -> bytes:
+    source = tmp_path / "source.sqlite"
+    write_sqlite_test_map(source, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
+    return source.read_bytes()
+
+
+def _raise_policy_permission_error(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+    raise PermissionError("gate_policy.yaml")
+
+
+def test_resolver_policy_read_error_fails_closed_on_cold_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cache = tmp_path / "cache"
+    fetches: list[str] = []
+    monkeypatch.delenv("MSMODELING_TEST_MAP_PATH", raising=False)
+    monkeypatch.setenv("MSMODELING_CACHE", str(cache))
+    monkeypatch.setenv("MSMODELING_TEST_BASE_BRANCH", "master")
+    monkeypatch.setenv("MSMODELING_TEST_MAP_URL_TEMPLATE", "https://artifacts.example.com/{branch}.sqlite")
+    monkeypatch.setenv("MSMODELING_TEST_MAP_ALLOWED_HOSTS", "artifacts.example.com")
+
+    def fake_fetch(request: urllib.request.Request) -> BytesIO:
+        fetches.append(request.full_url)
+        return BytesIO(_sqlite_bytes(tmp_path))
+
+    monkeypatch.setattr("scripts.helpers.build.test_map_fetch._fetch", fake_fetch)
+    monkeypatch.setattr("scripts.helpers.ci_gate.policy.load_product_roots", _raise_policy_permission_error)
+    assert _main() != 0
+    assert not capsys.readouterr().out
+    assert "gate_policy.yaml" in caplog.text
+    assert fetches == ["https://artifacts.example.com/master.sqlite"]
+    dest_dir = cache / "test_map" / "master"
+    assert not (dest_dir / "test_map.sqlite").exists()
+    leftovers = [path.name for path in dest_dir.iterdir()] if dest_dir.exists() else []
+    assert leftovers == []
+
+
+def test_resolver_policy_read_error_fails_closed_on_local_map(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = tmp_path / "map.sqlite"
+    write_sqlite_test_map(path, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
+    monkeypatch.setenv("MSMODELING_TEST_MAP_PATH", str(path))
+    monkeypatch.setattr("scripts.helpers.build.test_map_fetch._fetch", lambda _: pytest.fail("unexpected download"))
+    monkeypatch.setattr("scripts.helpers.ci_gate.policy.load_product_roots", _raise_policy_permission_error)
+    assert _main() != 0
+    assert not capsys.readouterr().out
+    assert "gate_policy.yaml" in caplog.text

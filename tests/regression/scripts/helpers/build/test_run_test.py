@@ -54,12 +54,12 @@ def test_run_test_ci_gate_downloads_when_map_unset(
     monkeypatch.delenv("UV_NO_SYNC", raising=False)
     dest = repo_root / ".msmodeling_cache" / "test_map" / "master" / "test_map.sqlite"
 
-    def fake_resolve(**_kwargs: Any) -> Path:
+    def fake_resolve(**_kwargs: Any) -> str:
         dest.parent.mkdir(parents=True, exist_ok=True)
         write_sqlite_test_map(dest, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
-        return dest
+        return str(dest)
 
-    monkeypatch.setattr(run_test_mod, "resolve_test_map_path", fake_resolve)
+    monkeypatch.setattr(run_test_mod, "_resolve_gate_map", fake_resolve)
     with caplog.at_level("WARNING", logger="build"):
         assert run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE)) == 0
     call = subprocess_capture.merged_output_calls[0]
@@ -191,10 +191,12 @@ def test_run_test_uses_env_test_map_path(
     map_file = repo_root / "env_map.sqlite"
     write_sqlite_test_map(map_file, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
     monkeypatch.setenv("MSMODELING_TEST_MAP_PATH", str(map_file))
+    monkeypatch.setenv("PYTHON", "/launcher/python")
 
     assert run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE)) == 0
     call = subprocess_capture.merged_output_calls[0]
     assert call["env"]["MSMODELING_TEST_MAP_PATH"] == str(map_file)
+    assert "PYTHON" not in call["env"]
 
 
 def test_run_test_propagates_subprocess_exit_code(
@@ -250,12 +252,11 @@ def test_run_test_ci_gate_fail_fast_before_test_map_download(
         order.append(f"fail_fast:{mode}")
         raise SystemExit(42)
 
-    def record_resolve(**_kwargs: Any) -> Path:
-        order.append("resolve")
-        return Path("/tmp/should-not-be-used.sqlite")
+    def record_resolve(**_kwargs: Any) -> str:
+        pytest.fail("resolution must not run when bootstrap fails")
 
-    monkeypatch.setattr(run_test_mod, "fail_fast", record_fail_fast)
-    monkeypatch.setattr(run_test_mod, "resolve_test_map_path", record_resolve)
+    monkeypatch.setattr("scripts.helpers.build.bootstrap.fail_fast", record_fail_fast)
+    monkeypatch.setattr(run_test_mod, "_resolve_gate_map", record_resolve)
     monkeypatch.delenv("MSMODELING_TEST_MAP_PATH", raising=False)
     with pytest.raises(SystemExit) as exc_info:
         run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE))
@@ -263,7 +264,7 @@ def test_run_test_ci_gate_fail_fast_before_test_map_download(
     assert order == ["fail_fast:test"]
 
 
-def test_run_test_ci_gate_orders_fail_fast_then_download_then_bootstrap(
+def test_run_test_ci_gate_bootstraps_once_before_resolving_map(
     repo_root: Path,
     monkeypatch: pytest.MonkeyPatch,
     subprocess_capture: SubprocessRunCapture,
@@ -272,23 +273,21 @@ def test_run_test_ci_gate_orders_fail_fast_then_download_then_bootstrap(
     dest = repo_root / "map.sqlite"
     write_sqlite_test_map(dest, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
 
-    def record_fail_fast(*, mode: str) -> None:
-        order.append(f"fail_fast:{mode}")
-
-    def record_resolve(**_kwargs: Any) -> Path:
+    def record_resolve(*, uv_path: str, env: dict[str, str]) -> str:
+        assert uv_path == "/fake/uv"
+        assert env["UV_NO_SYNC"] == "1"
         order.append("resolve")
-        return dest
+        return str(dest)
 
     def record_bootstrap(mode: str) -> str:
         order.append(f"bootstrap:{mode}")
         return "/fake/uv"
 
-    monkeypatch.setattr(run_test_mod, "fail_fast", record_fail_fast)
-    monkeypatch.setattr(run_test_mod, "resolve_test_map_path", record_resolve)
+    monkeypatch.setattr(run_test_mod, "_resolve_gate_map", record_resolve)
     monkeypatch.setattr(run_test_mod, "bootstrap", record_bootstrap)
     monkeypatch.delenv("MSMODELING_TEST_MAP_PATH", raising=False)
     assert run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE)) == 0
-    assert order[:3] == ["fail_fast:test", "resolve", "bootstrap:test"]
+    assert order == ["bootstrap:test", "resolve"]
     assert subprocess_capture.merged_output_calls
 
 
@@ -309,7 +308,7 @@ def test_run_test_download_failure_runs_full_suite(
     order: list[str] = []
     full_calls: list[tuple[BuildSuite, tuple[str, ...], str | None]] = []
 
-    def fail_resolve(**_kwargs: Any) -> Path:
+    def fail_resolve(**_kwargs: Any) -> str:
         raise MapFetchError("HTTP 404")
 
     def record_bootstrap(mode: str) -> str:
@@ -326,7 +325,7 @@ def test_run_test_download_failure_runs_full_suite(
         full_calls.append((getattr(options, "suite"), xdist_args, uv_path))
         return 0
 
-    monkeypatch.setattr(run_test_mod, "resolve_test_map_path", fail_resolve)
+    monkeypatch.setattr(run_test_mod, "_resolve_gate_map", fail_resolve)
     monkeypatch.setattr(run_test_mod, "bootstrap", record_bootstrap)
     monkeypatch.setattr(run_test_mod, "_run_full_suite", record_full)
     with caplog.at_level("WARNING", logger="build"):
@@ -379,8 +378,7 @@ def record_full(_options, xdist_args=(), *, uv_path=None):
     return 0
 
 
-rt.fail_fast = lambda **_kwargs: None
-rt.resolve_test_map_path = fail_resolve
+rt._resolve_gate_map = fail_resolve
 rt.bootstrap = record_bootstrap
 rt._run_full_suite = record_full
 
@@ -471,7 +469,7 @@ def test_run_test_syncs_ci_group_not_build(
         )
         == 0
     )
-    assert capture.sync_calls
+    assert len(capture.sync_calls) == 1
     sync_cmd = capture.sync_calls[0]
     assert sync_cmd[sync_cmd.index("--group") + 1] == "ci"
     assert "build" not in sync_cmd[sync_cmd.index("--group") :]
@@ -514,3 +512,61 @@ def test_run_test_applies_uv_and_hf_defaults(
     env = subprocess_capture.merged_output_calls[0]["env"]
     assert env["UV_INDEX_URL"] == "https://repo.huaweicloud.com/repository/pypi/simple"
     assert env["HF_ENDPOINT"] == "https://hf-mirror.com"
+
+
+@pytest.mark.parametrize("failure", ["process", "malformed", "artifact"])
+def test_ci_gate_only_falls_back_for_artifact_errors(
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subprocess_capture: SubprocessRunCapture,
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def resolve(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["/fake/uv", "run", "--no-sync", "python", "-m", "scripts.helpers.build.test_map_fetch"]
+        assert kwargs["cwd"] == repo_root and kwargs["check"]
+        if failure == "process":
+            raise subprocess.CalledProcessError(1, cmd)
+        payload = {"error": "HTTP 404"} if failure == "artifact" else {}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload))
+
+    monkeypatch.setattr(subprocess, "run", resolve)
+    code = run_test(build_options(is_test=True, suite=BuildSuite.CI_GATE))
+    if failure == "artifact":
+        assert code == 0
+        (call,) = subprocess_capture.merged_output_calls
+        assert call["cmd"][:4] == ["/fake/uv", "run", "pytest", "tests"]
+        assert call["env"]["UV_NO_SYNC"] == "1"
+    else:
+        assert code != 0
+        assert "resolver failed" in caplog.text
+        assert not subprocess_capture.merged_output_calls
+
+
+def test_gate_resolves_sqlite_from_clean_launcher(tmp_path: Path) -> None:
+    """The -S launcher cannot use site packages. Only the project child can."""
+    path = tmp_path / "valid map.sqlite"
+    write_sqlite_test_map(path, {"tests/a.py::test_a": {"cli/a.py": ["run"]}}, built_from_commit="abc")
+    script = """
+import importlib.util
+import os
+import subprocess
+import sys
+
+from scripts.helpers.build.run_test import _resolve_gate_map
+
+assert importlib.util.find_spec("pydantic") is None
+run = subprocess.run
+
+def project_run(cmd, **kwargs):
+    # Model uv's interpreter boundary without syncing or touching the network.
+    assert cmd[:4] == ["uv", "run", "--no-sync", "python"]
+    return run([sys.executable, *cmd[4:]], **kwargs)
+
+subprocess.run = project_run
+assert _resolve_gate_map(uv_path="uv", env=dict(os.environ)) == sys.argv[1]
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MSMODELING_TEST_MAP_")}
+    env.pop("PYTHONPATH", None)
+    env["MSMODELING_TEST_MAP_PATH"] = str(path)
+    subprocess.run([sys.executable, "-S", "-c", script, str(path)], cwd=REPO_ROOT, env=env, check=True, timeout=60)
