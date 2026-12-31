@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from .glm5 import Glm5SparseAttention
 from .kda_projection_tp import project_owner_inputs
 from .mla import tp_plan_nested_module_path
+from .quant_linear import TensorCastQuantLinear, fuse_quant_linear_params, run_quant_linear
 from . import COLWISE_LINEAR
 from ..core.pcp import pcp_local_rows
 from ..utils import exact_division
@@ -203,6 +204,108 @@ class Glm5NextSparseAttention(Glm5SparseAttention):
         return {"topk_limit": pre_attn_out.shape[-1], "topk_indices": pre_attn_out}
 
 
+_KDA_FUSED_PROJECTION_CACHE = "_tensor_cast_fused_kda_projection"
+_KDA_FUSED_PROJECTION_UNSET = object()
+
+
+def _kda_source_projections(module):
+    """The six KDA projections vllm-ascend merges into ``in_proj_qkvbfg_a``."""
+    return (
+        module.q_proj,
+        module.k_proj,
+        module.v_proj,
+        module.b_proj,
+        module.forget_gate.f_a_proj,
+        module.g_a_proj,
+    )
+
+
+def _float_kda_weight(projections):
+    """Concatenate the TP-local float weights of the six KDA projections."""
+    weights = []
+    for projection in projections:
+        inner = getattr(projection, "_inner", projection)
+        if getattr(inner, "qweight", None) is not None:
+            return None
+        if getattr(inner, "bias", None) is not None:
+            return None
+        weight = getattr(inner, "weight", None)
+        if weight is None or weight.dim() != 2:
+            return None
+        weights.append(weight)
+    if len({int(weight.shape[1]) for weight in weights}) != 1 or len({weight.dtype for weight in weights}) != 1:
+        return None
+    return torch.cat(weights, dim=0), tuple(int(weight.shape[0]) for weight in weights)
+
+
+def _quant_kda_params(projections):
+    """Merge the TP-local quantized parameters of the six KDA projections."""
+    inners = [getattr(projection, "_inner", projection) for projection in projections]
+    if not all(isinstance(inner, TensorCastQuantLinear) for inner in inners):
+        return None
+    merged = fuse_quant_linear_params(inners)
+    if merged is None:
+        return None
+    return merged, tuple(int(inner.qweight.shape[0]) for inner in inners)
+
+
+def _build_fused_kda_projection(module):
+    """Build compatible float/quantized GEMM groups; return None for full fallback."""
+    projections = _kda_source_projections(module)
+    if any(getattr(projection, "gather_slice_data", False) is True for projection in projections):
+        return None
+    quant_indices = [
+        index
+        for index, projection in enumerate(projections)
+        if isinstance(getattr(projection, "_inner", projection), TensorCastQuantLinear)
+    ]
+    float_indices = [index for index in range(len(projections)) if index not in quant_indices]
+    groups = []
+    for indices, kind in ((float_indices, "float"), (quant_indices, "quant")):
+        if len(indices) < 2:
+            continue
+        selected = [projections[index] for index in indices]
+        built = _float_kda_weight(selected) if kind == "float" else _quant_kda_params(selected)
+        if built is not None:
+            payload, widths = built
+            groups.append((kind, payload, widths, indices))
+    return groups or None
+
+
+def _kda_fusion_enabled(module):
+    qkv_group = getattr(module, "tensor_cast_qkv_iproj_group", None)
+    return qkv_group is None or qkv_group.world_size == 1
+
+
+def prepare_fused_kda_projection(module) -> None:
+    """Materialise the fused KDA input projection before the timed run starts."""
+    if getattr(module, _KDA_FUSED_PROJECTION_CACHE, _KDA_FUSED_PROJECTION_UNSET) is _KDA_FUSED_PROJECTION_UNSET:
+        setattr(
+            module,
+            _KDA_FUSED_PROJECTION_CACHE,
+            _build_fused_kda_projection(module) if _kda_fusion_enabled(module) else None,
+        )
+
+
+def _fused_kda_projections(module, hidden_states):
+    """Return fused Q/K/V/Beta/F_a/G_a projections or ``None`` to use per-projection path."""
+    cached = getattr(module, _KDA_FUSED_PROJECTION_CACHE, _KDA_FUSED_PROJECTION_UNSET)
+    if cached is _KDA_FUSED_PROJECTION_UNSET:
+        cached = _build_fused_kda_projection(module)
+        setattr(module, _KDA_FUSED_PROJECTION_CACHE, cached)
+    if cached is None:
+        return None
+    outputs = [None] * 6
+    for kind, payload, widths, indices in cached:
+        output = run_quant_linear(payload, hidden_states) if kind == "quant" else F.linear(hidden_states, payload)
+        for index, part in zip(indices, torch.split(output, widths, dim=-1)):
+            outputs[index] = part
+    for index, projection in enumerate(_kda_source_projections(module)):
+        if outputs[index] is None:
+            outputs[index] = projection(hidden_states)
+    return tuple(outputs)
+
+
 def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
     """Keep real projection/TP calls around a KDA-specific semantic core."""
     extra = getattr(self, "_extra_forward_kwargs", {})
@@ -245,17 +348,25 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
     dim = self.head_dim
     rank = head_group.rank_in_group if manual_reduce else getattr(self, "tensor_cast_tp_rank", 0)
     shape = (*hidden_states.shape[:2], heads, dim)
-    q, k, v, beta = project_owner_inputs(
-        hidden_states,
-        getattr(self, "tensor_cast_qkv_iproj_group", None),
-        self.q_proj,
-        self.k_proj,
-        self.v_proj,
-        self.b_proj,
-    )
-    q, k, v = q.view(shape), k.view(shape), v.view(shape)
-    forget = self.forget_gate.f_b_proj(self.forget_gate.f_a_proj(hidden_states)).view(shape)
-    gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(shape)
+    qkv_group = getattr(self, "tensor_cast_qkv_iproj_group", None)
+    projections = _fused_kda_projections(self, hidden_states) if _kda_fusion_enabled(self) else None
+    if projections is None:
+        q, k, v, beta = project_owner_inputs(
+            hidden_states,
+            qkv_group,
+            self.q_proj,
+            self.k_proj,
+            self.v_proj,
+            self.b_proj,
+        )
+        q, k, v = q.view(shape), k.view(shape), v.view(shape)
+        forget = self.forget_gate.f_b_proj(self.forget_gate.f_a_proj(hidden_states)).view(shape)
+        gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(shape)
+    else:
+        q, k, v, beta, f_a, g_a = projections
+        q, k, v = q.view(shape), k.view(shape), v.view(shape)
+        forget = self.forget_gate.f_b_proj(f_a).view(shape)
+        gate = self.g_b_proj(g_a).view(shape)
     # Conv and scalar parameters are not Linear modules: explicitly select each
     # local Q/K/V head partition without applying a global-group Conv1d.
     start, end = rank * heads * dim, (rank + 1) * heads * dim
@@ -360,6 +471,15 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
         )
         return torch.index_select(output, token_dim, local_rows)
     return output
+
+
+def prepare_glm5_next_mhc_weights(module):
+    """Keep HC projection and mixing parameters in FP32 before tracing."""
+    for name in ("fn", "scale", "base"):
+        parameter = getattr(module, name)
+        if parameter.dtype != torch.float32:
+            converted = torch.nn.Parameter(parameter.detach().to(torch.float32), requires_grad=parameter.requires_grad)
+            setattr(module, name, converted)
 
 
 def glm5_next_mhc_forward(self, hidden_streams):

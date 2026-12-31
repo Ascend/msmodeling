@@ -14,6 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -41,8 +42,131 @@ _MX_ACTIVATION_QUANT_OPS = {
     LinearQuantType.W4A8_MXFP: torch.ops.tensor_cast.dynamic_quantize_mxfp8,
 }
 
+_MX_LINEAR_OP_NAMES = {
+    LinearQuantType.MXFP4: "w4a4_mxfp_linear",
+    LinearQuantType.MXFP8: "w8a8_mxfp_linear",
+    LinearQuantType.W4A8_MXFP: "w4a8_mxfp_linear",
+}
+
 
 _DEFAULT_PARAMETER = object()
+
+
+class UnmergeableQuantLinearError(ValueError):
+    """Raised when quantized linears cannot share a single merged GEMM."""
+
+
+@dataclass
+class MergedQuantLinearParams:
+    """Attribute view over several quantized linears that share one input."""
+
+    quant_config: LinearQuantConfig
+    qweight: torch.Tensor
+    weight_scale: Optional[torch.Tensor]
+    weight_offset: Optional[torch.Tensor]
+    bias: Optional[torch.Tensor]
+    activation_scale: Optional[torch.Tensor]
+    activation_offset: Optional[torch.Tensor]
+    weight_dtype: torch.dtype
+    group_size: Optional[int]
+    in_features: int
+    out_features: int
+
+
+_MERGEABLE_CONFIG_FIELDS = (
+    "quant_type",
+    "weight_quant_granularity",
+    "weight_group_size",
+    "weight_quant_scheme",
+    "dynamic_quant_granularity",
+    "dynamic_quant_scheme",
+    "out_dtype",
+)
+
+
+def _qparam_values_agree(tensors) -> bool:
+    if all(tensor.device.type == "meta" for tensor in tensors):
+        return True
+    return all(bool(torch.equal(tensor, tensors[0])) for tensor in tensors[1:])
+
+
+def _merge_channel_qparam(name: str, tensors, widths):
+    if all(tensor is None for tensor in tensors):
+        return None
+    if any(tensor is None for tensor in tensors):
+        raise UnmergeableQuantLinearError(f"{name} is set on only part of the fused projections")
+    if all(tensor.ndim == 0 for tensor in tensors):
+        if not _qparam_values_agree(tensors):
+            raise UnmergeableQuantLinearError(f"{name} differs between the fused projections")
+        return tensors[0]
+    if all(tensor.ndim in (1, 2) and tensor.shape[0] == width for tensor, width in zip(tensors, widths)):
+        if len({tuple(tensor.shape[1:]) for tensor in tensors}) != 1:
+            raise UnmergeableQuantLinearError(f"{name} shapes differ after the output axis")
+        return torch.cat(tensors, dim=0)
+    shapes = [tuple(tensor.shape) for tensor in tensors]
+    raise UnmergeableQuantLinearError(f"cannot concatenate {name} with shapes {shapes}")
+
+
+def _merge_activation_qparam(name: str, tensors):
+    if all(tensor is None for tensor in tensors):
+        return None
+    if any(tensor is None for tensor in tensors):
+        raise UnmergeableQuantLinearError(f"{name} is set on only part of the fused projections")
+    if len({tuple(tensor.shape) for tensor in tensors}) != 1:
+        raise UnmergeableQuantLinearError(f"{name} shapes differ between the fused projections")
+    if not _qparam_values_agree(tensors):
+        raise UnmergeableQuantLinearError(f"{name} differs between the fused projections")
+    return tensors[0]
+
+
+def _merge_bias(tensors, widths):
+    if all(tensor is None for tensor in tensors):
+        return None
+    if any(tensor is None for tensor in tensors):
+        raise UnmergeableQuantLinearError("bias is set on only part of the fused projections")
+    if any(tuple(tensor.shape) != (width,) for tensor, width in zip(tensors, widths)):
+        raise UnmergeableQuantLinearError("bias must be one vector per projection output channel")
+    return torch.cat(tensors, dim=0)
+
+
+def fuse_quant_linear_params(quant_linears) -> Optional[MergedQuantLinearParams]:
+    """Merge N quantized linears fed by the same activation into one GEMM."""
+    linears = list(quant_linears)
+    if len(linears) < 2:
+        return None
+    reference = linears[0]
+    for linear in linears[1:]:
+        same_recipe = all(
+            getattr(linear.quant_config, field) == getattr(reference.quant_config, field)
+            for field in _MERGEABLE_CONFIG_FIELDS
+        )
+        if not same_recipe:
+            return None
+        if getattr(linear, "group_size", None) != getattr(reference, "group_size", None):
+            return None
+        if linear.weight_dtype != reference.weight_dtype or int(linear.in_features) != int(reference.in_features):
+            return None
+    widths = [int(linear.qweight.shape[0]) for linear in linears]
+    try:
+        return MergedQuantLinearParams(
+            quant_config=reference.quant_config,
+            qweight=torch.cat([linear.qweight for linear in linears], dim=0),
+            weight_scale=_merge_channel_qparam("weight_scale", [linear.weight_scale for linear in linears], widths),
+            weight_offset=_merge_channel_qparam("weight_offset", [linear.weight_offset for linear in linears], widths),
+            bias=_merge_bias([getattr(linear, "bias", None) for linear in linears], widths),
+            activation_scale=_merge_activation_qparam(
+                "activation_scale", [getattr(linear, "activation_scale", None) for linear in linears]
+            ),
+            activation_offset=_merge_activation_qparam(
+                "activation_offset", [getattr(linear, "activation_offset", None) for linear in linears]
+            ),
+            weight_dtype=reference.weight_dtype,
+            group_size=getattr(reference, "group_size", None),
+            in_features=int(reference.in_features),
+            out_features=sum(widths),
+        )
+    except UnmergeableQuantLinearError:
+        return None
 
 
 class QuantLinearBase(torch.nn.Module):
@@ -433,140 +557,169 @@ class TensorCastQuantLinear(QuantLinearBase):
         x: torch.Tensor,
         external_activation_scale: Optional[torch.Tensor] = None,
         *,
+        external_activation_offset: Optional[torch.Tensor] = None,
         qweight_override: Optional[torch.Tensor] = None,
         weight_scale_override: Optional[torch.Tensor] = None,
         weight_offset_override: Optional[torch.Tensor] = None,
         bias_override=_DEFAULT_PARAMETER,
     ) -> torch.Tensor:
-        """
-        Performs the quantized linear operation using custom tensor_cast ops.
+        """Run the shared quantized linear path with optional fused overrides."""
+        return run_quant_linear(
+            self,
+            x,
+            external_activation_scale=external_activation_scale,
+            external_activation_offset=external_activation_offset,
+            qweight_override=qweight_override,
+            weight_scale_override=weight_scale_override,
+            weight_offset_override=weight_offset_override,
+            bias_override=bias_override,
+        )
 
-        This method selects the appropriate custom operator based on the
-        availability of static activation quantization parameters.
-        If external_activation_scale is passed in, x is treated as already
-        quantized by an upstream fused activation op.
-        """
-        x_shape = x.shape
-        x = x.reshape(-1, x_shape[-1])
-        qweight = (self.qweight if qweight_override is None else qweight_override).transpose(0, 1)
-        weight_scale = self.weight_scale if weight_scale_override is None else weight_scale_override
-        weight_offset = self.weight_offset if weight_offset_override is None else weight_offset_override
-        bias = self.bias if bias_override is _DEFAULT_PARAMETER else bias_override
-        # A fused activation may supply an already-quantized integer payload.
-        # Dequantized matmul output retains the original floating-point dtype,
-        # just as it does when this layer performs activation quantization.
-        input_dtype = self.weight_dtype if external_activation_scale is not None else x.dtype
-        out_dtype = self.quant_config.out_dtype if self.quant_config.out_dtype is not None else input_dtype
-        if self.quant_config.quant_type == LinearQuantType.HIF8:
-            # Keep the compute format in the operator target, never in uint8 dtype.
-            if external_activation_scale is not None:
-                if self.quant_config.out_dtype is None:
-                    # x is a uint8 payload here; use the original floating-point weight dtype.
-                    out_dtype = self.weight_dtype
-                activation_scale = external_activation_scale
-            elif self.activation_scale is not None:
-                activation_scale = self.activation_scale
-                x = torch.ops.tensor_cast.quantize_hif8(x, activation_scale)
-            else:
-                x, activation_scale = torch.ops.tensor_cast.dynamic_quantize_hif8(
-                    x, self.quant_config.dynamic_quant_granularity == QuantGranularity.PER_SAMPLE
-                )
-            # Bias is a separate high-precision epilogue. This also supports
-            # backends whose HIF8 quantized matmul does not accept bias.
-            out = torch.ops.tensor_cast.hif8_linear(x, qweight, activation_scale, weight_scale, None, out_dtype)
-            if bias is not None:
-                out = out + bias.to(out_dtype)
-            return out.reshape(*x_shape[:-1], out.shape[-1])
+
+def run_quant_linear(
+    module,
+    x: torch.Tensor,
+    external_activation_scale: Optional[torch.Tensor] = None,
+    external_activation_offset: Optional[torch.Tensor] = None,
+    *,
+    qweight_override: Optional[torch.Tensor] = None,
+    weight_scale_override: Optional[torch.Tensor] = None,
+    weight_offset_override: Optional[torch.Tensor] = None,
+    bias_override=_DEFAULT_PARAMETER,
+) -> torch.Tensor:
+    """Run one quantized GEMM for ``module`` (a layer or merged-parameter view).
+
+    ``module`` only has to expose the quantized buffers that
+    :class:`TensorCastQuantLinear` registers, which lets a
+    :class:`MergedQuantLinearParams` instance and fused layers with parameter
+    overrides reuse this exact op sequence.
+    """
+    quant_config = module.quant_config
+    x_shape = x.shape
+    x = x.reshape(-1, x_shape[-1])
+    qweight = (module.qweight if qweight_override is None else qweight_override).transpose(0, 1)
+    weight_scale = module.weight_scale if weight_scale_override is None else weight_scale_override
+    weight_offset = module.weight_offset if weight_offset_override is None else weight_offset_override
+    bias = module.bias if bias_override is _DEFAULT_PARAMETER else bias_override
+    # A fused activation may supply an already-quantized integer payload.
+    # Dequantized matmul output retains the original floating-point dtype,
+    # just as it does when this layer performs activation quantization.
+    input_dtype = module.weight_dtype if external_activation_scale is not None else x.dtype
+    out_dtype = quant_config.out_dtype if quant_config.out_dtype is not None else input_dtype
+    if quant_config.quant_type == LinearQuantType.HIF8:
+        # Keep the compute format in the operator target, never in uint8 dtype.
         if external_activation_scale is not None:
+            if quant_config.out_dtype is None:
+                # x is a uint8 payload here; use the original floating-point weight dtype.
+                out_dtype = module.weight_dtype
             activation_scale = external_activation_scale
+        elif module.activation_scale is not None:
+            activation_scale = module.activation_scale
+            x = torch.ops.tensor_cast.quantize_hif8(x, activation_scale)
+        else:
+            x, activation_scale = torch.ops.tensor_cast.dynamic_quantize_hif8(
+                x, quant_config.dynamic_quant_granularity == QuantGranularity.PER_SAMPLE
+            )
+        # Bias is a separate high-precision epilogue. This also supports
+        # backends whose HIF8 quantized matmul does not accept bias.
+        out = torch.ops.tensor_cast.hif8_linear(x, qweight, activation_scale, weight_scale, None, out_dtype)
+        if bias is not None:
+            out = out + bias.to(out_dtype)
+        return out.reshape(*x_shape[:-1], out.shape[-1])
+    if external_activation_scale is not None:
+        activation_scale = external_activation_scale
+        activation_offset = external_activation_offset
+    elif module.activation_scale is None:
+        # Dynamic quantization path
+        if quant_config.quant_type in MX_QUANT_TYPES:
+            if quant_config.dynamic_quant_granularity != QuantGranularity.PER_GROUP:
+                raise ValueError(
+                    f"MX activation quantization for {quant_config.quant_type} requires PER_GROUP granularity, "
+                    f"got {quant_config.dynamic_quant_granularity}"
+                )
+            dims = []
+        elif quant_config.dynamic_quant_granularity == QuantGranularity.PER_TENSOR:
+            dims = []
+        elif quant_config.dynamic_quant_granularity == QuantGranularity.PER_SAMPLE:
+            dims = [-1]
+        else:
+            raise ValueError(
+                f"unsupported dynamic_quant_granularity for {quant_config.quant_type}: "
+                f"{quant_config.dynamic_quant_granularity}"
+            )
+
+        if quant_config.quant_type in MX_QUANT_TYPES:
+            # Explicit activation-quant op per MX type (see _MX_ACTIVATION_QUANT_OPS);
+            # MXFP4 resolves to dynamic_quantize_mxfp4 with the layer's group size.
+            try:
+                quantize_mx = _MX_ACTIVATION_QUANT_OPS[quant_config.quant_type]
+            except KeyError as error:
+                raise ValueError(f"no MX activation quant op registered for {quant_config.quant_type}") from error
+            x, activation_scale = quantize_mx(x, group_size=module.group_size)
             activation_offset = None
-        elif self.activation_scale is None:
-            # Dynamic quantization path
-            if self.quant_config.dynamic_quant_granularity == QuantGranularity.PER_TENSOR:
-                dims = []
-            elif self.quant_config.dynamic_quant_granularity == QuantGranularity.PER_SAMPLE:
-                dims = [-1]
-            else:
-                dims = []
-
-            if self.quant_config.quant_type in MX_QUANT_TYPES:
-                try:
-                    quantize_mx = _MX_ACTIVATION_QUANT_OPS[self.quant_config.quant_type]
-                except KeyError as error:
-                    raise ValueError(
-                        f"no MX activation quant op registered for {self.quant_config.quant_type}"
-                    ) from error
-                x, activation_scale = quantize_mx(x, group_size=self.group_size)
-                activation_offset = None
-            elif self.quant_config.dynamic_quant_scheme == QuantScheme.SYMMETRIC:
-                x, activation_scale = torch.ops.tensor_cast.dynamic_quantize_symmetric(
-                    x,
-                    dims=dims,
-                    scale_dtype=weight_scale.dtype,
-                    out_dtype=self.quant_config.dynamic_quant_out_dtype,
-                )
-                activation_offset = None
-            else:
-                assert self.quant_config.dynamic_quant_scheme == QuantScheme.ASYMMETRIC
-                x, activation_scale, activation_offset = torch.ops.tensor_cast.dynamic_quantize_asymmetric(
-                    x,
-                    dims=dims,
-                    scale_dtype=weight_scale.dtype,
-                    out_dtype=torch.int8,
-                )
+        elif quant_config.dynamic_quant_scheme == QuantScheme.SYMMETRIC:
+            x, activation_scale = torch.ops.tensor_cast.dynamic_quantize_symmetric(
+                x,
+                dims=dims,
+                scale_dtype=weight_scale.dtype,
+                out_dtype=quant_config.dynamic_quant_out_dtype,
+            )
+            activation_offset = None
         else:
-            # Static quantization path
-            assert self.quant_config.quant_type != LinearQuantType.FP8, (
-                "FP8 does not support static activation quantization"
-            )
-            activation_scale = self.activation_scale
-            activation_offset = self.activation_offset
-            x = torch.ops.tensor_cast.quantize(
+            assert quant_config.dynamic_quant_scheme == QuantScheme.ASYMMETRIC
+            x, activation_scale, activation_offset = torch.ops.tensor_cast.dynamic_quantize_asymmetric(
                 x,
-                activation_scale,
-                activation_offset,
-                out_dtype=torch.int8,
+                dims=dims,
+                scale_dtype=weight_scale.dtype,
+                out_dtype=quant_config.dynamic_quant_out_dtype,
             )
+    else:
+        # Static quantization path
+        assert quant_config.quant_type != LinearQuantType.FP8, "FP8 does not support static activation quantization"
+        activation_scale = module.activation_scale
+        activation_offset = module.activation_offset
+        x = torch.ops.tensor_cast.quantize(
+            x,
+            activation_scale,
+            activation_offset,
+            out_dtype=torch.int8,
+        )
 
-        if self.quant_config.quant_type == LinearQuantType.FP8:
-            # Use FP8 linear operation
-            out = torch.ops.tensor_cast.fp8_linear(
-                x,
-                qweight,
-                x_scale=activation_scale,
-                w_scale=weight_scale,
-                bias=bias,
-                out_dtype=out_dtype,
-            )
-        elif self.quant_config.quant_type in MX_QUANT_TYPES:
-            mx_linear = {
-                LinearQuantType.MXFP8: torch.ops.tensor_cast.w8a8_mxfp_linear,
-                LinearQuantType.MXFP4: torch.ops.tensor_cast.w4a4_mxfp_linear,
-                LinearQuantType.W4A8_MXFP: torch.ops.tensor_cast.w4a8_mxfp_linear,
-            }[self.quant_config.quant_type]
-            out = mx_linear(
-                x,
-                qweight,
-                x_scale=activation_scale,
-                w_scale=weight_scale,
-                bias=bias,
-                out_dtype=out_dtype,
-            )
-        else:
-            # Use integer quantization operations
-            op = (
-                torch.ops.tensor_cast.static_quant_linear_int4
-                if self.quant_config.quant_type == LinearQuantType.W4A8
-                else torch.ops.tensor_cast.static_quant_linear
-            )
-            out = op(
-                x,
-                qweight,
-                weight_scale,
-                w_offset=weight_offset,
-                x_scale=activation_scale,
-                x_offset=activation_offset,
-                bias=bias,
-                out_dtype=out_dtype,
-            )
-        return out.reshape(*x_shape[:-1], out.shape[-1]).to(out_dtype)
+    if quant_config.quant_type == LinearQuantType.FP8:
+        # Use FP8 linear operation
+        out = torch.ops.tensor_cast.fp8_linear(
+            x,
+            qweight,
+            x_scale=activation_scale,
+            w_scale=weight_scale,
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+    elif quant_config.quant_type in _MX_LINEAR_OP_NAMES:
+        mx_linear = getattr(torch.ops.tensor_cast, _MX_LINEAR_OP_NAMES[quant_config.quant_type])
+        out = mx_linear(
+            x,
+            qweight,
+            x_scale=activation_scale,
+            w_scale=weight_scale,
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+    else:
+        # Use integer quantization operations
+        op = (
+            torch.ops.tensor_cast.static_quant_linear_int4
+            if quant_config.quant_type == LinearQuantType.W4A8
+            else torch.ops.tensor_cast.static_quant_linear
+        )
+        out = op(
+            x,
+            qweight,
+            weight_scale,
+            w_offset=weight_offset,
+            x_scale=activation_scale,
+            x_offset=activation_offset,
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+    return out.reshape(*x_shape[:-1], out.shape[-1]).to(out_dtype)

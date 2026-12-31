@@ -182,6 +182,14 @@ def _narrow_pipeline_vl_stage_to_language_model(
     return stage_model
 
 
+def _prepare_derived_weights(model) -> None:
+    """Materialise load-time weight transformations before the measured run."""
+    for module in model.modules():
+        prepare = getattr(module, "prepare_tensor_cast_weights", None)
+        if callable(prepare):
+            prepare()
+
+
 def _build_pipeline_model(
     user_input: UserInputConfig,
     model_config,
@@ -220,6 +228,7 @@ def _build_pipeline_model(
         ):
             stage_model = _narrow_pipeline_vl_stage_to_language_model(stage_model, stage_spec)
         apply_stage_boundaries(stage_model, stage_spec)
+        _prepare_derived_weights(stage_model)
         _mark_op_efficiency_layers(stage_model, user_input, stage_spec.layer_start)
         if user_input.do_compile:
             import torch
@@ -270,6 +279,7 @@ def build_model(
         )
 
     model = TransformerModel(user_input.model_id, model_config, omitted_paths=omitted_paths)
+    _prepare_derived_weights(model)
     _mark_op_efficiency_layers(model, user_input)
     return model if defer_compile else compile_model(model, user_input)
 

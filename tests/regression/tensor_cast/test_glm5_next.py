@@ -222,6 +222,7 @@ def test_glm5_next_patch_declares_kda_projections_for_sharding():
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
     from tensor_cast.model_config import ParallelConfig
     from tensor_cast.parallel_group import ParallelGroupManager
+    from tensor_cast.layers.glm5_next import prepare_fused_kda_projection, prepare_glm5_next_mhc_weights
     from tensor_cast.transformers.builtin_model.glm5_next import patch_method_for_glm5_next
 
     cfg = Glm5NextTextConfig(hidden_size=32, linear_num_heads=4, linear_head_dim=8)
@@ -239,6 +240,8 @@ def test_glm5_next_patch_declares_kda_projections_for_sharding():
     assert "forget_gate.f_b_proj" in linear_attn.tensor_cast_kda_head_projections
     assert linear_attn.tensor_cast_tp_group is manager.tp_group
     assert linear_attn.tensor_cast_pcp_group is manager.pcp_group
+    assert type(linear_attn).prepare_tensor_cast_weights is prepare_fused_kda_projection
+    assert modeling_glm5_next.Glm5NextTextHyperConnection.prepare_tensor_cast_weights is prepare_glm5_next_mhc_weights
 
 
 def test_glm5_next_kda_pcp_shards_heads_over_tp_pcp():

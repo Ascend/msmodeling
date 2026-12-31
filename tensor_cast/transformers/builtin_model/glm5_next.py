@@ -25,6 +25,8 @@ from ...layers.glm5_next import (
     glm5_next_kda_forward,
     glm5_next_mhc_head_forward,
     glm5_next_mhc_forward,
+    prepare_fused_kda_projection,
+    prepare_glm5_next_mhc_weights,
 )
 from ...layers.mtp import MultiTokenPredictorLayer
 from ..custom_model_registry import ModelProfile, register_model_profile, resolve_visual_config
@@ -132,7 +134,9 @@ def patch_method_for_glm5_next(_model) -> None:
         Glm5NextTextDecoderLayer.forward = glm5_next_decoder_forward
         Glm5NextTextDecoderLayer._tensor_cast_glm5_next_nope_patch = True
         Glm5NextTextLinearAttention.forward = glm5_next_kda_forward
+        Glm5NextTextLinearAttention.prepare_tensor_cast_weights = prepare_fused_kda_projection
         Glm5NextTextHyperConnection.forward = glm5_next_mhc_forward
+        Glm5NextTextHyperConnection.prepare_tensor_cast_weights = prepare_glm5_next_mhc_weights
         Glm5NextTextHyperHead.forward = glm5_next_mhc_head_forward
 
         def router_forward(self, hidden_states):

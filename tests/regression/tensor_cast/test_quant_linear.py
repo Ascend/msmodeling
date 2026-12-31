@@ -844,6 +844,51 @@ def test_fused_quantized_activation_preserves_float_output_dtype(output_dtype):
     assert actual.dtype == (torch.bfloat16 if output_dtype is None else output_dtype)
 
 
+def test_run_quant_linear_forwards_external_activation_offset():
+    """An asymmetric fused activation keeps its offset on the direct helper path."""
+    from tensor_cast.layers.quant_linear import run_quant_linear
+
+    config = LinearQuantConfig(
+        quant_type=LinearQuantType.W8A8,
+        weight_scale=torch.empty((), device="meta", dtype=torch.float32),
+        weight_quant_granularity=QuantGranularity.PER_TENSOR,
+    )
+    layer = TensorCastQuantLinear(torch.nn.Linear(16, 8, device="meta", dtype=torch.bfloat16), config)
+    payload = torch.empty((2, 16), device="meta", dtype=torch.int8)
+    scale = torch.empty((2, 1), device="meta", dtype=torch.float32)
+    offset = torch.empty((2, 1), device="meta", dtype=torch.float32)
+    with Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+        direct = run_quant_linear(layer, payload, external_activation_scale=scale, external_activation_offset=offset)
+        via_forward = layer(payload, external_activation_scale=scale, external_activation_offset=offset)
+    assert direct.shape == (2, 8)
+    assert via_forward.shape == (2, 8)
+    events = [
+        event
+        for event in runtime.event_list
+        if event.op_invoke_info.func == torch.ops.tensor_cast.static_quant_linear.default
+    ]
+    assert len(events) == 2
+    assert all(event.op_invoke_info.args[5] is offset for event in events)
+
+
+def test_run_quant_linear_rejects_unsupported_dynamic_granularity():
+    """An unsupported dynamic grid must fail loudly instead of becoming per-tensor."""
+    from tensor_cast.layers.quant_linear import run_quant_linear
+
+    config = LinearQuantConfig(
+        quant_type=LinearQuantType.W8A8,
+        weight_scale=torch.empty((), device="meta", dtype=torch.float32),
+        weight_quant_granularity=QuantGranularity.PER_TENSOR,
+        dynamic_quant_granularity=QuantGranularity.PER_CHANNEL,
+    )
+    layer = TensorCastQuantLinear(torch.nn.Linear(16, 8, device="meta", dtype=torch.bfloat16), config)
+    x = torch.empty((2, 16), device="meta", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="unsupported dynamic_quant_granularity"):
+        run_quant_linear(layer, x)
+    with pytest.raises(ValueError, match="unsupported dynamic_quant_granularity"):
+        layer(x)
+
+
 @pytest.mark.parametrize(
     "action,op,weight_dtype",
     [
