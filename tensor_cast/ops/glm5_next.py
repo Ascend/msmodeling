@@ -125,6 +125,52 @@ def _(
     return torch.empty_like(v).contiguous()
 
 
+@register_tensor_cast_op("glm5_next_chunk_kda_fwd_prepare")
+def _(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    forget: torch.Tensor,
+    beta: torch.Tensor,
+    conv_out: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    query_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    is_decode: list[bool],
+    lower_bound: float | None,
+    num_spec: int,
+    previous: torch.Tensor | None,
+) -> torch.Tensor:
+    if conv_out.shape[-3:] != (3, *v.shape[-2:]):
+        raise ValueError("KDA conv output must carry the three Q/K/V streams")
+    return v.new_empty((0,))
+
+
+@register_tensor_cast_op("glm5_next_chunk_kda_recurrence", mutates_args=("state",))
+def _(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    forget: torch.Tensor,
+    beta: torch.Tensor,
+    conv_out: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    query_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    is_decode: list[bool],
+    lower_bound: float | None,
+    num_spec: int,
+    previous: torch.Tensor | None,
+) -> torch.Tensor:
+    if conv_out.shape[-3:] != (3, *v.shape[-2:]):
+        raise ValueError("KDA conv output must carry the three Q/K/V streams")
+    return torch.empty_like(v).contiguous()
+
+
 @register_tensor_cast_op("glm5_next_kpool_indexer", mutates_args=("cache",))
 def _(
     q: torch.Tensor,

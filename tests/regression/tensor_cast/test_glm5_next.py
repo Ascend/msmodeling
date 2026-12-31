@@ -197,11 +197,12 @@ def test_glm5_next_kda_pcp_gathers_tokens_and_shards_heads(pcp_size):
     # The rank keeps its own token slice; heads are the only sharded dimension.
     assert output.shape == hidden.shape
     events = [e.op_invoke_info for e in runtime.event_list]
-    core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda.default)
+    core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_chunk_kda_recurrence.default)
     assert core.args[0].shape == (1, global_tokens, 4 // pcp_size, 8)
     assert core.args[4].shape == (1, global_tokens, 4 // pcp_size)
     assert core.args[9].tolist() == [global_tokens]
     assert core.args[10].tolist() == [global_tokens]
+    assert core.args[11] == [False]
     gather = next(info for info in events if info.func == torch.ops.tensor_cast.all_gather.default)
     assert gather.args[0].shape == (1, local_tokens, 32)
     assert gather.args[1] == 1  # token dimension
@@ -295,7 +296,7 @@ def test_glm5_next_kda_pcp_shards_heads_over_tp_pcp():
         output = glm5_next_kda_forward(module, hidden, attention_meta=metadata, kv_cache_by_layers={0: state})
     assert output.shape == hidden.shape
     events = [e.op_invoke_info for e in runtime.event_list]
-    core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_kda.default)
+    core = next(info for info in events if info.func == torch.ops.tensor_cast.glm5_next_chunk_kda_recurrence.default)
     # heads = H / (TP x PCP) = 1 for the gathered global token batch.
     assert core.args[0].shape == (1, global_tokens, 1, 8)
     reduces = [info for info in events if info.func == torch.ops.tensor_cast.all_reduce.default]
@@ -333,20 +334,30 @@ def test_kda_single_token_phase_and_state_io(decode):
     op = torch.ops.tensor_cast.glm5_next_kda.default
     props = OpInvokeInfo(op, args, {}, op(*args)).get_perf_properties()
     expected_mma, expected_hidden_gp, expected_fp32_gp = gated_delta_rule_ops(1, 1, 4, 8, 8, use_recurrent=decode)
-    assert props.compute_ops[torch.float32].mma_ops == 0
-    assert props.compute_ops[torch.bfloat16].mma_ops == (0 if decode else expected_mma)
-    assert props.compute_ops[torch.bfloat16].gp_ops >= expected_hidden_gp
-    assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp + (expected_mma if decode else 0)
-    # The conv kernel owns the intermediate write; KDA writes state + output.
-    assert props.memory_write_bytes == state.numel() + q.numel() * 2
-    assert (props.memory_readwrite_bytes == 0) == decode
+    if decode:
+        assert props.compute_ops[torch.float32].mma_ops == 0
+        assert props.compute_ops[torch.bfloat16].mma_ops == 0
+        assert props.compute_ops[torch.bfloat16].gp_ops >= expected_hidden_gp
+        assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp + expected_mma
+        # The conv kernel owns the intermediate write; KDA writes state + output.
+        assert props.memory_write_bytes == state.numel() + q.numel() * 2
+        assert props.memory_readwrite_bytes == 0
+    else:
+        # Chunk prefill runs the three-stage model with BF16/FP32 Cube work;
+        # exact bytes pin the wrapper state/beta traffic.
+        assert props.compute_ops[torch.bfloat16].mma_ops == 34496
+        assert props.compute_ops[torch.float32].mma_ops == 655360  # inverse block merge
+        assert props.compute_ops[torch.float32].gp_ops == 1548
+        assert props.memory_read_bytes == 107312
+        assert props.memory_write_bytes == 57632
+        assert props.extra_static_cost_count == 7
 
 
 @pytest.mark.parametrize("decode", [False, True])
 def test_kda_multi_token_dispatch_follows_phase(decode):
     """MTP decode uses vector recurrent KDA; prefill keeps Cube chunk work."""
     from tensor_cast.performance_model import OpInvokeInfo
-    from tensor_cast.performance_model.linear_attention import CHUNK_EXTRA_STATIC_KERNELS, gated_delta_rule_ops
+    from tensor_cast.performance_model.linear_attention import gated_delta_rule_ops
 
     q = torch.empty((1, 6, 4, 8), device="meta", dtype=torch.bfloat16)
     # num_spec=5: six recurrent slots (5 draft + anchor) plus 8 conv history rows.
@@ -372,23 +383,90 @@ def test_kda_multi_token_dispatch_follows_phase(decode):
     props = OpInvokeInfo(op, args, {}, op(*args)).get_perf_properties()
 
     expected_mma, _, expected_fp32_gp = gated_delta_rule_ops(1, 6, 4, 8, 8, use_recurrent=decode)
-    assert props.compute_ops[torch.float32].mma_ops == 0
-    assert props.compute_ops[torch.bfloat16].mma_ops == (0 if decode else expected_mma)
-    assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp + (expected_mma if decode else 0)
-    assert props.extra_static_cost_count == (1 if decode else 2 + CHUNK_EXTRA_STATIC_KERNELS)
-    # Decode writes all six verify slots but reads only one initial matrix slot
-    # (CopyStateIn) plus the conv history; prefill updates one recurrent slot.
-    recurrent_matrix_bytes = 4 * 8 * 8 * 4
-    conv_bytes = state.shape[1] - 6 * recurrent_matrix_bytes
-    expected_state_write = (
-        (6 * recurrent_matrix_bytes + conv_bytes) if decode else (recurrent_matrix_bytes + conv_bytes)
+    if decode:
+        assert props.compute_ops[torch.float32].mma_ops == 0
+        assert props.compute_ops[torch.bfloat16].mma_ops == 0
+        assert props.compute_ops[torch.float32].gp_ops >= expected_fp32_gp + expected_mma
+        assert props.extra_static_cost_count == 1
+        # Decode writes all six verify slots but reads only one initial matrix
+        # slot (CopyStateIn) plus the conv history.
+        recurrent_matrix_bytes = 4 * 8 * 8 * 4
+        conv_bytes = state.shape[1] - 6 * recurrent_matrix_bytes
+        expected_state_write = 6 * recurrent_matrix_bytes + conv_bytes
+        assert props.memory_write_bytes == expected_state_write + q.numel() * q.element_size()
+        generic_read_bytes = sum(
+            tensor.numel() * tensor.element_size() for tensor in (args[3], args[4], args[5], args[6], args[7])
+        )
+        assert props.memory_read_bytes == generic_read_bytes + recurrent_matrix_bytes + conv_bytes
+    else:
+        # Chunk prefill runs the three-stage model with BF16/FP32 Cube work;
+        # exact bytes pin the wrapper state/beta traffic.
+        assert props.compute_ops[torch.bfloat16].mma_ops == 48896
+        assert props.compute_ops[torch.float32].mma_ops == 655360
+        assert props.compute_ops[torch.float32].gp_ops == 15460
+        assert props.memory_read_bytes == 130872
+        assert props.memory_write_bytes == 75072
+        assert props.extra_static_cost_count == 7
+
+
+def test_glm5_next_kda_mixed_batch_routes_phases_to_matching_ops():
+    """Prefill runs use chunk stages; decode runs keep the recurrent composite."""
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.layers import glm5_next as glm5_next_layers
+    from tensor_cast.performance_model.analytic import AnalyticPerformanceModel
+    from tensor_cast.runtime import Runtime
+
+    heads, dim, hidden_size = 2, 8, 16
+
+    def proj(out):
+        return lambda hidden: torch.zeros(*hidden.shape[:-1], out, device="meta", dtype=torch.bfloat16)
+
+    module = SimpleNamespace(
+        layer_idx=0,
+        num_heads=heads,
+        head_dim=dim,
+        conv_kernel_size=4,
+        q_proj=proj(heads * dim),
+        b_proj=proj(heads),
+        g_a_proj=proj(4),
+        g_b_proj=proj(heads * dim),
+        conv1d=SimpleNamespace(weight=torch.zeros(3 * heads * dim * 4, device="meta")),
+        o_norm=SimpleNamespace(weight=torch.zeros(dim, device="meta"), variance_epsilon=1e-6),
+        o_proj=proj(dim),
+        tensor_cast_tp_size=1,
+        tensor_cast_tp_rank=0,
+        tensor_cast_pcp_group=None,
+        forget_gate=SimpleNamespace(
+            f_a_proj=proj(4),
+            f_b_proj=proj(heads * dim),
+            A_log=torch.zeros(heads, device="meta"),
+            dt_bias=torch.zeros(heads * dim, device="meta"),
+            safe_gate_lower_bound=-5.0,
+        ),
     )
-    assert props.memory_write_bytes == expected_state_write + q.numel() * q.element_size()
-    generic_read_bytes = sum(
-        tensor.numel() * tensor.element_size() for tensor in (args[3], args[4], args[5], args[6], args[7])
+    module.k_proj = module.v_proj = module.q_proj
+    metadata = SimpleNamespace(
+        query_lens=torch.tensor([3, 1]),
+        seq_lens=torch.tensor([3, 100]),
+        query_lens_values=[3, 1],
+        seq_lens_values=[3, 100],
+        is_decode_values=[False, True],
+        num_spec=0,
     )
-    expected_state_read = (recurrent_matrix_bytes + conv_bytes) if decode else 0
-    assert props.memory_read_bytes == generic_read_bytes + expected_state_read
+    state = torch.empty((2, 800), device="meta", dtype=torch.uint8)
+    hidden = torch.zeros(1, 4, hidden_size, device="meta", dtype=torch.bfloat16)
+    with torch.no_grad(), Runtime(AnalyticPerformanceModel(TEST_DEVICE), TEST_DEVICE) as runtime:
+        output = glm5_next_layers.glm5_next_kda_forward(
+            module, hidden, attention_meta=metadata, kv_cache_by_layers={0: state}
+        )
+    assert output.shape == (1, 4, dim)
+    events = [e.op_invoke_info for e in runtime.event_list]
+    ops = torch.ops.tensor_cast
+    prepare = next(i for i in events if i.func == ops.glm5_next_chunk_kda_fwd_prepare.default)
+    recurrence = next(i for i in events if i.func == ops.glm5_next_chunk_kda_recurrence.default)
+    decode = next(i for i in events if i.func == ops.glm5_next_kda.default)
+    assert prepare.args[0].shape == (1, 3, heads, dim) and decode.args[0].shape == (1, 1, heads, dim)
+    assert events.index(prepare) < events.index(recurrence) < events.index(decode)
 
 
 def test_glm5_next_kda_state_shape_tracks_spec_columns():
@@ -509,6 +587,246 @@ def test_kda_op_rejects_bad_conv_out_and_models_softplus_gate():
     softplus_args[12] = None
     props = OpInvokeInfo(op, tuple(softplus_args), {}, op(*softplus_args)).get_perf_properties()
     assert props.compute_ops[torch.float32].gp_ops > 0
+
+
+@pytest.mark.parametrize("key_dim,value_dim", [(32, 64), (128, 128)])
+def test_chunk_kda_solve_costs(key_dim, value_dim):
+    """Exact Safe/Unsafe solve costs, including tails and variable lengths."""
+    from tensor_cast.performance_model.chunk_kda import _solve_stage_cost, chunk_kda_stages
+
+    assert _solve_stage_cost(64, 16, True, 64) == (163840, 24576, 12288, 28672)
+    assert _solve_stage_cost(64, 16, False, 64) == (360448, 73728, 36864, 3072)
+    assert _solve_stage_cost(64, 16, False, 1) == (163840, 24576, 12288, 0)
+    tail = chunk_kda_stages([65], 1, 32, 32, torch.bfloat16, safe_gate=False)["prepare"].components["solve"]
+    assert (tail.fp32_mma_ops, tail.read_bytes, tail.write_bytes) == (524288, 98304, 49152)
+    assert [_solve_stage_cost(64, 16, True, cur_t)[3] for cur_t in (1, 2, 16, 64)] == [0, 0, 7168, 28672]
+    solve = chunk_kda_stages([1, 2, 16, 64, 65], 1, 32, 32, torch.bfloat16)["prepare"].components["solve"]
+    assert solve.fp32_gp_ops == (14 + 8 * 14) * 2 * 16**2
+    assert (solve.fp32_mma_ops, solve.read_bytes, solve.write_bytes) == (983040, 147456, 73728)
+
+
+def _chunk_kda_prefill_args(seq_len, num_spec=5, tokens=6, heads=4, dim=8):
+    q = torch.empty((1, tokens, heads, dim), device="meta", dtype=torch.bfloat16)
+    matrix = heads * dim * dim * 4
+    conv_bytes = (num_spec + 3) * 3 * heads * dim * 2
+    state = torch.empty((1, (num_spec + 1) * matrix + conv_bytes), device="meta", dtype=torch.uint8)
+    ids = (torch.tensor([tokens]), torch.tensor([seq_len]))
+    tail = (q.new_empty(heads), q.new_empty(heads * dim), state, *ids, [False], -5.0, num_spec)
+    return (q, q, q, q, q.new_empty((1, tokens, heads)), q.new_empty((1, tokens, 3, heads, dim)), *tail)
+
+
+def test_chunk_kda_estimator_full_core_three_stages_and_dtype_rates():
+    """Prefill stages use full-device peaks; wrapper latency follows its bound."""
+    from copy import copy
+
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model import OpInvokeInfo
+    from tensor_cast.performance_model.bound_analyzer import MEMORY_BOUND, BoundAnalyzer, StatsKey
+    from tensor_cast.performance_model.builtin_model.glm5_next import _estimate_glm5_next_kda, _prefill_kda_stages
+
+    state = torch.empty((1, 30240), device="meta", dtype=torch.uint8)
+    q = torch.empty((1, 129, 3, 48), device="meta", dtype=torch.bfloat16)
+    args = (
+        q,
+        q,
+        q,
+        q,
+        q.new_empty((1, 129, 3)),
+        q.new_empty((1, 129, 3, 3, 48)),
+        q.new_empty(3),
+        q.new_empty(144),
+        state,
+        torch.tensor([129]),
+        torch.tensor([129]),
+        [False],
+        -5.0,
+        0,
+    )
+    op = torch.ops.tensor_cast.glm5_next_kda.default
+    info = OpInvokeInfo(op, args, {}, op(*args))
+    result = _estimate_glm5_next_kda(info, TEST_DEVICE)
+    stages = result.statistics["kda_stages"]
+    assert list(stages) == ["prepare", "fwd_h", "finalize"]
+    assert result.execution_time_s == pytest.approx(
+        sum(stage["execution_time_s"] for stage in stages.values()) + result.statistics["static_cost_time_s"]
+    )
+    raw, _ = _prefill_kda_stages(info)
+    assert raw["prepare"].fp32_gp_ops == sum(component.fp32_gp_ops for component in raw["prepare"].components.values())
+    efficiency = TEST_DEVICE.compute_efficiency
+    mma_peak = TEST_DEVICE.mma_ops[torch.bfloat16] * efficiency
+    fp32_peak = TEST_DEVICE.mma_ops[torch.float32] * efficiency
+    gp_peak = TEST_DEVICE.gp_ops[torch.float32] * efficiency
+    for name, stage in stages.items():
+        for component_name, detail in stage["components"].items():
+            component = raw[name].components.get(component_name, raw[name])
+            assert detail["cube_time_s"] == pytest.approx(
+                component.mma_ops / mma_peak + component.fp32_mma_ops / fp32_peak
+            )
+            assert detail["vector_time_s"] == pytest.approx(component.fp32_gp_ops / gp_peak)
+    slow_memory = copy(TEST_DEVICE)
+    slow_memory.memory_bandwidth_bytes_ps = TEST_DEVICE.memory_bandwidth_bytes_ps / 1000
+    slow_result = _estimate_glm5_next_kda(info, slow_memory)
+    assert slow_result.execution_time_s > result.execution_time_s
+    assert result.statistics["is_compute_bound"] is False and result.statistics["kda_wrapper_bound"] == "memory"
+    assert result.statistics[StatsKey.COMPUTE] + result.statistics[StatsKey.MEMORY_ACCESS] == pytest.approx(
+        sum(stage["execution_time_s"] for stage in stages.values())
+    )
+    assert BoundAnalyzer.dominant(result) == MEMORY_BOUND and BoundAnalyzer.dominant(slow_result) == MEMORY_BOUND
+
+
+def test_chunk_kda_recurrence_respects_memory_bandwidth():
+    """Recurrence stages include their HBM traffic as a bandwidth lower bound."""
+    from copy import copy
+
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model import OpInvokeInfo
+    from tensor_cast.performance_model.bound_analyzer import MEMORY_BOUND, BoundAnalyzer
+    from tensor_cast.performance_model.builtin_model.glm5_next import _estimate_glm5_next_kda
+
+    args = _chunk_kda_prefill_args(seq_len=4096, num_spec=0, tokens=4096, heads=8, dim=128)
+    op = torch.ops.tensor_cast.glm5_next_chunk_kda_recurrence.default
+    previous = args[0].new_empty((0,))
+    info = OpInvokeInfo(op, (*args, previous), {}, op(*args, previous))
+    fast = _estimate_glm5_next_kda(info, TEST_DEVICE)
+    slow_device = copy(TEST_DEVICE)
+    slow_device.memory_bandwidth_bytes_ps = TEST_DEVICE.memory_bandwidth_bytes_ps / 100
+    slow = _estimate_glm5_next_kda(info, slow_device)
+    fast_device = copy(TEST_DEVICE)
+    fast_device.memory_bandwidth_bytes_ps = TEST_DEVICE.memory_bandwidth_bytes_ps * 12
+    assert BoundAnalyzer.dominant(_estimate_glm5_next_kda(info, fast_device)) == MEMORY_BOUND
+    assert fast.execution_time_s >= fast.statistics["memory_bandwidth_diagnostic_time_s"]
+    assert slow.execution_time_s > fast.execution_time_s * 10
+    assert fast.statistics["memory_access_time_s"] > 0 and not fast.statistics["is_compute_bound"]
+
+
+def test_chunk_kda_stage_ops_and_prefill_state_read_write_split():
+    """Prepare+recurrence cover three stages; history reads one slot and conv."""
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model import OpInvokeInfo
+    from tensor_cast.performance_model.builtin_model.glm5_next import _estimate_glm5_next_kda
+
+    args = _chunk_kda_prefill_args(seq_len=6)
+    ops = torch.ops.tensor_cast
+    prepare_op, recurrence_op, composite_op = (
+        ops.glm5_next_chunk_kda_fwd_prepare.default,
+        ops.glm5_next_chunk_kda_recurrence.default,
+        ops.glm5_next_kda.default,
+    )
+    prepare_info = OpInvokeInfo(prepare_op, (*args, None), {}, prepare_op(*args, None))
+    recurrence_info = OpInvokeInfo(
+        recurrence_op, (*args, args[0].new_empty((0,))), {}, recurrence_op(*args, args[0].new_empty((0,)))
+    )
+    prepare = _estimate_glm5_next_kda(prepare_info, TEST_DEVICE)
+    recurrence = _estimate_glm5_next_kda(recurrence_info, TEST_DEVICE)
+    composite = _estimate_glm5_next_kda(OpInvokeInfo(composite_op, args, {}, composite_op(*args)), TEST_DEVICE)
+    assert list(prepare.statistics["kda_stages"]) == ["prepare"]
+    assert set(recurrence.statistics["kda_stages"]) == {"fwd_h", "finalize"}
+    assert prepare.statistics["kda_cube_launches"] == recurrence.statistics["kda_cube_launches"] == 1
+    assert prepare.statistics["kda_vector_wrapper_launches"] > 0
+    assert recurrence.statistics["kda_vector_wrapper_launches"] == 0
+    assert prepare_info.get_perf_properties().extra_static_cost_count == 6
+    assert recurrence_info.get_perf_properties().extra_static_cost_count == 0
+    assert composite.execution_time_s == pytest.approx(prepare.execution_time_s + recurrence.execution_time_s)
+    fresh_args, history_args = _chunk_kda_prefill_args(6), _chunk_kda_prefill_args(106)
+    fresh, history = (
+        OpInvokeInfo(composite_op, x, {}, composite_op(*x)).get_perf_properties() for x in (fresh_args, history_args)
+    )
+    assert history.memory_read_bytes - fresh.memory_read_bytes == 4 * 8 * 8 * 4 + 7680 - 6 * 4 * 8 * 8 * 4
+    assert history.memory_write_bytes == fresh.memory_write_bytes
+
+
+def test_chunk_kda_validation_unsafe_gate_and_fallback_paths():
+    """Layout copies, fallbacks and request/state mismatches."""
+    from copy import copy
+
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model import OpInvokeInfo
+    from tensor_cast.performance_model.builtin_model.glm5_next import _estimate_glm5_next_kda
+
+    args = _chunk_kda_prefill_args(seq_len=6)
+    op = torch.ops.tensor_cast.glm5_next_kda.default
+    contiguous = _estimate_glm5_next_kda(OpInvokeInfo(op, args, {}, op(*args)), TEST_DEVICE)
+    noncontig = list(args)
+    noncontig[0] = torch.empty((1, 6, 8, 4), device="meta", dtype=torch.bfloat16).transpose(-1, -2)
+    same = _estimate_glm5_next_kda(OpInvokeInfo(op, tuple(noncontig), {}, op(*noncontig)), TEST_DEVICE)
+    assert same.execution_time_s == pytest.approx(contiguous.execution_time_s)
+    assert same.statistics["kda_vector_wrapper_launches"] == contiguous.statistics["kda_vector_wrapper_launches"]
+    conv = list(args)
+    conv[5] = torch.empty((1, 6, 3, 8, 4), device="meta", dtype=torch.bfloat16).transpose(-1, -2)
+    copied = _estimate_glm5_next_kda(OpInvokeInfo(op, tuple(conv), {}, op(*conv)), TEST_DEVICE)
+    assert copied.execution_time_s > contiguous.execution_time_s
+    assert copied.statistics["kda_vector_wrapper_launches"] == contiguous.statistics["kda_vector_wrapper_launches"] + 1
+    q = args[0][:, :1]
+    decode_args = (
+        q,
+        q,
+        q,
+        q,
+        args[4][:, :1],
+        args[5][:, :1],
+        args[6],
+        args[7],
+        torch.empty((1, 1600), device="meta", dtype=torch.uint8),
+        torch.tensor([1]),
+        torch.tensor([100]),
+        [True],
+        -5.0,
+        0,
+    )
+    decode = _estimate_glm5_next_kda(OpInvokeInfo(op, decode_args, {}, op(*decode_args)), TEST_DEVICE)
+    assert "kda_stages" not in decode.statistics
+    no_bf16 = copy(TEST_DEVICE)
+    no_bf16.mma_ops = {dtype: peak for dtype, peak in TEST_DEVICE.mma_ops.items() if dtype != torch.bfloat16}
+    fallback = _estimate_glm5_next_kda(OpInvokeInfo(op, args, {}, op(*args)), no_bf16)
+    assert "kda_stages" not in fallback.statistics
+    short = (*args[:8], torch.empty((1, 1600), device="meta", dtype=torch.uint8), *args[9:])
+    with pytest.raises(ValueError, match="smaller than the recurrent slot capacity"):
+        _estimate_glm5_next_kda(OpInvokeInfo(op, short, {}, op(*short)), TEST_DEVICE)
+    mismatched = (*args[:10], torch.tensor([6, 6]), *args[11:])
+    with pytest.raises(ValueError, match="request lengths"):
+        OpInvokeInfo(op, mismatched, {}, op(*mismatched)).get_perf_properties()
+
+
+def test_kda_validation_shared_across_composite_and_chunk_stage_ops():
+    """State-pool and phase validation applies to composite and chunk-stage ops."""
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model import OpInvokeInfo
+    from tensor_cast.performance_model.builtin_model.glm5_next import _estimate_glm5_next_kda
+
+    q = torch.empty((1, 2, 4, 8), device="meta", dtype=torch.bfloat16)
+    common = (q, q, q, q, q.new_empty((1, 2, 4)), q.new_empty((1, 2, 3, 4, 8)), q.new_empty(4), q.new_empty(32))
+    ops = (
+        (torch.ops.tensor_cast.glm5_next_kda.default, ()),
+        (torch.ops.tensor_cast.glm5_next_chunk_kda_fwd_prepare.default, (None,)),
+        (torch.ops.tensor_cast.glm5_next_chunk_kda_recurrence.default, (q.new_empty((0,)),)),
+    )
+    for state_rows, phases in ((1, [True, True]), (2, [True])):
+        state = torch.empty((state_rows, 1600), device="meta", dtype=torch.uint8)
+        args = (*common, state, torch.tensor([1, 1]), torch.tensor([100, 100]), phases, -5.0, 0)
+        for op, tail in ops:
+            op_args = (*args, *tail)
+            info = OpInvokeInfo(op, op_args, {}, op(*op_args))
+            for check in (info.get_perf_properties, lambda: _estimate_glm5_next_kda(info, TEST_DEVICE)):
+                with pytest.raises(ValueError, match="KDA phases must match requests"):
+                    check()
+
+
+def test_chunk_kda_wrapper_beta_cast_only_for_non_fp32():
+    from tensor_cast.device import TEST_DEVICE
+    from tensor_cast.performance_model import OpInvokeInfo
+    from tensor_cast.performance_model.builtin_model.glm5_next import _estimate_glm5_next_kda
+
+    base = _chunk_kda_prefill_args(seq_len=6)
+    op = torch.ops.tensor_cast.glm5_next_kda.default
+    bf16 = _estimate_glm5_next_kda(OpInvokeInfo(op, base, {}, op(*base)), TEST_DEVICE)
+    fp32_args = list(base)
+    fp32_args[4] = torch.empty((1, 6, 4), device="meta", dtype=torch.float32)
+    fp32 = _estimate_glm5_next_kda(OpInvokeInfo(op, tuple(fp32_args), {}, op(*fp32_args)), TEST_DEVICE)
+    assert bf16.statistics["kda_vector_wrapper_launches"] == fp32.statistics["kda_vector_wrapper_launches"] + 1
+    bf16_wrapper = bf16.statistics["kda_stages"]["prepare"]["components"]["wrapper"]
+    fp32_wrapper = fp32.statistics["kda_stages"]["prepare"]["components"]["wrapper"]
+    assert bf16_wrapper["read_bytes"] - fp32_wrapper["read_bytes"] == base[4].numel() * 2
+    assert bf16_wrapper["write_bytes"] - fp32_wrapper["write_bytes"] == base[4].numel() * 4
 
 
 def test_glm5_next_quantization_scope_keeps_bf16_projections(tiny_glm5_next_path):
@@ -679,7 +997,8 @@ def test_glm5_next_model_compiled_semantic_coverage(tiny_glm5_next_path, tp, que
     result = runner.run_inference(generate_inputs_func=generate_inputs)
     event_names = {event["name"] for event in result.runtime_event_list}
     assert {
-        "tensor_cast.glm5_next_kda.default",
+        "tensor_cast.glm5_next_chunk_kda_fwd_prepare.default",
+        "tensor_cast.glm5_next_chunk_kda_recurrence.default",
         "tensor_cast.glm5_next_kpool_indexer.default",
         "tensor_cast.hc_pre_inv_rms.default",
         "tensor_cast.hc_pre_sinkhorn.default",

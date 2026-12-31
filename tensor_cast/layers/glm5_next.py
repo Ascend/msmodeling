@@ -270,22 +270,74 @@ def glm5_next_kda_forward(self, hidden_states, cache_params=None, attention_mask
         metadata.query_lens,
         metadata.seq_lens,
     )
-    output = torch.ops.tensor_cast.glm5_next_kda(
-        q,
-        k,
-        v,
-        forget,
-        beta,
-        conv_out,
-        self.forget_gate.A_log[rank * heads : (rank + 1) * heads],
-        self.forget_gate.dt_bias[start:end],
-        caches[self.layer_idx],
-        query_lens,
-        seq_lens,
-        metadata.is_decode_values,
-        self.forget_gate.safe_gate_lower_bound,
-        max(int(getattr(metadata, "num_spec", 0)), 0),
-    )
+    decode_flags = list(metadata.is_decode_values)
+    num_spec = max(int(getattr(metadata, "num_spec", 0)), 0)
+    lower_bound = self.forget_gate.safe_gate_lower_bound
+    a_log = self.forget_gate.A_log[rank * heads : (rank + 1) * heads]
+    dt_bias = self.forget_gate.dt_bias[start:end]
+    state = caches[self.layer_idx]
+    common = (a_log, dt_bias, state, lower_bound, num_spec)
+
+    def run_kda(parts):
+        q_p, k_p, v_p, forget_p, beta_p, conv_p, qlens_p, slens_p, phases_p = parts
+        args = (q_p, k_p, v_p, forget_p, beta_p, conv_p, *common[:3], qlens_p, slens_p, phases_p, *common[3:])
+        if any(phases_p):
+            return torch.ops.tensor_cast.glm5_next_kda(*args) if all(phases_p) else None
+        prepared = torch.ops.tensor_cast.glm5_next_chunk_kda_fwd_prepare(*args, None)
+        return torch.ops.tensor_cast.glm5_next_chunk_kda_recurrence(*args, prepared)
+
+    if all(decode_flags) or not any(decode_flags):
+        output = run_kda((q, k, v, forget, beta, conv_out, query_lens, seq_lens, decode_flags))
+    else:
+        # Mixed batch: route contiguous phase runs so prefill requests still
+        # use chunk-KDA while decode requests use the recurrent composite.
+        try:
+            lengths = query_lens.tolist()
+        except (RuntimeError, TypeError, NotImplementedError):
+            lengths = list(getattr(metadata, "query_lens_values", None) or [])
+        can_split = (
+            hidden_states.dim() == 3
+            and hidden_states.shape[0] == 1
+            and len(lengths) == len(decode_flags)
+            and sum(lengths) == hidden_states.shape[1]
+            and all(length > 0 for length in lengths)
+        )
+        if not can_split:
+            output = torch.ops.tensor_cast.glm5_next_kda(
+                q, k, v, forget, beta, conv_out, *common[:3], query_lens, seq_lens, decode_flags, *common[3:]
+            )
+        else:
+            outputs = []
+            token_start = req_start = 0
+            for req_end in range(1, len(decode_flags) + 1):
+                if req_end < len(decode_flags) and decode_flags[req_end] == decode_flags[req_start]:
+                    continue
+                token_end = token_start + sum(lengths[req_start:req_end])
+                run_output = run_kda(
+                    (
+                        q[:, token_start:token_end],
+                        k[:, token_start:token_end],
+                        v[:, token_start:token_end],
+                        forget[:, token_start:token_end],
+                        beta[:, token_start:token_end],
+                        conv_out[:, token_start:token_end],
+                        query_lens[req_start:req_end],
+                        seq_lens[req_start:req_end],
+                        decode_flags[req_start:req_end],
+                    )
+                )
+                if run_output is None:
+                    outputs = None
+                    break
+                outputs.append(run_output)
+                token_start, req_start = token_end, req_end
+            output = (
+                torch.ops.tensor_cast.glm5_next_kda(
+                    q, k, v, forget, beta, conv_out, *common[:3], query_lens, seq_lens, decode_flags, *common[3:]
+                )
+                if outputs is None
+                else torch.cat(outputs, dim=1)
+            )
     # The reference runs gated RMSNorm as its own kernel after the KDA rule.
     output = torch.ops.tensor_cast.linear_attn_gated_rmsnorm(
         output, gate, self.o_norm.weight, self.o_norm.variance_epsilon, "sigmoid"
