@@ -603,12 +603,13 @@ class TestThroughputOptimizer(TestCase):
             patch(
                 "tensor_cast.transformers.utils.AutoModelConfigLoader.load_config",
                 return_value=SimpleNamespace(num_hidden_layers=28),
-            ),
+            ) as load_config,
             self.assertRaises(SystemExit) as raised,
         ):
             throughput_optimizer_module.arg_parse()
 
         self.assertEqual(raised.exception.code, 2)
+        load_config.assert_called_once_with("test-model")
 
     def test_arg_parse_rejects_missing_input_length(self):
         from cli.inference import throughput_optimizer as throughput_optimizer_module

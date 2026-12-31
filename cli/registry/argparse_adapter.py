@@ -176,6 +176,8 @@ def parse_module_args(
     from cli.utils import require_model_id
 
     args = spec_cli.parse_args(parser, argv)
+    if spec.requires_model_id:
+        require_model_id(parser, args)
 
     # Cross-field validators. They run in declaration order over one shared
     # params dict, so a validator that adjusts a value is visible to the
@@ -190,8 +192,6 @@ def parse_module_args(
                 parser.error(msg)
         _apply_validator_adjustments(args, spec, params)
 
-    if spec.requires_model_id:
-        require_model_id(parser, args)
     return args
 
 
