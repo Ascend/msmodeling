@@ -88,9 +88,12 @@ models = [dict(
     model="single-model",  # 服务对外模型名
     stream=True, host_ip="127.0.0.1", host_port=8900,
     url="", max_out_len=256, batch_size=4, request_rate=0,
+    generation_kwargs=dict(ignore_eos=True),
     trust_remote_code=False,
 )]
 ```
+
+示例通过 `generation_kwargs=dict(ignore_eos=True)` 指定 `ignore_eos`：该字段由用户在 models 配置中自行决定，OptiX 不会自动改写；`generation_kwargs` 只保留 `ignore_eos`，`temperature`/`top_p`/`top_k` 等采样参数默认不设置（走模型 `generation_config.json` 默认值），仅当用户明确要求时才写入。
 
 示例使用 AISBench 自带的 `gsm8k_gen_0_shot_cot_str_perf` 数据集配置；按[数据集配置](https://github.com/AISBench/benchmark)准备可用数据。检查两个短名能找到：
 

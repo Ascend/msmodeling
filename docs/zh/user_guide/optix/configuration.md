@@ -88,6 +88,8 @@ benchmark_run_count = 2
 |`mode`| 运行模式。可根据[运行模式说明](https://github.com/AISBench/benchmark/blob/master/docs/source_zh_cn/base_tutorials/all_params/mode.md)进行配置。     |
 |`others`| 拼接其他参数，如 `--num_prompts 1000` 等，参数间使用空格分隔。默认为空。                                                                         |
 
+`models` 指向的 AISBench 模型配置中，`ignore_eos` 由用户在 `generation_kwargs` 中自行指定（如 `generation_kwargs=dict(ignore_eos=True)`），OptiX 不会自动改写；`generation_kwargs` 只保留 `ignore_eos`，`temperature`/`top_p`/`top_k` 等采样参数默认不设置（走模型 `generation_config.json` 默认值），仅当用户明确要求时才写入。
+
 </details>
 
 <details>

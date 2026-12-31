@@ -62,7 +62,7 @@ optix 拼出的固定 argv 形态：
 | `--dataset-name` | 数据集（`random`/`sharegpt`/`sonnet`/`hf`/`custom`/…） | `random` |
 | `--burstiness` | 到达突发度：1.0=Poisson，<1 更突发，>1 更均匀；仅 `--request-rate` 非 `inf` 时生效 | 1.0 |
 | `--served-model-name` | API 侧模型名，缺省同 `--model` | 同 `--model` |
-| `--ignore-eos` | 请求带 ignore_eos，输出长度贴近 `--random-output-len`（否则 EOS 会提前截断输出，拉偏 TPOT/吞吐） | False |
+| `--ignore-eos` | 请求带 ignore_eos，输出长度贴近 `--random-output-len`（否则 EOS 会提前截断输出，拉偏 TPOT/吞吐）；由用户经 `[vllm_benchmark.command].others` 显式传入，OptiX 不自动添加 | False |
 | `--result-dir` + `--save-result` | 结果 JSON 落盘目录；optix 固定携带两者，指标从该 JSON 解析（映射见 `optix-reference.md` 性能指标映射一节） | 当前目录 / 不保存 |
 | `--backend` | 客户端请求函数/后端类型（`vllm`/`openai`/`openai-chat`/`vllm-pooling`/`vllm-rerank`…，取值随 vLLM 版本而变）；仅 `[vllm_benchmark.command].backend` 非空时追加 | 空（不传，由 vllm bench serve 自取默认） |
 | `--endpoint` | 请求打到的 API 路径（如 `/v1/chat/completions`）；仅 `[vllm_benchmark.command].endpoint` 非空时追加 | 空（不传，随 backend 默认） |
@@ -102,6 +102,8 @@ optix 拼出的固定 argv 形态：
 #     采样参数时 vLLM 走模型 generation_config.json 默认值；temperature 直接影响
 #     draft 接受率（投机解码场景）与输出分布，随意指定会让吞吐/TPOT 口径失真、
 #     跨 run 不可比。仅当用户明确要求特定采样参数时才写入，并在交付报告中注明。
+#     ignore_eos 由用户在 models 配置的 generation_kwargs 中显式指定（如
+#     generation_kwargs=dict(ignore_eos=True)），OptiX 不改写该字段。
 # 2) 预检（必须能解析出 --models 与 --datasets 两行）
 ais_bench --models <短名> --datasets <短名> --search
 # 3) 写入 config.toml（datasets/num-prompts 自动并入 others）

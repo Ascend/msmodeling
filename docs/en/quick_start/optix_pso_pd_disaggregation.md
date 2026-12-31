@@ -237,8 +237,11 @@ Open the new files and modify the following fields in the model configuration in
 | max_out_len | **Change it to 1**. | Set the output length according to the target of this benchmark. | Keep it consistent with the D configuration. |
 | batch_size | 24 | 24 | 24 |
 | request_rate | 0 | 0 | 0 |
+| generation_kwargs | `dict(ignore_eos=True)` | `dict(ignore_eos=True)` | `dict(ignore_eos=True)` |
 
 Write `batch_size` and `request_rate` as direct assignments such as `batch_size=24,` and `request_rate=0,`, and keep the trailing comma. OptiX updates them according to the `CONCURRENCY` and `REQUESTRATE` of the current candidate. If `url` in the file is not empty, update it to the corresponding endpoint as well. For the other fields, use the values in the copied files. For details, see the [official AISBench model configuration example](https://github.com/AISBench/benchmark/blob/master/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py).
+
+`generation_kwargs=dict(ignore_eos=True)` specifies `ignore_eos` (keep it consistent across P, D, and the Proxy). This field is specified by the user in the models configuration, and OptiX does not rewrite it. `generation_kwargs` keeps only `ignore_eos`; sampling parameters such as `temperature`/`top_p`/`top_k` are left unset by default (the model `generation_config.json` defaults apply) and are written only when the user explicitly requests them.
 
 **The two benchmark rounds of D must use identical input requests.** Keep the dataset, the order, and the number of requests consistent. If random sampling is used, fix the request set first. The `--seed` of the service cannot replace this step. D and the Proxy use the same output length and sampling parameters, which you set according to the target of the current benchmark.
 

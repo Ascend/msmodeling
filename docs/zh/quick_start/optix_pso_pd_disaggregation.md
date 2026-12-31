@@ -60,12 +60,15 @@ models = [
         max_out_len=1,
         batch_size=24,
         request_rate=0,
+        generation_kwargs=dict(ignore_eos=True),
         trust_remote_code=False,
     )
 ]
 ```
 
 `optix_dsv4_decode.py` 使用相同内容，将 `abbr` 改为 `optix-dsv4-decode`，并将 `max_out_len` 改为 `256` 或实际输出长度。两份文件的 `path`、`model` 与第 3 节配置保持一致。完整服务测评复用 D 配置，工具会绑定实际 Proxy 地址。
+
+示例通过 `generation_kwargs=dict(ignore_eos=True)` 指定 `ignore_eos`（P/D 两侧保持一致）：该字段由用户在 models 配置中自行决定，OptiX 不会自动改写；`generation_kwargs` 只保留 `ignore_eos`，`temperature`/`top_p`/`top_k` 等采样参数默认不设置（走模型 `generation_config.json` 默认值），仅当用户明确要求时才写入。
 
 确认 GSM8K 数据集配置指向测评环境中可用的数据，可参考 [AISBench 的 GSM8K 配置](https://github.com/AISBench/benchmark/blob/master/ais_bench/benchmark/configs/datasets/gsm8k/gsm8k_gen_0_shot_cot_str_perf.py)。D 的预热与测评应使用相同输入和顺序。
 

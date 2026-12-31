@@ -81,6 +81,8 @@ When you use the ais_bench benchmark tool, modify the `[ais_bench.command]` para
 | mode | Run mode. You can configure it according to [Run Mode Description](https://github.com/AISBench/benchmark/blob/master/docs/source_zh_cn/base_tutorials/all_params/mode.md). |
 | others | Concatenates other parameters, such as `--num_prompts 1000`. Use spaces to separate parameters. The default is empty. |
 
+In the AISBench model configuration referenced by `models`, `ignore_eos` is specified by the user in `generation_kwargs` (for example, `generation_kwargs=dict(ignore_eos=True)`), and OptiX does not rewrite it. `generation_kwargs` keeps only `ignore_eos`; sampling parameters such as `temperature`/`top_p`/`top_k` are left unset by default (the model `generation_config.json` defaults apply) and are written only when the user explicitly requests them.
+
 </details>
 
 <details>
