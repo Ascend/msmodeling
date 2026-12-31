@@ -309,8 +309,14 @@ class SinkSplitPass(TensorCastGraphModulePass):
             {0},
             {0, 1},
         )
-        add_config(torch.ops.tensor_cast.dynamic_quantize_mxfp4.default, {0}, {0})
-        add_config(torch.ops.tensor_cast.dynamic_quantize_mxfp8.default, {0}, {0})
+
+        def mx_quant_extra_check(split_node, source_op_group, split_args, uniform_args, template_kwargs):
+            # Split payload and scales together along tokens to preserve MX block boundaries.
+            dim = split_node.args[2] if len(split_node.args) > 2 else 0
+            return _normalized_dim(dim, split_node.args[0]) == 0
+
+        add_config(torch.ops.tensor_cast.dynamic_quantize_mxfp4.default, {0}, {0, 1}, None, None, mx_quant_extra_check)
+        add_config(torch.ops.tensor_cast.dynamic_quantize_mxfp8.default, {0}, {0, 1}, None, None, mx_quant_extra_check)
 
         def hif8_quant_extra_check(split_node, source_op_group, split_args, uniform_args, template_kwargs):
             source = source_op_group[0]

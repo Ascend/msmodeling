@@ -629,7 +629,7 @@ def configure_deployment_precision(model):
         if not all(attr in module._modules for attr in ("q_conv1d", "f_a_proj", "f_b_proj")):
             continue
         for attr in ("q_proj", "k_proj", "v_proj"):
-            if use_mxfp:
+            if use_mxfp or getattr(module, "tensor_cast_qkv_iproj_group", None) is not None:
                 _apply_requested_precision(module, attr, non_expert)
             else:
                 _replace_quant(module, attr, getattr(module, attr))
@@ -641,6 +641,33 @@ def configure_deployment_precision(model):
             _restore_bf16_linear(module, attr)
         module.o_norm.to(dtype=torch.bfloat16)
     model._k31_precision_configured = True
+    parallel = getattr(model_config, "parallel_config", None)
+    if parallel is None:
+        return
+    if parallel.qkv_iproj_tp_size > 1 or parallel.shared_expert_tp_size > 1:
+        from ...layers.kda_projection_tp import FusedKimiQKVProjection
+
+        for name, module in list(root.named_modules()):
+            if ".draft." in f".{name}.":
+                continue
+            if getattr(module, "tensor_cast_qkv_iproj_group", None) is not None:
+                object.__setattr__(
+                    module,
+                    "tensor_cast_fused_qkv_projection",
+                    FusedKimiQKVProjection.from_projections((module.q_proj, module.k_proj, module.v_proj)),
+                )
+
+    if parallel.tensor_parallel_size == 1 and parallel.mlp_tensor_parallel_size > 1:
+        from ...layers.kimi_k31_local_tp import LocalTokenParallelMLP
+
+        for name, module in list(root.named_modules()):
+            if not name.endswith("mlp") or ".draft." in f".{name}.":
+                continue
+            projections = [getattr(module, attr, None) for attr in ("gate_proj", "up_proj", "down_proj")]
+            if not all(isinstance(linear, ParallelLinearBase) for linear in projections):
+                continue
+            owner_name, _, attr = name.rpartition(".")
+            setattr(root.get_submodule(owner_name), attr, LocalTokenParallelMLP(module, projections[-1].tp_group))
 
 
 def _load_kimi_config_source(source):

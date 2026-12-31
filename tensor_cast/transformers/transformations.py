@@ -48,9 +48,10 @@ from ..layers.glm5 import (
     resolve_glm5_indexer_source_layer,
 )
 from ..layers.internal import CopyLayerWrapper, RegionMarkerWrapper
-from ..layers.kda_projection_tp import FusedKimiQKVProjection
+from ..layers.kda_projection_tp import FusedKimiQKVProjection, PaddedKimiBetaProjection
 from ..layers.mla import MultiheadLatentAttentionBase, tp_plan_module_path, tp_plan_nested_module_path
 from ..layers.moe_layer import is_3d_tensor_experts, MoELayer, ParallelMoELayer
+from ..layers.parallel_linear import RowParallelLinear
 from ..layers.quant_linear import QuantLinearBase
 from ..layers.rotary_embedding import CachingRotaryEmb
 from ..model_config import LinearQuantConfig, QuantConfig, config_has_draft_spec
@@ -1394,7 +1395,24 @@ def shard_model_by_tp(
                         "global_tp_group": tp_group,
                         "head_num": draft_hf.num_attention_heads,
                     }
-                    mlp_params = {"tp_group": mlp_tp_group, "global_tp_group": tp_group}
+                    from tensor_cast.layers.dspark import DsparkWrapper
+
+                    kimi_gqa_local_tp = (
+                        self.hf_config.model_type == "kimi_k31"
+                        and isinstance(self._inner, DsparkWrapper)
+                        and tp_group.world_size == 1
+                    )
+                    exchange_owner_logits = kimi_gqa_local_tp and not pcp_enabled and lmhead_tp_group.world_size > 1
+                    if exchange_owner_logits:
+                        lmhead_params = {**params, "exchange_owner_logits": True}
+                        tp_plan["lm_head"] = (COLWISE_LINEAR, lmhead_params)
+                        tp_plan["language_model.lm_head"] = (COLWISE_LINEAR, lmhead_params)
+                    if kimi_gqa_local_tp and o_proj_tp_group.world_size > 1:
+                        o_params["exchange_owner_tokens"] = True
+                    mlp_params = {
+                        "tp_group": tp_group if kimi_gqa_local_tp else mlp_tp_group,
+                        "global_tp_group": tp_group,
+                    }
                     draft = self._inner.draft
                     if callable(getattr(draft, "build_tp_plan", None)):
                         tp_plan.update(draft.build_tp_plan(self.parallel_group_manager))
@@ -1412,9 +1430,8 @@ def shard_model_by_tp(
                                 f"{draft_prefix}.mlp.down_proj": (ROWWISE_LINEAR, mlp_params),
                             }
                         )
-                    # DSpark: markov_bias must use the same ColumnParallel policy as lm_head
-                    # (same tp_group / gather_output). Do not give it a divergent vocab layout.
-                    if getattr(getattr(self._inner, "draft", None), "markov_head", None) is not None:
+                    # Owner-token logits require a replicated Markov projection.
+                    if not exchange_owner_logits and getattr(draft, "markov_head", None) is not None:
                         tp_plan.update(
                             {
                                 "draft.markov_head.markov_bias": (COLWISE_LINEAR, params),
@@ -1631,6 +1648,27 @@ def shard_model_by_tp(
             if fused_projection is None:
                 raise ValueError("Kimi QKV local TP requires compatible Q, K and V projection quantization")
             object.__setattr__(module, "tensor_cast_fused_qkv_projection", fused_projection)
+            if model.hf_config.model_type == "kimi_k31":
+                object.__setattr__(
+                    module, "tensor_cast_padded_beta_projection", PaddedKimiBetaProjection(module.b_proj)
+                )
+
+    if model.hf_config.model_type == "kimi_k31":
+        local_o_group = group_manager.o_proj_tp_group
+        use_local_o = parallel_config.tensor_parallel_size == 1 and local_o_group.world_size > 1
+        if use_local_o or gate_size > 1:
+            for name, module in model._inner.named_modules():
+                if ".draft." in f".{name}." or "vision" in name:
+                    continue
+                if (
+                    use_local_o
+                    and isinstance(module, RowParallelLinear)
+                    and name.endswith(".o_proj")
+                    and module.tp_group is local_o_group
+                ):
+                    module.kimi_k31_local_output = True
+                if gate_size > 1 and getattr(module, "use_output_gate", False):
+                    module.tensor_cast_k31_fused_gate = True
 
     _shard_model_visual_by_tp_helper(model)
     attach_patch_report(model, report)
@@ -1705,6 +1743,7 @@ def _draft_head_layout(head):
         tuple(getattr(getattr(head, "global_tp_group", None), "rank_group", ())),
         getattr(head, "gather_output", None),
         getattr(head, "gather_slice_data", None),
+        getattr(head, "exchange_owner_logits", False),
     )
 
 
@@ -1753,7 +1792,6 @@ def _resync_dflash_shared_vocab(model: "ModelWrapperBase") -> None:
     if embed is not None and lm_head is not None:
         _configure_independent_draft_head(wrapper.draft, lm_head)
         wrapper.draft.embed_tokens = embed
-    # After rebind (or if rebind skipped), force Markov vocab TP == lm_head TP.
     _unify_dspark_markov_tp_with_lm_head(model)
 
 
@@ -1775,6 +1813,8 @@ def _unify_dspark_markov_tp_with_lm_head(model: "ModelWrapperBase") -> None:
         return
 
     lm_head = draft.lm_head
+    if getattr(lm_head, "exchange_owner_logits", False):
+        return
     markov_bias = markov.markov_bias
 
     if isinstance(lm_head, ColumnParallelLinear):

@@ -91,6 +91,13 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
             # --- Perform Fusion ---
             fused_target = self._op_map.get(matmul_node.target)
             post_quant_match = self._get_post_swiglu_mx_quant(node, matmul_node)
+            is_situ = node.target == torch.ops.tensor_cast.situ.default
+            if is_situ and (
+                post_quant_match is None
+                or matmul_node.target != torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp.default
+                or len(matmul_node.users) != 1
+            ):
+                continue
             if post_quant_match is None and fused_target is None:
                 continue
 
@@ -102,6 +109,10 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
                 post_quant_node, group_size = post_quant_match
                 _, fused_target = self._post_quant_ops[matmul_node.target]
                 new_args = (*new_args, group_size)
+                if is_situ:
+                    fused_target = torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_situ_quant.default
+                    linear_beta = node.args[3] if len(node.args) == 4 else node.kwargs.get("linear_beta")
+                    new_args = (*new_args, node.args[2], linear_beta)
 
             new_kwargs = dict(matmul_node.kwargs)
             if node.target == torch.ops.tensor_cast.clamped_swiglu.default:
@@ -148,7 +159,7 @@ class GroupedMatmulSwigluPass(TensorCastGraphModulePass):
             return len(node.args) == 2
         if node.target == torch.ops.tensor_cast.clamped_swiglu.default:
             return len(node.args) in (2, 3)
-        return False
+        return node.target == torch.ops.tensor_cast.situ.default and len(node.args) in (3, 4)
 
     def _is_valid_getitem_pair(self, gate_node: fx.Node, up_node: fx.Node) -> bool:
         """Check if nodes are two getitem operations with indices 0 and 1."""

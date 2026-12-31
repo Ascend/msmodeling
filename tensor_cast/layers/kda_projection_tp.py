@@ -55,6 +55,9 @@ class FusedKimiQKVProjection:
                 return None
         return cls(projections)
 
+    def project_shards(self, hidden_states):
+        return self(hidden_states).split(tuple(layer.out_features for layer in self.layers), dim=-1)
+
     def __call__(self, hidden_states):
         layers = self.layers
         if isinstance(layers[0], torch.nn.Linear):
@@ -105,6 +108,48 @@ def _concat_quant_parameter(values, layers):
     return torch.cat(values, dim=0)
 
 
+class PaddedKimiBetaProjection:
+    """Pad registered BF16 beta weights to 16-head alignment, then return only valid heads."""
+
+    def __init__(self, projection):
+        self.layer = getattr(projection, "_inner", projection)
+        if not isinstance(self.layer, torch.nn.Linear):
+            raise ValueError("Kimi K3.1 local beta projection requires a BF16 linear")
+        self.valid_width = self.layer.weight.shape[0]
+        padding = (-self.valid_width) % 16
+        if padding:
+            self.layer.weight = torch.nn.Parameter(
+                functional.pad(self.layer.weight, (0, 0, 0, padding)), requires_grad=self.layer.weight.requires_grad
+            )
+            if self.layer.bias is not None:
+                self.layer.bias = torch.nn.Parameter(
+                    functional.pad(self.layer.bias, (0, padding)), requires_grad=self.layer.bias.requires_grad
+                )
+            self.layer.out_features = self.valid_width + padding
+
+    def __call__(self, inputs):
+        return torch.ops.tensor_cast.kimi_k31_beta_projection(inputs, self.layer.weight, self.layer.bias)[
+            ..., : self.valid_width
+        ]
+
+
+def restore_owner_projections(hidden_states, group, *projected):
+    """Exchange already computed feature shards, preserving owner token order."""
+    if group is None or group.world_size == 1:
+        return projected
+    token_shape = hidden_states.shape[:-1]
+    widths = tuple(shard.shape[-1] for shard in projected)
+    packed = torch.cat(projected, dim=-1) if len(projected) > 1 else projected[0]
+    tokens = hidden_states.numel() // hidden_states.shape[-1]
+    splits = [tokens] * group.world_size
+    received = group.all_to_all(packed, splits, splits)
+    received = received.reshape(group.world_size, tokens, sum(widths))
+    return tuple(
+        shard.transpose(0, 1).reshape(*token_shape, width * group.world_size)
+        for shard, width in zip(received.split(widths, dim=-1), widths)
+    )
+
+
 def project_owner_inputs(hidden_states, group, *projections, gathered_input=None):
     """Restore full projected features for each rank's original tokens.
 
@@ -114,18 +159,8 @@ def project_owner_inputs(hidden_states, group, *projections, gathered_input=None
     if group is None or group.world_size == 1:
         return tuple(projection(hidden_states) for projection in projections)
 
-    token_shape = hidden_states.shape[:-1]
     local_input = hidden_states.flatten(0, -2)
     if gathered_input is None:
         gathered_input = group.all_gather(local_input, dim=0)
     projected = tuple(projection(gathered_input) for projection in projections)
-    widths = tuple(shard.shape[-1] for shard in projected)
-    packed = torch.cat(projected, dim=-1) if len(projected) > 1 else projected[0]
-    tokens = local_input.shape[0]
-    splits = [tokens] * group.world_size
-    received = group.all_to_all(packed, splits, splits)
-    received = received.reshape(group.world_size, tokens, sum(widths))
-    return tuple(
-        shard.transpose(0, 1).reshape(*token_shape, width * group.world_size)
-        for shard, width in zip(received.split(widths, dim=-1), widths)
-    )
+    return restore_owner_projections(hidden_states, group, *projected)

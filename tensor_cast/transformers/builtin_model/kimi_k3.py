@@ -43,7 +43,7 @@ from torch.nn import functional as F
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from ... import config
 from ...layers.moe_layer import ParallelMoELayer
-from ...layers.kda_projection_tp import project_owner_inputs
+from ...layers.kda_projection_tp import project_owner_inputs, restore_owner_projections
 from ...layers.parallel_linear import RowParallelLinear, ParallelLinearBase
 from ...layers.utils import ModelWrapperBase
 
@@ -3030,6 +3030,11 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                 core_batch_size, core_seq_len = batch_size, seq_len
 
             # --- 1. Q/K/V projections (→ aten.mm) ---
+            padded_beta = getattr(self, "tensor_cast_padded_beta_projection", None)
+            early_delta = None
+            early_gate = None
+            if padded_beta is not None:
+                early_delta = self.f_b_proj(self.f_a_proj(hidden_states))
             gathered_input = None
             if qkv_group is not None and gproj_group is not None and qkv_group.rank_group == gproj_group.rank_group:
                 gathered_input = qkv_group.all_gather(hidden_states.flatten(0, -2), dim=0)
@@ -3038,15 +3043,19 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
                 k_proj_states = self.k_proj(hidden_states)
                 v_proj_states = self.v_proj(hidden_states)
             elif fused_qkv_projection is not None:
-                qkv_states, beta = project_owner_inputs(
-                    hidden_states,
-                    qkv_group,
-                    fused_qkv_projection,
-                    self.b_proj,
-                    gathered_input=gathered_input,
-                )
-                q_proj_states, k_proj_states, v_proj_states = qkv_states.split(
-                    (self.q_proj.out_features, self.k_proj.out_features, self.v_proj.out_features), dim=-1
+                if gathered_input is None:
+                    gathered_input = qkv_group.all_gather(hidden_states.flatten(0, -2), dim=0)
+                beta_shard = padded_beta(gathered_input) if padded_beta is not None else None
+                qkv_shards = fused_qkv_projection.project_shards(gathered_input)
+                if beta_shard is None:
+                    beta_shard = self.b_proj(gathered_input)
+                if padded_beta is not None and self.use_full_rank_gate and gproj_group is not None:
+                    gate_input = gathered_input
+                    if qkv_group.rank_group != gproj_group.rank_group:
+                        gate_input = gproj_group.all_gather(hidden_states.flatten(0, -2), dim=0)
+                    early_gate = self.g_proj(gate_input)
+                q_proj_states, k_proj_states, v_proj_states, beta = restore_owner_projections(
+                    hidden_states, qkv_group, *qkv_shards, beta_shard
                 )
             else:
                 q_proj_states, k_proj_states, v_proj_states, beta = project_owner_inputs(
@@ -3107,7 +3116,9 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # is TP-local (12 heads × 128 = 1536 at TP=8). The -1 auto-infers
             # the local head count from the sharded output size, matching
             # query's local_num_v_heads. Profiling alignment: NPU runs 128→1536.
-            if hasattr(self, "f_proj"):
+            if early_delta is not None:
+                g_delta = early_delta
+            elif hasattr(self, "f_proj"):
                 g_delta = self.f_proj(hidden_states)
             else:
                 g_delta = self.f_a_proj(hidden_states)
@@ -3161,14 +3172,35 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             # so output is TP-local (12 heads × 128 = 1536 at TP=8). The -1
             # auto-infers the local head count, matching query's heads.
             if self.use_full_rank_gate:
-                (g_out,) = project_owner_inputs(hidden_states, gproj_group, self.g_proj, gathered_input=gathered_input)
+                if early_gate is not None:
+                    (g_out,) = restore_owner_projections(hidden_states, gproj_group, early_gate)
+                else:
+                    (g_out,) = project_owner_inputs(
+                        hidden_states, gproj_group, self.g_proj, gathered_input=gathered_input
+                    )
             else:
                 g_out = self.g_b_proj(self.g_a_proj(hidden_states))
             g_out = g_out.reshape(core_batch_size, core_seq_len, -1, head_v_dim)
 
             norm_weight = getattr(self.o_norm, "weight", None)
             norm_eps = getattr(self.o_norm, "eps", 1e-6)
-            core_attn_out = torch.ops.tensor_cast.linear_attn_gated_rmsnorm(core_attn_out, g_out, norm_weight, norm_eps)
+            if padded_beta is not None:
+                from ...layers.kimi_k31_local_tp import local_output_projection
+
+                local_o = getattr(self.o_proj, "kimi_k31_local_output", False)
+                size = self.o_proj.tp_size if local_o else 1
+                packed = torch.ops.tensor_cast.kimi_k31_gated_rmsnorm_transpose(
+                    core_attn_out, g_out, norm_weight, norm_eps, size
+                )
+                if local_o:
+                    return local_output_projection(packed, self.o_proj, head_packed=True).reshape(
+                        batch_size, seq_len, -1
+                    )
+                core_attn_out = packed.reshape_as(core_attn_out)
+            else:
+                core_attn_out = torch.ops.tensor_cast.linear_attn_gated_rmsnorm(
+                    core_attn_out, g_out, norm_weight, norm_eps, activation="sigmoid"
+                )
 
             # --- 7. Output projection (→ aten.mm) ---
             core_attn_out = core_attn_out.reshape(core_batch_size * core_seq_len, -1)
@@ -3424,6 +3456,8 @@ def _patch_model_classes_for_kimi_k3(config, model_id) -> bool:
             gproj_group = getattr(self._inner, "tensor_cast_gproj_group", None)
             if gproj_group is not None:
                 (gate,) = project_owner_inputs(hidden_states, gproj_group, g_proj)
+                if getattr(self._inner, "tensor_cast_k31_fused_gate", False):
+                    return torch.ops.tensor_cast.kimi_k31_post_sfa_gate(attn_output, gate)
                 local_gate = torch.sigmoid(gate)
             elif getattr(g_proj, "tp_size", 1) > 1:
                 local_gate = torch.sigmoid(g_proj(hidden_states))

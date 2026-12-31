@@ -93,6 +93,8 @@ _GEMM_TARGETS = _targets(
     ("tensor_cast", "grouped_matmul_quant_swiglu"),
     ("tensor_cast", "grouped_matmul_mxfp8"),
     ("tensor_cast", "grouped_matmul_mxfp8_swiglu_quant"),
+    ("tensor_cast", "grouped_matmul_w4a8_mxfp"),
+    ("tensor_cast", "grouped_matmul_w4a8_mxfp_situ_quant"),
 )
 
 _ACTIVATION_TARGETS = _targets(

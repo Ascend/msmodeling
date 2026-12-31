@@ -44,6 +44,7 @@ from .cost_utils import (
 )
 from .op_estimator_registry import register_op_estimator
 from .op_invoke_info import OpInvokeInfo, get_named_args
+from . import kimi_k31_local_tp  # noqa: F401
 from .utils import bytes_of_elements, bytes_of_tensor, is_noop_self_copy_op, is_view_op
 
 
@@ -3063,6 +3064,24 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
 # ---------------------------------------------------------------------------
 
 _SITU_OPS_PER_ELEM = 18  # tanh×2 + sigmoid + mul×3 (conservative, design doc §5.1)
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.grouped_matmul_w4a8_mxfp_situ_quant.default)
+def _grouped_situ_mx_quant_properties(info):
+    x, w, ws, xs, bias = info.args[:5]
+    group_size = info.args[6]
+    properties = info.get_memory_access_properties()
+    elements = 0
+    blocks = 0
+    for xi, wi, wsi, xsi, bi in zip(x, w, ws, xs, bias):
+        part = _mx_linear_properties_helper(info, xi, wi, xsi, wsi, bi)
+        properties.combine(part, compute_only=True)
+        width = wi.shape[-1] // 2
+        elements += xi.shape[0] * width
+        blocks += xi.shape[0] * math.ceil(width / group_size)
+    accumulate_compute_ops(properties, torch.float32, gp_ops=elements * _SITU_OPS_PER_ELEM)
+    accumulate_compute_ops(properties, info.args[5] or torch.bfloat16, gp_ops=2 * elements + blocks)
+    return properties
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.situ.default)

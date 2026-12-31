@@ -1932,3 +1932,18 @@ class TestDsparkAdaptiveCli(TestCase):
                     dspark_adaptive_verification({**valid, param: length}, set()),
                     "Adaptive verification currently requires scalar text lengths",
                 )
+
+
+def test_optimizer_parses_local_projection_tp(monkeypatch):
+    from cli.inference.throughput_optimizer import arg_parse
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        (
+            "throughput_optimizer Qwen/Qwen3-32B --input-length=64 --output-length=1 "
+            "--o-proj-tp-size=2 --mlp-tp-size=4 --lmhead-tp-size=8"
+        ).split(),
+    )
+    args = arg_parse()
+    assert (args.o_proj_tp_size, args.mlp_tp_size, args.lmhead_tp_size) == (2, 4, 8)

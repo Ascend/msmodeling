@@ -25,7 +25,14 @@ from dataclasses import replace
 from cli.registry import shared as S
 from cli.registry import validators as V
 from cli.registry.datatypes import ModuleSpec, Param, ValidatorRef
-from cli.registry.modules.text_generate import EXPORT_OP_EFFICIENCY, OP_EFFICIENCY_MATCH, OP_EFFICIENCY_PROFILE
+from cli.registry.modules.text_generate import (
+    EXPORT_OP_EFFICIENCY,
+    LMHEAD_TP_SIZE,
+    MLP_TP_SIZE,
+    O_PROJ_TP_SIZE,
+    OP_EFFICIENCY_MATCH,
+    OP_EFFICIENCY_PROFILE,
+)
 from serving_cast.service.utils import check_positive_integer_and_string
 
 # ── throughput_optimizer-specific parameters ─────────────────────────
@@ -708,6 +715,9 @@ SPEC = ModuleSpec(
         S.SHARED_EXPERT_TP_SIZE.override(group="Model & Quantization Options"),
         S.QKV_IPROJ_TP_SIZE.override(group="Model & Quantization Options"),
         S.GPROJ_TP_SIZE.override(group="Model & Quantization Options"),
+        O_PROJ_TP_SIZE.override(group="Model & Quantization Options", min=1),
+        MLP_TP_SIZE.override(group="Model & Quantization Options", min=1),
+        LMHEAD_TP_SIZE.override(group="Model & Quantization Options", min=1),
         S.MOE_ALLGATHER_TOKEN_THRESHOLD,
         S.COMPILATION_CONFIG,
         WORD_EMBEDDING_TP,

@@ -114,6 +114,7 @@ class RowParallelLinear(ParallelLinearBase):
         reduce_output: bool = True,
         gather_slice_data: Optional[bool] = None,
         disable_tp: bool = False,
+        exchange_owner_tokens: bool = False,
         *,
         pcp_shard_rank: Optional[int] = None,
         pcp_input_group: Optional[ParallelGroup] = None,
@@ -145,6 +146,7 @@ class RowParallelLinear(ParallelLinearBase):
         self.gather_slice_data = auto_gather_slice_data if gather_slice_data is None else gather_slice_data
         self.slice_input_by_last_dim = slice_input_by_last_dim
         self.reduce_output = reduce_output
+        self.exchange_owner_tokens = exchange_owner_tokens
 
     def extra_repr(self) -> str:
         return (
@@ -218,6 +220,16 @@ class RowParallelLinear(ParallelLinearBase):
         self._inner.in_features = self.in_features_per_partition
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.exchange_owner_tokens:
+            from .kimi_k31_local_tp import exchange_owner_output_shards
+
+            exchanged = exchange_owner_output_shards(x, self.tp_group)
+            projected = self._inner(exchanged)
+            return self.tp_group.reduce_scatter(projected, dim=0).reshape(*x.shape[:-1], self.out_features)
+        if getattr(self, "kimi_k31_local_output", False):
+            from .kimi_k31_local_tp import local_output_projection
+
+            return local_output_projection(x, self).reshape(*x.shape[:-1], self.out_features)
         if self.gather_slice_data and x.shape[-1] != self.in_features:
             x = self.global_tp_group.all_gather(x)
             x = x[..., : self.in_features]
@@ -414,6 +426,7 @@ class ColumnParallelLinear(ParallelLinearBase):
         dim: int = 0,
         gather_slice_data: Optional[bool] = None,
         disable_tp: bool = False,
+        exchange_owner_logits: bool = False,
         section_heads: Optional[tuple[int, ...]] = None,
         section_widths: Optional[tuple[int, ...]] = None,
     ):
@@ -470,6 +483,7 @@ class ColumnParallelLinear(ParallelLinearBase):
         auto_gather_slice_data = self.tp_size > 1 and self.global_tp_group.world_size != self.tp_size
         self.gather_slice_data = auto_gather_slice_data if gather_slice_data is None else gather_slice_data
         self.gather_output = gather_output
+        self.exchange_owner_logits = exchange_owner_logits
 
     def extra_repr(self) -> str:
         return (
@@ -564,6 +578,18 @@ class ColumnParallelLinear(ParallelLinearBase):
         self._inner.out_features = self.out_features_per_partition
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.exchange_owner_logits:
+            local = x.reshape(-1, x.shape[-1])
+            local_rows = local.shape[0]
+            logits = self._inner(self.tp_group.all_gather(local, dim=0))
+            splits = [local_rows] * self.tp_size
+            exchanged = self.tp_group.all_to_all(logits, splits, splits)
+            full_vocab = exchanged.reshape(self.tp_size, local_rows, self.out_features_per_partition)
+            full_vocab = full_vocab.transpose(0, 1).reshape(
+                *x.shape[:-1], self.tp_size * self.out_features_per_partition
+            )
+            return full_vocab[..., : self.out_features]
+
         if self.gather_slice_data:
             origin_shape = x.shape
             if len(origin_shape) == 3:

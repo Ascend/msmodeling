@@ -338,6 +338,27 @@ def _(
     return torch.ops.tensor_cast.dynamic_quantize_mxfp8(out, group_size=group_size)
 
 
+@register_tensor_cast_op("grouped_matmul_w4a8_mxfp_situ_quant")
+def _(
+    x: List[torch.Tensor],
+    w: List[torch.Tensor],
+    w_scale: List[torch.Tensor],
+    x_scale: List[torch.Tensor],
+    bias: List[Optional[torch.Tensor]],
+    out_dtype: Optional[torch.dtype],
+    group_size: int,
+    beta: float,
+    linear_beta: Optional[float],
+    *,
+    is_mtp_unfused: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Native W4A8 MXFP GMM1 + SiTU + MXFP8 quant, without BF16 intermediates."""
+    if group_size != 32 or beta <= 0 or (linear_beta is not None and linear_beta <= 0):
+        raise ValueError("SiTU MXFP requires group size 32 and positive activation parameters")
+    out = _grouped_matmul_swiglu_out(x, w, out_dtype or torch.bfloat16, packed_4bit_weight=False)
+    return torch.ops.tensor_cast.dynamic_quantize_mxfp8(out, group_size=group_size)
+
+
 @register_tensor_cast_op("grouped_matmul_mxfp8_swiglu_quant")
 def _(
     x: List[torch.Tensor],

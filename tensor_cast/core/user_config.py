@@ -416,6 +416,8 @@ class UserInputConfig:
 
     def _validate_pipeline_parallelism(self):
         if self.pp_layer_partition is not None:
+            if self.pp_size <= 1:
+                raise ValueError("pp_layer_partition requires pp_size > 1")
             if len(self.pp_layer_partition) != self.pp_size:
                 raise ValueError(
                     f"pp_layer_partition length ({len(self.pp_layer_partition)}) must equal pp_size ({self.pp_size})"

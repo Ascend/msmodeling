@@ -27,6 +27,7 @@ from . import (  # noqa: F401
     hyper_connection,
     internal,
     kda,
+    kimi_k31_local_tp,
     layernorm,
     linear_attention,
     linear,

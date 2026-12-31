@@ -512,6 +512,9 @@ UI: dict[str, UIFieldProps] = {
     "shared-expert-tp-size": UIFieldProps(control="number"),
     "qkv-iproj-tp-size": UIFieldProps(control="number"),
     "gproj-tp-size": UIFieldProps(control="number"),
+    "o-proj-tp-size": UIFieldProps(control="number"),
+    "mlp-tp-size": UIFieldProps(control="number"),
+    "lmhead-tp-size": UIFieldProps(control="number"),
     "compilation-config": UIFieldProps(
         label=I18nText("编译优化选项", "Compilation Config"),
         tooltip=I18nText(
