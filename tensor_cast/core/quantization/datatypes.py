@@ -82,6 +82,34 @@ class QuantizeAttentionAction(StrEnum):
     MXFP4 = "MXFP4"
 
 
+def parse_quant_action(enum_cls, value):
+    """Coerce a command-file string into a quantization action enum member.
+
+    Mirrors cli.spec_cli.make_enum_type for the replay path: accepts member
+    names and kebab-case spellings case-insensitively plus CLI_ALIASES, and
+    rejects unknown values instead of leaking a plain str downstream.
+    """
+    if isinstance(value, enum_cls):
+        return value
+
+    def _kebab(text):
+        return text.strip().replace("_", "-").lower()
+
+    candidates = {_kebab(member.value): member for member in enum_cls}
+    candidates.update(
+        {
+            _kebab(alias): candidates[_kebab(target)]
+            for alias, target in getattr(enum_cls, "CLI_ALIASES", {}).items()
+            if _kebab(target) in candidates
+        }
+    )
+    member = candidates.get(_kebab(value))
+    if member is None:
+        allowed = ", ".join(member.value for member in enum_cls)
+        raise ValueError(f"Unsupported {enum_cls.__name__} value: {value!r}. Choose from: {allowed}")
+    return member
+
+
 _MTP_BLOCK = re.compile(r"^mtp\.layers\.(\d+)\.(?:mtp_block\.)?")
 _DEEPSEEK_TYPES = {"deepseek_v2", "deepseek_v3", "deepseek_v32", "deepseek_v4", "deepseek_v41", "deepseek_v41_text"}
 _FFN_NAMES = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}

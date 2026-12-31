@@ -70,6 +70,23 @@ _FLOAT_OPTIONS = {
     "reserved_memory_gb",
 }
 
+
+def _quant_action_options():
+    # Lazy import: keep this module importable without the tensor_cast core
+    # stack; the enums are only needed when such an option actually appears.
+    from ..core.quantization.datatypes import (
+        QuantizeAttentionAction,
+        QuantizeLinearAction,
+        parse_quant_action,
+    )
+
+    return {
+        "quantize_attention_action": lambda value: parse_quant_action(QuantizeAttentionAction, value),
+        "quantize_linear_action": lambda value: parse_quant_action(QuantizeLinearAction, value),
+        "quantize_non_expert_linear_action": lambda value: parse_quant_action(QuantizeLinearAction, value),
+    }
+
+
 _REPEAT_OPTIONS = {
     "performance_model",
 }
@@ -102,6 +119,9 @@ def _coerce_value(key: str, value: str) -> Any:
         return int(value)
     if key in _FLOAT_OPTIONS:
         return float(value)
+    action_parsers = _quant_action_options()
+    if key in action_parsers:
+        return action_parsers[key](value)
     return value
 
 

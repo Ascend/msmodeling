@@ -79,11 +79,14 @@ class AttentionQuantType(Enum):
 
 
 def get_attention_quant_type(action: QuantizeAttentionAction) -> AttentionQuantType:
+    action_name = getattr(action, "name", action)
+    if not isinstance(action_name, str):
+        raise ValueError(f"Unsupported quantization action: {action!r}.")
     try:
-        return getattr(AttentionQuantType, action.name)
+        return getattr(AttentionQuantType, action_name)
     except AttributeError:
         raise ValueError(
-            f"Unsupported quantization action: {action}. Ensure '{action.name}' is defined in AttentionQuantType."
+            f"Unsupported quantization action: {action}. Ensure '{action_name}' is defined in AttentionQuantType."
         ) from None
 
 
@@ -106,11 +109,14 @@ def get_torch_dtype_from_quant_type(quant_type: AttentionQuantType) -> torch.dty
 
 
 def get_torch_quant_type(action: QuantizeAttentionAction) -> AttentionQuantType:
+    action_name = getattr(action, "name", action)
+    if not isinstance(action_name, str):
+        raise ValueError(f"Unsupported quantization action: {action!r}.")
     try:
-        return getattr(AttentionQuantType, action.name)
+        return getattr(AttentionQuantType, action_name)
     except AttributeError:
         raise ValueError(
-            f"Unsupported quantization action: {action}. Ensure '{action.name}' is defined in AttentionQuantType."
+            f"Unsupported quantization action: {action}. Ensure '{action_name}' is defined in AttentionQuantType."
         ) from None
 
 

@@ -223,6 +223,50 @@ class AdapterAutomationTestCase(unittest.TestCase):
                 self.assertEqual(context.normalized_args["qkv_iproj_tp_size"], 4)
                 self.assertEqual(context.normalized_args["gproj_tp_size"], 2)
 
+    def test_quant_actions_are_parsed_as_enum_members(self):
+        from tensor_cast.core.quantization.datatypes import QuantizeAttentionAction, QuantizeLinearAction
+
+        spellings = ("disabled", "DISABLED", "int8", "INT8")
+        expected_attention = (
+            QuantizeAttentionAction.DISABLED,
+            QuantizeAttentionAction.DISABLED,
+            QuantizeAttentionAction.INT8,
+            QuantizeAttentionAction.INT8,
+        )
+        for spelling, expected in zip(spellings, expected_attention):
+            with self.subTest(spelling=spelling):
+                context = parse_simulation_command(
+                    "python -m cli.inference.text_generate model/test "
+                    f"--quantize-attention-action {spelling} --quantize-linear-action W8A8_DYNAMIC"
+                )
+                self.assertIs(context.normalized_args["quantize_attention_action"], expected)
+                self.assertIs(context.normalized_args["quantize_linear_action"], QuantizeLinearAction.W8A8_DYNAMIC)
+
+    def test_quant_linear_cli_alias_is_upgraded(self):
+        from tensor_cast.core.quantization.datatypes import QuantizeLinearAction
+
+        context = parse_simulation_command(
+            "python -m cli.inference.text_generate model/test --quantize-linear-action MXFP4"
+        )
+        self.assertIs(context.normalized_args["quantize_linear_action"], QuantizeLinearAction.W4A4_MXFP)
+
+    def test_unknown_quant_action_is_rejected_with_valid_choices(self):
+        with self.assertRaisesRegex(ValueError, "Choose from"):
+            parse_simulation_command(
+                "python -m cli.inference.text_generate model/test --quantize-attention-action NOT_A_TYPE"
+            )
+
+    def test_attention_quant_type_rejects_non_string_actions_with_value_error(self):
+        from tensor_cast.quantize_utils import get_attention_quant_type, get_torch_quant_type
+
+        # subTest labels must stay serializable for pytest-xdist reporting:
+        # a raw object() kwarg breaks execnet with DumpError on CI workers.
+        for label, action in (("none", None), ("int", 3), ("float", 1.5), ("list", ["INT8"]), ("object", object())):
+            for fn in (get_attention_quant_type, get_torch_quant_type):
+                with self.subTest(action=label, fn=fn.__name__):
+                    with self.assertRaisesRegex(ValueError, "Unsupported quantization action"):
+                        fn(action)
+
     def test_local_tp_size_without_value_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "requires an integer value"):
             parse_simulation_command("python -m cli.inference.text_generate model/test --shared-expert-tp-size")
