@@ -21,6 +21,28 @@ import torch
 from ..utils import register_tensor_cast_op
 
 
+@register_tensor_cast_op("lightning_attention")
+def lightning_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    state: torch.Tensor,
+    query_lens: List[int],
+    seq_lens: List[int],
+) -> torch.Tensor:
+    """Ling simple GLA with fused state I/O accounted by the performance model."""
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape != k.shape or q.shape != v.shape:
+        raise ValueError("Lightning attention requires matching [1, tokens, heads, dim] Q, K and V")
+    if not query_lens or sum(query_lens) != q.shape[1] or any(n < 1 for n in query_lens):
+        raise ValueError("Lightning attention query lengths must cover packed tokens")
+    if len(seq_lens) != len(query_lens) or any(s < n for s, n in zip(seq_lens, query_lens)):
+        raise ValueError("Lightning attention requires one sequence length >= each query length")
+    heads, dim = q.shape[-2:]
+    if state.dtype != torch.float32 or state.shape != (len(query_lens), heads, dim, dim):
+        raise ValueError("Lightning attention requires FP32 state [requests, heads, dim, dim]")
+    return torch.empty_like(v, memory_format=torch.contiguous_format)
+
+
 @register_tensor_cast_op("linear_attn_apply_padding_mask")
 def _(
     hidden_states: torch.Tensor,

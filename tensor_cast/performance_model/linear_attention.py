@@ -14,7 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-"""Shared analytic cost formulas for gated-delta linear attention.
+"""Shared analytic cost formulas for linear attention.
 
 The semantic operators stay close to their model wrappers, while this module
 owns the algorithmic KDA costs shared by Qwen, Kimi, Bailing, and GLM.  Model
@@ -249,6 +249,33 @@ def _add_state_memory(
     state_bytes = _state_bytes(batch_size, num_v_heads, head_k_dim, head_v_dim)
     properties.memory_read_bytes += state_read_passes * state_bytes
     properties.memory_write_bytes += state_write_passes * state_bytes
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.lightning_attention.default)
+def _lightning_attention_properties(info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    """Estimate Ling's simple GLA with fixed per-head decay and no delta correction."""
+    args = get_named_args(info)
+    q = args["q"]
+    heads, dim = q.shape[-2:]
+    properties = info.get_memory_access_properties(exclude_input_ids={"state"})
+    chunk_size = 64
+    for n, seq_len in zip(args["query_lens"], args["seq_lens"]):
+        _add_state_memory(properties, 1, heads, dim, dim, int(seq_len > n), 1)
+        # S = decay * S + K^T V, O = scaled_Q S. Each product costs 2 D^2 per token.
+        mma = 4 * n * dim * dim
+        if n <= chunk_size:
+            gp = n * (dim * dim + dim)  # decay state and scale query
+        else:
+            # Dense intra-chunk QK^T and scores @ V. Count the actual tail and
+            # restart chunks at each request boundary, even in a packed batch.
+            full, tail = divmod(n, chunk_size)
+            pairs = full * chunk_size**2 + tail**2
+            mma += 4 * pairs * dim
+            # Weight scores, scale Q/K, sum outputs, decay and add chunk states.
+            gp = pairs + 3 * n * dim + 2 * (full + int(tail > 0)) * dim * dim
+        accumulate_compute_ops(properties, q.dtype, mma_ops=heads * mma)
+        accumulate_compute_ops(properties, torch.float32, gp_ops=heads * gp)
+    return properties
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.linear_attn_apply_padding_mask.default)

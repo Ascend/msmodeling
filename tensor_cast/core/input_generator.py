@@ -1798,6 +1798,15 @@ def _get_kv_cache_info(
             attention_layer = None
             if decoder_layers is not None and i < len(decoder_layers):
                 attention_layer = _resolve_decoder_attention_layer(decoder_layers[i])
+            if type(attention_layer).__name__ == "Ling26LinearAttention":
+                # Lightning Attention keeps a fixed recurrent matrix per request and local head.
+                local_heads = exact_division(attention_layer.num_heads, parallel_config.tensor_parallel_size)
+                dim = attention_layer.head_dim
+                kv_cache_by_layers[i] = torch.empty(
+                    (batch_size or 1, local_heads, dim, dim), dtype=torch.float32, device="meta"
+                )
+                kv_cache_by_layers[i].tensor_cast_fixed_cache = True
+                continue
             if attention_layer is not None and type(attention_layer).__name__ == "BailingMoeV3KimiDeltaAttention":
                 kv_cache_by_layers[i] = torch.empty(
                     _resolve_bailing_v3_kda_cache_bytes(

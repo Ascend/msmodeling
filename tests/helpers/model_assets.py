@@ -30,6 +30,7 @@ _VENDORED_MODEL_CONFIG_DIRS: dict[str, str] = {
     "MiniMaxAI/MiniMax-M2.7": "minimax_m2_7",
     "inclusionAI/Ling-3.0-flash-VL": "ling_3_0_flash_vl",
     "inclusionAI/Ling-1T": "ling_1t",
+    "inclusionAI/Ling-2.6-flash": "ling_2_6_flash",
     "inclusionAI/Ling-flash-2.0": "ling_flash_2_0",
     "moonshotai/Kimi-K2-Thinking": "kimi_k2_thinking",
     "moonshotai/Kimi-K2.5": "kimi_k2_5",

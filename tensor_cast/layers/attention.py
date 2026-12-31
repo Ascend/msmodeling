@@ -189,6 +189,9 @@ class AttentionMetadataBase:
     slots instead of the local slice (vllm-ascend ``pcp_slot_mapping``).
     """
 
+    pcp_global_seq_lens_values: Optional[list[int]] = None
+    """Padded lengths including each cached prefix, retained for compiled recurrent layers."""
+
     is_dcp_decode: bool = dataclasses.field(init=False, default=False)
     """Whether this batch is a DCP-eligible decode step. Resolved ONCE here on
     the host (``__post_init__``) so the ``torch.compile``-traced attention

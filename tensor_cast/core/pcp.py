@@ -391,6 +391,7 @@ def build_pcp_batch_metadata(
         "pcp_output_idx": pcp_output_index(local_query_lens, pcp_size).to("meta"),
         "pcp_global_query_lens": torch.tensor(global_query_lens, dtype=torch.long),
         "pcp_global_seq_lens": torch.tensor(global_seq_lens, dtype=torch.long),
+        "pcp_global_seq_lens_values": global_seq_lens,
         # The replicated paged cache is written for the whole gathered sequence.
         "pcp_slot_mapping": torch.empty(pcp_size * sum(local_query_lens), dtype=torch.long, device="meta"),
         "pcp_local_context_lens": torch.tensor(list(local_context_lens), dtype=torch.long),
