@@ -14,11 +14,25 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
+import math
 from typing import Tuple
 
 import torch
 
 from ..utils import register_tensor_cast_op
+
+
+SWIGLU_STEP_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def is_valid_swiglu_step_limit(limit: object) -> bool:
+    """Require a positive finite scalar literal rather than a graph or tensor input."""
+    if type(limit) not in (int, float):
+        return False
+    try:
+        return limit > 0 and math.isfinite(limit)
+    except OverflowError:
+        return False
 
 
 def _symmetric_quant_scale_shape(x_shape: torch.Size, dims: list[int]) -> torch.Size:
@@ -48,6 +62,22 @@ def _(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
     """SwiGLU with the gate and up projections clamped before activation."""
     _check_gate_up_shape_match(gate, up, "clamped_swiglu")
     return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
+
+
+@register_tensor_cast_op("swiglu_step")
+def _(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
+    """SwigluStep's fused post-SiLU clipping with FP32 arithmetic."""
+    _check_gate_up_shape_match(gate, up, "swiglu_step")
+    if gate.dtype != up.dtype or gate.dtype not in SWIGLU_STEP_DTYPES:
+        raise RuntimeError("swiglu_step requires matching BF16, FP16 or FP32 inputs")
+    if not is_valid_swiglu_step_limit(limit):
+        raise ValueError("swiglu_step limit must be finite and strictly positive")
+
+    # An FP32 kernel treats bounds larger than its finite range as infinity.
+    bound = limit if limit <= torch.finfo(torch.float32).max else math.inf
+    gate_fp32 = torch.nn.functional.silu(gate.float()).clamp(max=bound)
+    up_fp32 = up.float().clamp(min=-bound, max=bound)
+    return (gate_fp32 * up_fp32).to(gate.dtype).contiguous()
 
 
 @register_tensor_cast_op("m3_swiglu")

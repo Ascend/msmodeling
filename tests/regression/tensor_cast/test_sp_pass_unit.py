@@ -762,6 +762,29 @@ class Pattern2MoERewriterTestCase(unittest.TestCase):
         norm_getitem0 = next(user for user in norm2.users if user.args[1] == 0)
         self.assertTrue(_has_user(norm_getitem0, torch.ops.tensor_cast.all_gather.default))
 
+    def test_p2_grouped_sigmoid_keeps_moe_residual_local(self):
+        graph, norm2, residual = self._build_p2_moe_graph(with_moe_residual_add=True)
+        [topk] = graph.find_nodes(op="call_function", target=torch.ops.tensor_cast.moe_gating_top_k_softmax.default)
+        with graph.inserting_before(topk):
+            logits = graph.call_function(torch.ops.aten.reshape.default, (topk.args[0], [-1, INPUT_SHAPE[-1]]))
+            bias = graph.call_function(torch.ops.aten.zeros.default, ([INPUT_SHAPE[-1]],), {"device": "meta"})
+        topk.target = torch.ops.tensor_cast.moe_gating_top_k_grouped_sigmoid.default
+        topk.args = (logits, 8, 8, 4, 1.0, bias)
+
+        self.assertEqual(Pattern2Rewriter().apply(graph), 1)
+        self.assertEqual(_count_calls(fx.GraphModule({}, graph), torch.ops.tensor_cast.reduce_scatter.default), 1)
+        self.assertFalse(_has_user(residual, torch.ops.tensor_cast.all_gather.default))
+        graph.lint()
+        module = fx.GraphModule({}, graph)
+        ShapeProp(module).propagate(
+            _meta_tensor(INPUT_SHAPE),
+            _meta_tensor(LOCAL_INPUT_SHAPE),
+            _meta_tensor(WEIGHT_SHAPE),
+            torch.empty((64,), dtype=torch.int64, device="meta"),
+            _meta_tensor((64, 4096)),
+        )
+        self.assertEqual(tuple(norm2.args[0].meta["tensor_meta"].shape), LOCAL_INPUT_SHAPE)
+
 
 class MoeLocalTokenRewriterTestCase(unittest.TestCase):
     def _rewrite_post_moe_boundary(self, single_output_norm=False):

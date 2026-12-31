@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from unittest import TestCase
+from unittest.mock import patch
 
 from cli.inference import text_generate as mod
 
@@ -43,6 +44,18 @@ class TestTextGenerateDraftSpecCli(TestCase):
         self.assertIsNone(args.speculative_method)
         self.assertEqual(args.num_speculative_tokens, 0)
         self.assertEqual(args.num_mtp_tokens, 0)
+
+    def test_default_moe_does_not_require_or_expose_load_file(self):
+        from cli.registry.modules import get_spec
+        from tensor_cast.core.user_config import UserInputConfig
+
+        args = self._parse([])
+        self.assertFalse(hasattr(args, "moe_expert_load_path"))
+        self.assertFalse(hasattr(UserInputConfig.from_args(args), "moe_expert_load_path"))
+        self.assertNotIn("moe-expert-load-path", {field.name for field in get_spec("text_generate").fields})
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            self._parse(["--moe-expert-load-path", "obsolete.json"])
+        self.assertEqual(error.exception.code, 2)
 
     def test_accepts_speculative_method_dflash_and_maps_block(self):
         args = self._parse(

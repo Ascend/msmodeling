@@ -56,6 +56,24 @@ logger = logging.getLogger(__name__)
 _warned_unsupported_dtypes = set()
 
 
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.moe_gating_top_k_grouped_sigmoid.default)
+def _grouped_sigmoid_routing_properties(
+    info: OpInvokeInfo,
+) -> OpInvokeInfo.PerformanceProperties:
+    named = get_named_args(info)
+    x, top_k = named["x"], named["top_k"]
+    groups, selected_groups = named["n_group"], named["topk_group"]
+    tokens, experts = x.shape
+    properties = info.get_memory_access_properties()
+    # Streaming top-k comparison work: group top-2, group selection, then expert top-k.
+    comparisons = tokens * (experts * 2 + groups * selected_groups + experts * top_k)
+    # Sigmoid, bias, group sum/mask, gathering, scaling, and optional normalization.
+    gp_ops = _elementwise_sigmoid_ops(x.numel()) + x.numel() * 2 + tokens * groups + comparisons
+    gp_ops += tokens * top_k * (4 if top_k > 1 else 1)
+    _accumulate_compute_ops(properties, torch.float32, gp_ops=gp_ops)
+    return properties
+
+
 def _get_device_ops_for_dtype(
     perf_ops: dict[torch.dtype, float],
     dtype: torch.dtype,
@@ -90,6 +108,18 @@ def _load_custom_op():
     except Exception:
         logger.warning("Failed to load custom op modules ", exc_info=True)
         return False
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.moe_local_dispatch.default)
+def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    return op_invoke_info.get_memory_access_properties()
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.moe_local_combine.default)
+def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    properties = op_invoke_info.get_memory_access_properties()
+    properties.compute_ops[torch.float32] = OpInvokeInfo.ComputeOps(gp_ops=2 * op_invoke_info.args[0].numel())
+    return properties
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.unpermute_tokens.default)
@@ -938,6 +968,28 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     properties = op_invoke_info.get_memory_access_properties()
     # FP32 GP = N * (sigmoid approximation: 5 + final x * sigmoid(x): 1) = 6N.
     _accumulate_compute_ops(properties, torch.float32, gp_ops=x.numel() * 6)
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.aten.clamp.default)
+@OpInvokeInfo.register_op_properties(torch.ops.aten.clamp_min.default)
+@OpInvokeInfo.register_op_properties(torch.ops.aten.clamp_max.default)
+def _clamp_properties(info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    named = get_named_args(info)
+    x = named["self"]
+    comparisons = int(named.get("min") is not None) + int(named.get("max") is not None)
+    properties = info.get_memory_access_properties()
+    _accumulate_compute_ops(properties, info.out.dtype, gp_ops=x.numel() * comparisons)
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.bailing_mla_output_gate.default)
+def _bailing_mla_output_gate_properties(info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    named = get_named_args(info)
+    output, gate = named["output"], named["gate"]
+    properties = info.get_memory_access_properties()
+    _accumulate_compute_ops(properties, torch.float32, gp_ops=_elementwise_sigmoid_ops(gate.numel()))
+    _accumulate_compute_ops(properties, output.dtype, gp_ops=output.numel())
     return properties
 
 
@@ -2847,6 +2899,15 @@ def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
     properties = op_invoke_info.get_memory_access_properties()
     dtype = gate.dtype if gate.dtype == up.dtype else torch.float32
     _accumulate_compute_ops(properties, dtype, gp_ops=up.numel() * 11)
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.swiglu_step.default)
+def _(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    """Charge one SiLU, three bound comparisons and one multiply per element."""
+    n = get_named_args(op_invoke_info)["gate"].numel()
+    properties = op_invoke_info.get_memory_access_properties()
+    _accumulate_compute_ops(properties, torch.float32, gp_ops=_elementwise_silu_ops(n) + 4 * n)
     return properties
 
 

@@ -349,18 +349,21 @@ def test_linear_attn_state_copy_ops_preserve_selected_shape_and_mutation():
     assert state_argument.alias_info.is_write
 
 
-def test_linear_attn_state_copy_properties_only_charge_selected_rows():
-    state = torch.empty((8, 2, 4, 4), device="meta", dtype=torch.float32)
-    indices = torch.empty((3,), device="meta", dtype=torch.int64)
-    flags = torch.empty((3,), device="meta", dtype=torch.bool)
-    selected = torch.ops.tensor_cast.linear_attn_state_gather(state, indices, flags)
+def _state_op_properties(op, args):
+    result = op(*args)
+    properties = OpInvokeInfo(op, args, {}, result).get_perf_properties()
+    named = {arg.name: value for arg, value in zip(op._schema.arguments, args)}
+    assert properties == OpInvokeInfo(op, (), named, op(**named)).get_perf_properties()
+    return result, properties
 
-    gather = OpInvokeInfo(
-        torch.ops.tensor_cast.linear_attn_state_gather.default,
-        (state, indices, flags),
-        {},
-        selected,
-    ).get_perf_properties()
+
+@pytest.mark.parametrize("initial,capacity", [(None, 8), (0, 8), (1, 8), (2, 8), (3, 8), (None, 1)])
+def test_linear_attn_state_copy_properties_only_charge_selected_rows(initial, capacity):
+    state = torch.empty((capacity, 2, 4, 4), device="meta", dtype=torch.float32)
+    indices = torch.zeros((3,), device="meta", dtype=torch.int64)
+    flags = torch.empty((3,), device="meta", dtype=torch.bool)
+    args = (state, indices, flags) if initial is None else (state, indices, flags, initial)
+    selected, gather = _state_op_properties(torch.ops.tensor_cast.linear_attn_state_gather.default, args)
     scatter = OpInvokeInfo(
         torch.ops.tensor_cast.linear_attn_state_scatter.default,
         (state, selected, indices),
@@ -368,23 +371,28 @@ def test_linear_attn_state_copy_properties_only_charge_selected_rows():
         None,
     ).get_perf_properties()
 
-    assert gather.memory_read_bytes == selected.numel() * selected.element_size() + indices.numel() * (
+    read_rows = indices.numel() if initial is None else initial
+    assert selected.shape == (3, 2, 4, 4)
+    assert gather.memory_read_bytes == read_rows * state[0].numel() * state.element_size() + indices.numel() * (
         indices.element_size() + flags.element_size()
     )
     assert scatter.memory_write_bytes == selected.numel() * state.element_size()
 
 
-def test_linear_attn_recurrent_state_io_charges_selected_rows_without_launch():
-    output = torch.empty((1, 3, 2, 4), device="meta", dtype=torch.bfloat16)
-    state = torch.empty((8, 2, 4, 4), device="meta", dtype=torch.float32)
-    indices = torch.empty((3,), device="meta", dtype=torch.int64)
+@pytest.mark.parametrize("initial,capacity", [(None, 8), (0, 8), (1, 8), (2, 8), (3, 8), (None, 1)])
+def test_linear_attn_recurrent_state_io_charges_selected_rows_without_launch(initial, capacity):
+    output = torch.empty((1, 3, 2, 4), device="meta", dtype=torch.bfloat16 if initial is None else torch.float32)
+    state = torch.empty((capacity, 2, 4, 4), device="meta", dtype=torch.float32)
+    indices = torch.zeros((3,), device="meta", dtype=torch.int64)
     op = torch.ops.tensor_cast.linear_attn_recurrent_state_io.default
-    result = op(output, state, indices)
-
-    properties = OpInvokeInfo(op, (output, state, indices), {}, result).get_perf_properties()
+    args = (output, state, indices) if initial is None else (output, state, indices, initial)
+    result, properties = _state_op_properties(op, args)
     selected_state_bytes = 3 * 2 * 4 * 4 * torch.float32.itemsize
     assert result.shape == output.shape
-    assert properties.memory_read_bytes == selected_state_bytes + indices.numel() * indices.element_size()
+    read_rows = indices.numel() if initial is None else initial
+    assert properties.memory_read_bytes == read_rows * state[0].numel() * state.element_size() + indices.numel() * (
+        indices.element_size()
+    )
     assert properties.memory_write_bytes == selected_state_bytes
     assert properties.extra_static_cost_count == -1
 
@@ -451,8 +459,23 @@ def test_linear_attn_chunk_state_traffic_is_charged_once_by_tensor_io():
     assert stateful.memory_readwrite_bytes == stateless.memory_readwrite_bytes
 
 
+def _with_kda_gate_and_convolutions(attention):
+    channels = attention.q_proj.out_features
+    attention.A_log = torch.nn.Parameter(torch.zeros(channels // attention.head_dim))
+    attention.dt_bias = torch.nn.Parameter(torch.zeros(channels))
+    for name in ("q_conv1d", "k_conv1d", "v_conv1d"):
+        setattr(
+            attention,
+            name,
+            torch.nn.Conv1d(channels, channels, attention.conv_size, groups=channels, bias=False),
+        )
+    return attention
+
+
 def test_bailing_v3_kda_requires_runtime_metadata():
-    from tensor_cast.transformers.builtin_model.bailing_v3 import BailingV3KimiDeltaAttentionTensorCast
+    from tensor_cast.transformers.builtin_model.bailing_v3 import (
+        BailingV3KimiDeltaAttentionTensorCast,
+    )
 
     class Attention(torch.nn.Module):
         def __init__(self):
@@ -469,7 +492,7 @@ def test_bailing_v3_kda_requires_runtime_metadata():
             self.b_proj = torch.nn.Linear(4, 2, bias=False)
             self.o_proj = torch.nn.Linear(4, 4, bias=False)
 
-    wrapper = BailingV3KimiDeltaAttentionTensorCast(Attention())
+    wrapper = BailingV3KimiDeltaAttentionTensorCast(_with_kda_gate_and_convolutions(Attention()))
 
     with pytest.raises(ValueError, match="requires attention_meta and kv_cache_by_layers"):
         wrapper(torch.empty((1, 2, 4)))
@@ -485,7 +508,9 @@ def test_bailing_v3_kda_requires_runtime_metadata():
     ],
 )
 def test_bailing_v3_kda_forwards_both_projection_layouts(no_kda_lora, is_decode_values, op_name):
-    from tensor_cast.transformers.builtin_model.bailing_v3 import BailingV3KimiDeltaAttentionTensorCast
+    from tensor_cast.transformers.builtin_model.bailing_v3 import (
+        BailingV3KimiDeltaAttentionTensorCast,
+    )
 
     class Attention(torch.nn.Module):
         def __init__(self):
@@ -509,9 +534,9 @@ def test_bailing_v3_kda_forwards_both_projection_layouts(no_kda_lora, is_decode_
             self.o_norm = torch.nn.Identity()
             self.o_proj = torch.nn.Identity()
 
-    wrapper = BailingV3KimiDeltaAttentionTensorCast(Attention())
+    wrapper = BailingV3KimiDeltaAttentionTensorCast(_with_kda_gate_and_convolutions(Attention()))
     hidden_states = torch.empty((1, 3, 4))
-    state = torch.empty((128,), dtype=torch.uint8)
+    state = torch.empty((176,), dtype=torch.uint8)
     attention_meta = SimpleNamespace(
         query_lens=torch.tensor([3]),
         seq_lens=torch.tensor([3]),
@@ -530,7 +555,8 @@ def test_bailing_v3_kda_forwards_both_projection_layouts(no_kda_lora, is_decode_
             side_effect=core_side_effect,
         ) as core,
         patch(
-            "torch.ops.tensor_cast.linear_attn_state_gather", side_effect=lambda state, indices, _flags: state[indices]
+            "torch.ops.tensor_cast.linear_attn_state_gather",
+            side_effect=lambda state, indices, _flags, _count: state[indices],
         ) as gather,
         patch("torch.ops.tensor_cast.linear_attn_state_scatter") as scatter,
     ):
@@ -562,7 +588,9 @@ def test_bailing_v3_kda_forwards_both_projection_layouts(no_kda_lora, is_decode_
 
 
 def test_bailing_v3_chunk_kda_uses_request_count_for_state_rows():
-    from tensor_cast.transformers.builtin_model.bailing_v3 import BailingV3KimiDeltaAttentionTensorCast
+    from tensor_cast.transformers.builtin_model.bailing_v3 import (
+        BailingV3KimiDeltaAttentionTensorCast,
+    )
 
     class Attention(torch.nn.Module):
         def __init__(self):
@@ -580,9 +608,9 @@ def test_bailing_v3_chunk_kda_uses_request_count_for_state_rows():
             self.o_norm = torch.nn.Identity()
             self.o_proj = torch.nn.Identity()
 
-    wrapper = BailingV3KimiDeltaAttentionTensorCast(Attention())
+    wrapper = BailingV3KimiDeltaAttentionTensorCast(_with_kda_gate_and_convolutions(Attention()))
     hidden_states = torch.empty((1, 24, 4))
-    packed_cache = torch.empty((1024,), dtype=torch.uint8)
+    packed_cache = torch.empty((1408,), dtype=torch.uint8)
     attention_meta = SimpleNamespace(
         query_lens=torch.tensor([3] * 8),
         query_lens_values=[3] * 8,
@@ -600,7 +628,7 @@ def test_bailing_v3_chunk_kda_uses_request_count_for_state_rows():
         ) as chunk,
         patch(
             "torch.ops.tensor_cast.linear_attn_state_gather",
-            side_effect=lambda state, indices, _flags: state[indices],
+            side_effect=lambda state, indices, _flags, _count: state[indices],
         ) as gather,
         patch("torch.ops.tensor_cast.linear_attn_state_scatter") as scatter,
     ):
@@ -611,10 +639,11 @@ def test_bailing_v3_chunk_kda_uses_request_count_for_state_rows():
             kv_cache_by_layers={0: packed_cache},
         )
 
-    state_cache, state_indices, has_initial_state = gather.call_args.args
+    state_cache, state_indices, has_initial_state, initial_count = gather.call_args.args
     assert state_cache.shape == (8, 2, 2, 2)
     assert state_indices.shape == (8,)
     assert has_initial_state.shape == (8,)
+    assert initial_count == 8
     assert chunk.call_args.kwargs["initial_state"].shape == (8, 2, 2, 2)
     _, final_state, scatter_indices = scatter.call_args.args
     assert final_state.shape == (8, 2, 2, 2)
@@ -622,7 +651,9 @@ def test_bailing_v3_chunk_kda_uses_request_count_for_state_rows():
 
 
 def test_bailing_v3_recurrent_kda_models_fused_state_io_per_request():
-    from tensor_cast.transformers.builtin_model.bailing_v3 import BailingV3KimiDeltaAttentionTensorCast
+    from tensor_cast.transformers.builtin_model.bailing_v3 import (
+        BailingV3KimiDeltaAttentionTensorCast,
+    )
 
     class Attention(torch.nn.Module):
         def __init__(self):
@@ -640,9 +671,9 @@ def test_bailing_v3_recurrent_kda_models_fused_state_io_per_request():
             self.o_norm = torch.nn.Identity()
             self.o_proj = torch.nn.Identity()
 
-    wrapper = BailingV3KimiDeltaAttentionTensorCast(Attention())
+    wrapper = BailingV3KimiDeltaAttentionTensorCast(_with_kda_gate_and_convolutions(Attention()))
     hidden_states = torch.empty((1, 8, 4))
-    packed_cache = torch.empty((1024,), dtype=torch.uint8)
+    packed_cache = torch.empty((1408,), dtype=torch.uint8)
     attention_meta = SimpleNamespace(
         query_lens=torch.tensor([1] * 8),
         query_lens_values=[1] * 8,
@@ -657,7 +688,7 @@ def test_bailing_v3_recurrent_kda_models_fused_state_io_per_request():
         ) as recurrent,
         patch(
             "torch.ops.tensor_cast.linear_attn_recurrent_state_io",
-            side_effect=lambda output, _state, _indices: output,
+            side_effect=lambda output, _state, _indices, _count: output,
         ) as state_io,
     ):
         output, _, _ = wrapper(
@@ -668,16 +699,22 @@ def test_bailing_v3_recurrent_kda_models_fused_state_io_per_request():
         )
 
     assert recurrent.call_args.args[0].shape == (1, 8, 2, 2)
-    assert recurrent.call_args.kwargs == {"state_read_passes": 0, "state_write_passes": 0}
-    recurrent_output, state_cache, state_indices = state_io.call_args.args
+    assert recurrent.call_args.kwargs == {
+        "state_read_passes": 0,
+        "state_write_passes": 0,
+    }
+    recurrent_output, state_cache, state_indices, initial_count = state_io.call_args.args
     assert recurrent_output.shape == (1, 8, 2, 2)
     assert state_cache.shape == (8, 2, 2, 2)
     assert state_indices.shape == (8,)
+    assert initial_count == 8
     assert output.shape == hidden_states.shape
 
 
 def test_bailing_v3_kda_reports_missing_cache_layer():
-    from tensor_cast.transformers.builtin_model.bailing_v3 import BailingV3KimiDeltaAttentionTensorCast
+    from tensor_cast.transformers.builtin_model.bailing_v3 import (
+        BailingV3KimiDeltaAttentionTensorCast,
+    )
 
     class Attention(torch.nn.Module):
         def __init__(self):
@@ -694,7 +731,7 @@ def test_bailing_v3_kda_reports_missing_cache_layer():
             self.b_proj = torch.nn.Linear(4, 2, bias=False)
             self.o_proj = torch.nn.Identity()
 
-    wrapper = BailingV3KimiDeltaAttentionTensorCast(Attention())
+    wrapper = BailingV3KimiDeltaAttentionTensorCast(_with_kda_gate_and_convolutions(Attention()))
     attention_meta = SimpleNamespace(query_lens=torch.tensor([1]), seq_lens=torch.tensor([1]))
 
     with pytest.raises(KeyError, match=r"layer_idx=3.*available layer indices: \[0, 2\]"):

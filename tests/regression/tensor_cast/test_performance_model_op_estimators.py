@@ -66,6 +66,36 @@ def test_get_device_ops_for_dtype_normalizes_fp8_variants():
     assert _get_device_ops_for_dtype(perf_ops, torch.int32) is None
 
 
+@pytest.mark.parametrize(
+    "op_name,bound_names",
+    [("clamp", ("max",)), ("clamp", ("min", "max")), ("clamp_min", ("min",)), ("clamp_max", ("max",))],
+)
+@pytest.mark.parametrize(
+    "dtype,bound,out_dtype",
+    [(torch.int64, 0.5, torch.float32), (torch.int64, 1, torch.int64), (torch.bfloat16, 4.0, torch.bfloat16)],
+)
+def test_scalar_clamp_properties(op_name, bound_names, dtype, bound, out_dtype):
+    x = (
+        torch.empty(3, 8, dtype=dtype, device="meta")
+        if dtype == torch.bfloat16
+        else torch.tensor([-2, 0, 2], dtype=dtype)
+    )
+    bounds = {name: -bound if name == "min" else bound for name in bound_names}
+    op = getattr(torch.ops.aten, op_name).default
+    out = op(x, **bounds)
+    if dtype == torch.bfloat16 and op_name == "clamp":
+        args, kwargs = (x, bounds.get("min"), bounds.get("max")), {}
+    elif dtype == torch.bfloat16:
+        args, kwargs = (), {"self": x, **bounds}
+    else:
+        args, kwargs = (x,), bounds
+    props = OpInvokeInfo(op, args, kwargs, out).get_perf_properties()
+    assert out.dtype == out_dtype
+    assert props.memory_read_bytes == x.numel() * x.element_size()
+    assert props.memory_write_bytes == out.numel() * out.element_size()
+    assert props.compute_ops == {out_dtype: OpInvokeInfo.ComputeOps(gp_ops=x.numel() * len(bound_names))}
+
+
 def test_gelu_ops_approximate_variants():
     assert _gelu_ops(10, "tanh") == 130
     assert _gelu_ops(10, "none") == 160

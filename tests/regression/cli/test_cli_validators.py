@@ -806,6 +806,23 @@ class TestHelpUnaffected:
         assert result.returncode == 0
         assert "usage:" in result.stdout.lower()
 
+    @pytest.mark.parametrize("module_id", ["text_generate", "throughput_optimizer"])
+    def test_moe_threshold_help_describes_dispatch_domains(self, module_id):
+        parser = build_argparser(get_spec(module_id))
+        action = next(a for a in parser._actions if "--moe-allgather-token-threshold" in a.option_strings)
+        assert action.default == 0
+        summary = action.help.partition(". ")[0]
+        assert "MoE dispatch/combine" in summary
+        assert "Bailing" not in summary
+        assert "EP > 1" in summary
+        assert "copied-input" in action.help
+        assert "full token count" in action.help
+        assert "other layouts" in action.help
+        assert "per-rank" in action.help
+        assert "AllGather" in action.help
+        assert "Quantized dispatch is unaffected" in action.help
+        assert "0 disables threshold-based switching" in action.help
+
 
 @pytest.mark.parametrize("prefix", ["o-proj", "mlp", "lmhead"])
 @pytest.mark.parametrize("dp", [None, 1])

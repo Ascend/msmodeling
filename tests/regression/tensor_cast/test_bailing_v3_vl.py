@@ -669,7 +669,7 @@ def test_bailing_vl_route_uses_fused_sigmoid_gating_op():
     assert indices.shape == (5, top_k)
     assert indices.dtype == torch.int64
     assert weights.shape == (5, top_k)
-    assert weights.dtype == hidden_states.dtype
+    assert weights.dtype == torch.float32
 
 
 def test_bailing_vl_route_applies_tp_padding_and_slice():

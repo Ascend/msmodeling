@@ -132,12 +132,7 @@ class moe_comm:
     simulation without inventing a second parameter vocabulary.
     """
 
-    # vLLM-Ascend ``moe_allgather_token_threshold``: when the number of input
-    # tokens on a rank is at or below this threshold, the MoE dispatch/combine
-    # communication switches from all_to_all (per-pair small messages, latency
-    # dominated) to the AllGather fast path (a single aggregated collective per
-    # direction). Measured on Ling-3.0 (TP8/EP8, decode): CC1 TPOT -2.131 ms,
-    # the largest single low-concurrency decode optimization. 0 disables the
-    # switch and keeps the plain all_to_all modeling (default).
+    # Verified copied-input layouts compare the complete batch with this threshold.
+    # Other layouts retain their existing selector. Zero disables the switch.
     allgather_token_threshold = 0
     critical_rank_load = 0

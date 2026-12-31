@@ -343,10 +343,11 @@ MOE_ALLGATHER_TOKEN_THRESHOLD = Param(
     group="Expert",
     cli_metavar="N",
     cli_help=(
-        "vLLM-Ascend moe_allgather_token_threshold: when the per-rank input token "
-        "count is at or below N, MoE dispatch/combine communication switches from "
-        "all_to_all to the AllGather fast path (small messages are latency "
-        "dominated). 0 keeps plain all_to_all modeling. [default: 0]"
+        "Token threshold for AllGather modeling in eligible MoE dispatch/combine paths (EP > 1). "
+        "Supported copied-input backends select the fast path when the positive full token count "
+        "is at or below N, before TP slicing. For other layouts, retain the eligible per-rank "
+        "AllGather communication proxy at or below N. Quantized dispatch is unaffected. "
+        "0 disables threshold-based switching. [default: 0]"
     ),
 )
 

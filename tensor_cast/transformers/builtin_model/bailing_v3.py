@@ -29,6 +29,19 @@ from ..utils import replace_module
 
 
 class BailingV3MultiheadLatentAttentionTensorCast(MultiheadLatentAttentionTensorCast):
+    def _postprocess_attention_output(self, attn_output, hidden_states):
+        gate_projection = getattr(self._inner, "g_proj", None)
+        if gate_projection is None:
+            return attn_output
+        mode = self._inner.gated_attention_proj_granularity_type
+        if mode not in ("head_wise", "element_wise"):
+            raise ValueError(f"Unsupported Bailing MLA output gate mode: {mode!r}")
+        gate = gate_projection(hidden_states)
+        heads = self._num_heads_per_rank
+        output = attn_output.reshape(-1, heads, self.v_head_dim)
+        gate = gate.reshape(-1, heads) if mode == "head_wise" else gate.reshape_as(output)
+        return torch.ops.tensor_cast.bailing_mla_output_gate(output, gate).reshape_as(attn_output)
+
     @classmethod
     def build_tp_plan_extras(cls, prefix, params, config_info):
         del config_info
@@ -76,12 +89,15 @@ class BailingV3KimiDeltaAttentionTensorCast(ModelWrapperBase):
         self.head_dim = attention.head_dim
         self.conv_size = attention.conv_size
         self.no_kda_lora = attention.no_kda_lora
+        lower_bound = getattr(attention, "lower_bound", None)
+        if getattr(attention, "safe_gate", False) and (lower_bound is None or not -5 <= lower_bound < 0):
+            raise ValueError("Bailing KDA safe_gate requires a lower_bound in [-5, 0)")
 
-    def _recurrent_state_view(self, cache, local_num_heads, activation_dtype):
-        """Expose the FP32 recurrent prefix of Bailing's packed KDA cache."""
+    def _state_views(self, cache, local_num_heads, activation_dtype):
+        """Expose recurrent FP32 and three activation-dtype convolution cache regions."""
         state_elements_per_request = local_num_heads * self.head_dim * self.head_dim
         recurrent_bytes_per_request = state_elements_per_request * torch.float32.itemsize
-        conv_bytes_per_request = 3 * local_num_heads * self.head_dim * (self.conv_size - 1) * activation_dtype.itemsize
+        conv_bytes_per_request = 3 * local_num_heads * self.head_dim * self.conv_size * activation_dtype.itemsize
         bytes_per_request = recurrent_bytes_per_request + conv_bytes_per_request
         cache_bytes = cache.numel() * cache.element_size()
         if cache_bytes % bytes_per_request:
@@ -91,12 +107,25 @@ class BailingV3KimiDeltaAttentionTensorCast(ModelWrapperBase):
             )
         capacity = cache_bytes // bytes_per_request
         recurrent_bytes = capacity * recurrent_bytes_per_request
-        return (
+        recurrent = (
             cache.reshape(-1)
             .view(torch.uint8)[:recurrent_bytes]
             .view(torch.float32)
             .reshape(capacity, local_num_heads, self.head_dim, self.head_dim)
         )
+        conv = cache.reshape(-1).view(torch.uint8)[recurrent_bytes:].view(activation_dtype)
+        conv = conv.reshape(capacity, 3, local_num_heads * self.head_dim, self.conv_size)
+        return recurrent, conv.unbind(dim=1)
+
+    def _local_parameter(self, parameter, local_size):
+        if parameter.shape[0] == local_size:
+            return parameter
+        tp_rank = getattr(self.q_proj, "tp_rank", 0)
+        tp_size = getattr(self.q_proj, "tp_size", 1)
+        start = tp_rank * local_size
+        if parameter.shape[0] != local_size * tp_size or start + local_size > parameter.shape[0]:
+            raise ValueError("Bailing KDA parameter cannot be partitioned into local TP channels")
+        return parameter.narrow(0, start, local_size)
 
     def forward(self, hidden_states, attention_mask=None, past_key_value=None, **kwargs):
         del attention_mask
@@ -138,21 +167,37 @@ class BailingV3KimiDeltaAttentionTensorCast(ModelWrapperBase):
         query_lens_values = getattr(attention_meta, "query_lens_values", None)
         num_requests = len(query_lens_values) if query_lens_values is not None else attention_meta.query_lens.numel()
 
-        mixed_qkv = torch.cat([q, k, v], dim=-1).transpose(1, 2)
-        conv_op = (
-            torch.ops.tensor_cast.linear_attn_causal_conv_update
-            if use_recurrent
-            else torch.ops.tensor_cast.linear_attn_causal_conv
-        )
-        mixed_qkv = conv_op(mixed_qkv, self.conv_size).transpose(1, 2)
-
         local_num_heads = q.shape[-1] // self.head_dim
         projection_size = local_num_heads * self.head_dim
-        q, k, v = torch.split(mixed_qkv, [projection_size] * 3, dim=-1)
+        recurrent_state, _ = self._state_views(packed_cache, local_num_heads, hidden_states.dtype)
+        if num_requests > recurrent_state.shape[0]:
+            raise ValueError("Bailing KDA cache capacity is smaller than the active request count")
+        state_indices = torch.arange(num_requests, dtype=torch.int64, device=q.device)
+        seq_values = getattr(attention_meta, "seq_lens_values", None)
+        initial_count = num_requests
+        if seq_values is not None and query_lens_values is not None:
+            if len(seq_values) != num_requests or any(s < t or t < 0 for s, t in zip(seq_values, query_lens_values)):
+                raise ValueError("Bailing KDA sequence/query lengths are inconsistent")
+            initial_count = sum(s > t for s, t in zip(seq_values, query_lens_values))
+        mixed_qkv = torch.cat((q, k, v), dim=-1).transpose(1, 2)
+        mixed_qkv = torch.ops.tensor_cast.linear_attn_causal_conv(mixed_qkv, self.conv_size)
+        # Q/K/V retain independent depthwise parameters and states, but share
+        # one analytic convolution boundary. Keep the packed root as mutation
+        # owner so AOT does not insert whole-pool slice_scatter repairs.
+        torch.ops.tensor_cast.linear_attn_causal_conv_state_io.packed(
+            mixed_qkv, packed_cache, state_indices, initial_count, recurrent_state.shape[0], self.conv_size
+        )
+        q, k, v = torch.split(mixed_qkv.transpose(1, 2), projection_size, dim=-1)
         q = q.view(*q.shape[:-1], local_num_heads, self.head_dim)
         k = k.view(*k.shape[:-1], local_num_heads, self.head_dim)
         v = v.view(*v.shape[:-1], local_num_heads, self.head_dim)
         f = f.view(*f.shape[:-1], local_num_heads, self.head_dim)
+        f = torch.ops.tensor_cast.bailing_kda_gate(
+            f,
+            self._local_parameter(self.A_log, local_num_heads),
+            self._local_parameter(self.dt_bias, projection_size),
+            getattr(self._inner, "lower_bound", None),
+        )
         gate = gate.view(*gate.shape[:-1], local_num_heads, self.head_dim)
         beta = beta.float().sigmoid()
 
@@ -160,17 +205,16 @@ class BailingV3KimiDeltaAttentionTensorCast(ModelWrapperBase):
             output = torch.ops.tensor_cast.linear_attn_recurrent_gated_delta_rule(
                 q, k, v, beta, f, state_read_passes=0, state_write_passes=0
             )
-            recurrent_state = self._recurrent_state_view(packed_cache, local_num_heads, hidden_states.dtype)
-            state_indices = torch.arange(num_requests, dtype=torch.int64, device=q.device)
-            output = torch.ops.tensor_cast.linear_attn_recurrent_state_io(output, recurrent_state, state_indices)
+            output = torch.ops.tensor_cast.linear_attn_recurrent_state_io(
+                output, recurrent_state, state_indices, initial_count
+            )
         else:
-            recurrent_state = self._recurrent_state_view(packed_cache, local_num_heads, hidden_states.dtype)
-            state_indices = torch.arange(num_requests, dtype=torch.int64, device=q.device)
             has_initial_state = torch.empty((num_requests,), dtype=torch.bool, device=q.device)
             initial_state = torch.ops.tensor_cast.linear_attn_state_gather(
                 recurrent_state,
                 state_indices,
                 has_initial_state,
+                initial_count,
             )
             output, final_state = torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(
                 q, k, v, beta, f, 64, 0, 0, initial_state=initial_state

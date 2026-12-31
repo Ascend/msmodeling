@@ -23,6 +23,45 @@ from ..core.quantization.datatypes import MXFP8_GROUP_SIZE
 from ..utils import DTYPE_FP4, DTYPE_FP8, register_tensor_cast_op
 
 
+def _local_routing_rows(x, topk_indices, expert_idx_start, local_expert_rows):
+    if x.ndim != 2 or topk_indices.ndim != 2:
+        raise ValueError("Local MoE requires rank-2 activations and [tokens, top_k] routing")
+    if topk_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Local MoE routing indices must be int32 or int64")
+    if expert_idx_start < 0 or any(count < 0 for count in local_expert_rows):
+        raise ValueError("Local MoE expert range start and modeled row counts must be nonnegative")
+    rows = sum(local_expert_rows)
+    if rows > topk_indices.numel():
+        raise ValueError("Local MoE rows exceed the full token/expert pair budget")
+    return rows
+
+
+@register_tensor_cast_op("moe_local_dispatch")
+def _(x: torch.Tensor, topk_indices: torch.Tensor, expert_idx_start: int, local_expert_rows: List[int]) -> torch.Tensor:
+    """Model active-range dispatch shape; row counts are an estimate, not routing IDs."""
+    rows = _local_routing_rows(x, topk_indices, expert_idx_start, local_expert_rows)
+    if x.shape[0] != topk_indices.shape[0]:
+        raise ValueError("Local MoE dispatch requires one routing row per full input token")
+    return x.new_empty((rows, x.shape[-1]))
+
+
+@register_tensor_cast_op("moe_local_combine")
+def _(
+    x: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_weights: torch.Tensor,
+    expert_idx_start: int,
+    local_expert_rows: List[int],
+) -> torch.Tensor:
+    """Model weighted unpermute to full-token partials; no numerical scatter is executed."""
+    rows = _local_routing_rows(x, topk_indices, expert_idx_start, local_expert_rows)
+    if x.shape[0] != rows:
+        raise ValueError("Local MoE combine requires one expert output per modeled local row")
+    if topk_weights.shape != topk_indices.shape or not topk_weights.is_floating_point():
+        raise ValueError("Local MoE combine requires one floating weight per routing index")
+    return x.new_empty((topk_indices.shape[0], x.shape[-1]))
+
+
 @register_tensor_cast_op("init_routing_v2")
 def _(
     x: torch.Tensor,
@@ -227,6 +266,36 @@ def _(
         torch.empty(out_shape, dtype=x.dtype, device=x.device),
         torch.empty(out_shape, dtype=torch.int64, device=x.device),
     )
+
+
+@register_tensor_cast_op("moe_gating_top_k_grouped_sigmoid")
+def _(
+    x: torch.Tensor,
+    top_k: int,
+    n_group: int,
+    topk_group: int,
+    routed_scaling_factor: float,
+    correction_bias: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if x.ndim != 2 or n_group < 1 or x.shape[-1] % n_group:
+        raise ValueError("Grouped sigmoid routing requires [tokens, experts] and divisible groups")
+    group_width = x.shape[-1] // n_group
+    if group_width < 2 or not 1 <= topk_group <= n_group or not 1 <= top_k <= topk_group * group_width:
+        raise ValueError("Grouped sigmoid routing has invalid top_k or topk_group")
+    if correction_bias.shape != (x.shape[-1],):
+        raise ValueError("Grouped sigmoid routing bias must have one value per expert")
+    scores = x.float().sigmoid()
+    selection = scores + correction_bias.float()
+    grouped = selection.reshape(x.shape[0], n_group, group_width)
+    group_scores = grouped.topk(2, dim=-1).values.sum(dim=-1)
+    group_ids = group_scores.topk(topk_group, dim=-1, sorted=False).indices
+    group_mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter(1, group_ids, True)
+    mask = group_mask.unsqueeze(-1).expand(-1, -1, group_width).reshape_as(selection)
+    indices = selection.masked_fill(~mask, -torch.inf).topk(top_k, dim=-1).indices
+    weights = scores.gather(1, indices)
+    if top_k > 1:
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return weights * routed_scaling_factor, indices
 
 
 def _validate_moe_router_linear(x: torch.Tensor, weight: torch.Tensor) -> None:

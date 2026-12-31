@@ -972,7 +972,7 @@ class TestBailingV3KvCacheHelpers:
         )
 
         recurrent_state_bytes = 3 * 4 * 4 * 4 * torch.empty((), dtype=torch.float32).element_size()
-        conv_state_bytes = 3 * 3 * 4 * 4 * 2 * torch.empty((), dtype=model_dtype).element_size()
+        conv_state_bytes = 3 * 3 * 4 * 4 * 3 * torch.empty((), dtype=model_dtype).element_size()
         assert cache_by_layers[0].numel() == recurrent_state_bytes + conv_state_bytes
         assert cache_per_token == 0
 

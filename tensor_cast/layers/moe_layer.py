@@ -29,6 +29,7 @@ from .. import config, ops  # noqa: F401
 from ..model_config import LinearQuantType, MoEConfig, QuantGranularity, QuantScheme
 from ..parallel_group import _DEFAULT_PG, ParallelGroup
 from .internal import mark_lane_begin, mark_lane_end
+from .parallel_linear import ColumnParallelLinear, RowParallelLinear
 from .utils import ModelWrapperBase
 from .quant_linear import TensorCastQuantLinear
 
@@ -156,17 +157,19 @@ def _soft_critical_load(
     z: Optional[float] = None,
     *,
     top_k: int = 1,
+    full_token_count: Optional[int] = None,
     capacity_weight: int = MoEConfig._expert_capacity_weight,
 ) -> int:
     """Return the explicit critical-rank load or estimate it automatically.
 
-    The expected maximum is a useful lower bound for random routing, while the
+    The expected maximum approximates finite-sample random routing, while the
     per-expert capacity is a conservative upper envelope for sparse workloads.
     For large MoE layouts, bias the representative load toward the capacity
     envelope so GMM does not inherit an unrealistically small perfectly
     balanced shape. Small layouts retain the exact balanced split because the
     normal approximation is not meaningful there and it keeps edge-case
-    routing behavior stable.
+    routing behavior stable. Complete copied input instead uses the finite-sample
+    estimate with its known token capacity, without the legacy capacity bias.
     """
     if parts <= 0:
         raise ValueError(f"parts must be positive, got {parts}")
@@ -176,6 +179,8 @@ def _soft_critical_load(
         raise ValueError(f"num_global_experts must be positive, got {num_global_experts}")
     if num_local_experts < 0:
         raise ValueError(f"num_local_experts must be non-negative, got {num_local_experts}")
+    if full_token_count is not None and (full_token_count < 0 or total > full_token_count * num_global_experts):
+        raise ValueError("Copied-input pair budget exceeds full token capacity")
     if total == 0:
         return 0
 
@@ -190,6 +195,8 @@ def _soft_critical_load(
                 f"[{balanced_load}, {maximum_load}] for {total} routed pairs and {parts} active EP ranks"
             )
         return override
+    if full_token_count is not None:
+        return min(_expected_max_load(total, parts, z), full_token_count * num_local_experts)
     if num_global_experts < _SOFT_SPLIT_MIN_EXPERTS_PER_RANK * parts:
         return balanced_load
 
@@ -208,17 +215,25 @@ def moe_routing_splits(
     num_external_shared_experts: int = 0,
     expected_max_z: float | None = None,
     capacity_weight: int = MoEConfig._expert_capacity_weight,
+    full_token_count: Optional[int] = None,
 ) -> tuple[list[int], list[int]]:
     """Compute dispatch splits for fused and decomposed MoE paths.
 
     num_routed_pairs is the original token count multiplied by top_k.
     world_size is the EP group size. The leading num_external_shared_experts
     ranks host only shared experts. expected_max_z is derived when omitted.
+    full_token_count selects the complete copied-input estimate; otherwise
+    the existing per-source estimate is retained.
 
     Return the splits indexed by EP rank (external shared-expert ranks first),
     followed by the splits indexed by global routed expert ID.
     """
     num_routing_devices = world_size - num_external_shared_experts
+    if full_token_count is not None:
+        if full_token_count < 0 or not 0 < top_k <= num_global_experts or num_routed_pairs != full_token_count * top_k:
+            raise ValueError("Copied-input pair budget must equal full tokens times TopK")
+        if num_external_shared_experts or num_routing_devices <= 0 or num_global_experts % num_routing_devices:
+            raise ValueError("Copied-input split requires equal expert ownership")
     expert_assignments = [
         assign_experts(num_global_experts, num_routing_devices, rank) for rank in range(num_routing_devices)
     ]
@@ -244,6 +259,7 @@ def moe_routing_splits(
             expert_assignments[critical_rank][1],
             expected_max_z,
             top_k=top_k,
+            full_token_count=full_token_count,
             capacity_weight=capacity_weight,
         )
         routed_tokens_by_rank[critical_rank] = critical_load
@@ -577,13 +593,21 @@ class ParallelMoELayer(ModelWrapperBase):
         self.has_ep = self.ep_group.world_size > 1
         self.num_external_shared_experts = num_external_shared_experts
         self.num_redundant_experts = num_redundant_experts
+        self._replicated_layout_supported = not shared_expert_local_tp and self._supports_replicated_layout(
+            module,
+            global_dp_group,
+            global_tp_group,
+            shared_expert_tp_group,
+            ep_group,
+            num_external_shared_experts,
+            num_redundant_experts,
+        )
 
         moe_config = module.moe_config
         experts = module.fused_moe.experts.experts if module.fused_moe.experts is not None else None
         shared_experts = module.fused_moe.shared_experts
         shared_experts_gate = module.fused_moe.shared_experts_gate
         num_routing_experts = module.fused_moe.experts.num_experts if module.fused_moe.experts is not None else 0
-
         if moe_config.enable_external_shared_experts:
             if shared_experts is None:
                 raise ValueError(
@@ -628,6 +652,173 @@ class ParallelMoELayer(ModelWrapperBase):
             self.transform_dp_group = self.global_dp_group.world_size != self.ep_group.world_size
         else:
             self.transform_dp_group = self.global_dp_group.world_size != 1
+
+    @staticmethod
+    def _validate_replicated_policy(moe_config):
+        if (
+            moe_config.enable_external_shared_experts
+            or moe_config.enable_redundant_experts
+            or moe_config.host_external_shared_experts
+            or moe_config.route_after_dp_transform
+        ):
+            raise ValueError("Replicated MoE requires standard local ModuleList experts and full-token routing")
+        if moe_config.dispatch_with_quant:
+            raise ValueError("Replicated MoE does not support quantized dispatch")
+        if moe_config.fused_moe_cls not in (None, FusedMoETensorCast):
+            raise ValueError("Replicated MoE requires the standard TensorCast fused backend")
+        if not getattr(moe_config.gate_router, "supports_replicated_tokens", False):
+            raise ValueError("Custom MoE router has not declared support for full replicated tokens")
+
+    @classmethod
+    def _supports_replicated_layout(cls, module, dp, tp, shared_tp, ep, external, redundant) -> bool:
+        """Admit verified copied-input layouts without requiring measured routes.
+
+        Unsupported callers retain their existing backend. Admission precedes TP
+        sharding; effective projections are checked again at the forward boundary.
+        """
+        cfg, fused = module.moe_config, module.fused_moe
+        if type(fused) is not FusedMoETensorCast:
+            return False
+        experts = fused.experts.experts if fused.experts is not None else None
+        # The verified full-token selector and final reduction require the
+        # shared-expert TP path; unverified layouts retain their legacy route.
+        if external or redundant or fused.shared_experts is None or type(experts) is not torch.nn.ModuleList:
+            return False
+        shared_tp = shared_tp or tp
+        if (
+            ep.world_size <= 1
+            or ep.world_size != ep.global_world_size
+            or dp.world_size != 1
+            or tp.rank_group != ep.rank_group
+            or shared_tp.rank_group != tp.rank_group
+            or not all(g.rank == ep.rank and g.global_world_size == ep.global_world_size for g in (dp, tp, shared_tp))
+            or not experts
+            or len(experts) % ep.world_size
+            or not isinstance(module.top_k, int)
+            or not 0 < module.top_k <= len(experts)
+        ):
+            return False
+        registry = torch.nn.modules.module
+        if registry._global_forward_hooks or registry._global_forward_pre_hooks:
+            return False
+        try:
+            cls._validate_replicated_policy(cfg)
+            for expert in [*experts, *([fused.shared_experts] if fused.shared_experts is not None else [])]:
+                cls._validate_replicated_expert_forward(expert)
+                for name in ("gate_proj", "up_proj", "down_proj"):
+                    projection = getattr(expert, name, None)
+                    if type(projection) in (ColumnParallelLinear, RowParallelLinear):
+                        cls._require_replicated_call(projection, type(projection).forward)
+                        projection = projection._inner
+                    if type(projection) is not torch.nn.Linear or projection.weight.dtype != torch.bfloat16:
+                        return False
+                    cls._require_replicated_call(projection, torch.nn.Linear.forward)
+        except ValueError:
+            return False
+        return True
+
+    def _uses_replicated_input(self, hidden_states):
+        registry = torch.nn.modules.module
+        if (
+            not self._replicated_layout_supported
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.ndim not in (2, 3)
+            or hidden_states.shape[-1] <= 0
+            or config.compilation.fusion_patterns.enable_dispatch_ffn_combine
+            or registry._global_forward_hooks
+            or registry._global_forward_pre_hooks
+        ):
+            return False
+        threshold = int(config.moe_comm.allgather_token_threshold or 0)
+        full_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        return threshold > 0 and 0 < full_tokens <= threshold
+
+    @staticmethod
+    def _require_replicated_call(module, expected):
+        # Compare class functions and reject instance overrides. Dynamo does
+        # not expose bound-method __func__/__self__ like eager Python does.
+        if (
+            expected is None
+            or type(module).forward is not expected
+            or "forward" in module.__dict__
+            or type(module).__call__ is not torch.nn.Module.__call__
+            or type(module)._call_impl is not torch.nn.Module._call_impl
+            or "_call_impl" in module.__dict__
+            or module._compiled_call_impl is not None
+            or module._forward_hooks
+            or module._forward_pre_hooks
+        ):
+            raise ValueError(
+                "Replicated MoE requires a verified communication-free expert forward without call overrides"
+            )
+
+    @classmethod
+    def _validate_replicated_expert_forward(cls, expert):
+        cls._require_replicated_call(expert, getattr(expert, "_replicated_moe_forward", None))
+        activation = getattr(expert, "act_fn", None)
+        if activation is not None:
+            cls._require_replicated_call(activation, getattr(expert, "_replicated_moe_activation_forward", None))
+
+    def _validate_replicated_projections(self, hidden_states):
+        # EP wrapping precedes TP sharding: check the effective projections,
+        # not their unsharded constructors. Captured graphs specialize on these modules.
+        if hidden_states.dtype != torch.bfloat16 or hidden_states.ndim not in (2, 3):
+            raise ValueError("Replicated MoE supports rank-2/rank-3 BF16 activations")
+        fused = self._inner.fused_moe
+        for expert in fused.experts.experts:
+            self._validate_replicated_expert_forward(expert)
+            for name, wrapper in (
+                ("gate_proj", ColumnParallelLinear),
+                ("up_proj", ColumnParallelLinear),
+                ("down_proj", RowParallelLinear),
+            ):
+                linear = getattr(expert, name, None)
+                if type(linear) is wrapper and linear.tp_size == 1 and not linear.gather_slice_data:
+                    self._require_replicated_call(linear, wrapper.forward)
+                    linear = linear._inner
+                if type(linear) is not torch.nn.Linear or linear.weight.dtype != hidden_states.dtype:
+                    raise ValueError(
+                        "Replicated MoE requires unquantized expert projections with expert TP=1 and no token gathering"
+                    )
+                self._require_replicated_call(linear, torch.nn.Linear.forward)
+        shared = fused.shared_experts
+        if shared is None:
+            return
+        self._validate_replicated_expert_forward(shared)
+        if (
+            not self.shared_expert_tp_enabled
+            or self.shared_expert_local_tp
+            or self.shared_expert_tp_group.rank_group != self.global_tp_group.rank_group
+        ):
+            raise ValueError("Replicated MoE requires shared experts sharded over the final TP reduction group")
+        for name, wrapper in (
+            ("gate_proj", ColumnParallelLinear),
+            ("up_proj", ColumnParallelLinear),
+            ("down_proj", RowParallelLinear),
+        ):
+            linear = getattr(shared, name, None)
+            if (
+                type(linear) is not wrapper
+                or linear.tp_size != self.global_tp_group.world_size
+                or linear.tp_group.rank_group != self.global_tp_group.rank_group
+                or linear.gather_slice_data
+                or type(linear._inner) is not torch.nn.Linear
+                or linear._inner.weight.dtype != hidden_states.dtype
+                or (name == "down_proj" and (linear.reduce_output or linear.slice_input_by_last_dim))
+                or (name != "down_proj" and linear.gather_output)
+            ):
+                raise ValueError(
+                    "Replicated MoE requires standard shared TP projections with an unreduced down projection"
+                )
+            self._require_replicated_call(linear, wrapper.forward)
+            # The wrapper calls its immediate child. Recursively unwrapping
+            # could conceal an extra reduction around an ordinary Linear.
+            self._require_replicated_call(linear._inner, torch.nn.Linear.forward)
+        gate = fused.shared_experts_gate
+        if gate is not None and type(gate) is not torch.nn.Linear:
+            raise ValueError("Replicated MoE requires a replicated linear shared output gate")
+        if gate is not None:
+            self._require_replicated_call(gate, torch.nn.Linear.forward)
 
     def _forward_ep_raw_logits(
         self,
@@ -810,6 +1001,16 @@ class ParallelMoELayer(ModelWrapperBase):
             return self._forward_pcp(hidden_states, input_ids, attention_meta, use_bf16_router=use_bf16_router)
         if getattr(self, "sequence_parallel_input", False):
             return self._forward_sequence_parallel(hidden_states, input_ids, use_bf16_router=use_bf16_router)
+        if self._uses_replicated_input(hidden_states):
+            self._validate_replicated_projections(hidden_states)
+            x = hidden_states.reshape(-1, hidden_states.shape[-1])
+            indices, weights = self._inner.route(x, input_ids=input_ids, **_bf16_router_kwargs(use_bf16_router))
+            fused = self._inner.fused_moe
+            partial = fused.forward_replicated(x, indices, weights)
+            if fused.shared_experts is not None:
+                partial = partial + fused._run_shared_experts(x)
+            return self.global_tp_group.all_reduce(partial).reshape(hidden_states.shape)
+
         if self.shared_expert_local_tp and self.shared_expert_tp_enabled:
             routed = self._forward_default(
                 hidden_states, input_ids, skip_shared_experts=True, use_bf16_router=use_bf16_router
@@ -845,11 +1046,13 @@ class ParallelMoELayer(ModelWrapperBase):
                     topk_indices, topk_weights, num_tokens, hidden_states.shape[0]
                 )
 
+            # Keep the supported layout's dispatch decision in the complete token domain.
             hidden_states = self._inner.fused_moe(
                 hidden_states,
                 topk_indices,
                 topk_weights,
                 skip_shared_experts=skip_shared_experts or (self.transform_dp_group and not self.has_ep),
+                **({"full_token_count": num_tokens} if ep_transform and self._replicated_layout_supported else {}),
             )
             if self.transform_dp_group:
                 hidden_states = self._dp_transform_exit(hidden_states, num_tokens)
@@ -1017,7 +1220,7 @@ class FusedMoETensorCast(FusedMoEBase):
             output = torch.nn.functional.sigmoid(self.shared_experts_gate(hidden_states)) * output
         return mark_lane_end(output, role)
 
-    def get_split_sizes(self, num_tokens: int, top_k: int):
+    def get_split_sizes(self, num_tokens: int, top_k: int, *, full_token_count: Optional[int] = None):
         input_split_sizes_by_device, input_split_sizes_by_expert = moe_routing_splits(
             num_routed_pairs=num_tokens,
             top_k=top_k,
@@ -1028,6 +1231,7 @@ class FusedMoETensorCast(FusedMoEBase):
             capacity_weight=getattr(
                 getattr(self, "moe_config", None), "_expert_capacity_weight", MoEConfig._expert_capacity_weight
             ),
+            full_token_count=full_token_count,
         )
         output_split_sizes_by_device = [
             input_split_sizes_by_device[self.ep_group.rank_in_group]
@@ -1045,6 +1249,26 @@ class FusedMoETensorCast(FusedMoEBase):
             input_split_sizes_by_expert,
             output_split_sizes_by_expert,
         )
+
+    def forward_replicated(self, hidden_states, topk_indices, topk_weights):
+        """Consume the existing estimate once for the complete copied batch.
+
+        The global per-expert vector describes one logical source. The receive
+        matrix repeats source contributions and must not multiply copied input.
+        """
+        global_rows = self.get_split_sizes(topk_indices.numel(), self.top_k, full_token_count=hidden_states.shape[0])[2]
+        start = self.expert_idx_start
+        rows = global_rows[start : start + self.num_local_experts]
+        if any(n > hidden_states.shape[0] for n in rows):
+            raise ValueError("Replicated MoE expert load exceeds the full token batch")
+        local = torch.ops.tensor_cast.moe_local_dispatch(hidden_states, topk_indices, self.expert_idx_start, rows)
+        if rows:
+            outputs = [
+                self.experts.call_expert(i, part, topk_indices, topk_weights)
+                for i, part in enumerate(torch.split(local, rows, dim=0))
+            ]
+            local = torch.cat(outputs, dim=0)
+        return torch.ops.tensor_cast.moe_local_combine(local, topk_indices, topk_weights, self.expert_idx_start, rows)
 
     def rearrange_token_by_expert(
         self,
@@ -1168,15 +1392,16 @@ class FusedMoETensorCast(FusedMoEBase):
         topk_weights: torch.Tensor,
         skip_shared_experts: bool = False,
         pcp_replicated: bool = False,
+        *,
+        full_token_count: Optional[int] = None,
     ) -> torch.Tensor:
         if pcp_replicated:
             return self._forward_pcp_replicated(hidden_states, topk_indices, topk_weights)
         original_shape = hidden_states.shape  # e.g., (2, 100, 4096)
         num_tokens = topk_indices.numel()
         threshold = int(getattr(config.moe_comm, "allgather_token_threshold", 0) or 0)
-        small_batch_allgather = bool(
-            threshold > 0 and self.ep_group.world_size > 1 and num_tokens // max(1, self.top_k or 1) <= threshold
-        )
+        threshold_tokens = num_tokens // max(1, self.top_k or 1) if full_token_count is None else full_token_count
+        small_batch_allgather = bool(threshold > 0 and self.ep_group.world_size > 1 and threshold_tokens <= threshold)
         split_sizes = self.get_split_sizes(num_tokens, self.top_k)
 
         if self._quantized_dispatch_experts and hidden_states.dtype == torch.bfloat16:

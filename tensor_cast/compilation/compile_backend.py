@@ -103,8 +103,10 @@ class CompilerBackend:
             else:
                 return register_graph_weight_aliases(self.rewrite_after_freezing(fx_graph, inputs))
 
-        # Use the default decomposition table to decompose operators.
-        decompositions = select_decomp_table()
+        decompositions = select_decomp_table().copy()
+        # Clamp has a native cost model. Decomposing it promotes low-precision
+        # tensors and charges extra conversion/min/max memory passes.
+        decompositions.pop(torch.ops.aten.clamp.default, None)
         # Use AOT Autograd to handle the forward compilation.
         return aot_autograd(
             fw_compiler=compile_inner,

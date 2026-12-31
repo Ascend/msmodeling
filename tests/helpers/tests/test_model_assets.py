@@ -14,10 +14,14 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
+from contextlib import nullcontext
 from pathlib import Path
+import sys
+from types import ModuleType
 
 import pytest
 
+from tests.helpers import model_assets
 from tests.helpers.model_assets import (
     resolve_offline_model_id,
     set_offline_hub_remap,
@@ -133,3 +137,69 @@ def test_get_hf_config_loads_vendored_directory_for_registered_hub_id(monkeypatc
     assert loaded["model_id"] == vendored_model_config_path("Qwen/Qwen3-32B")
     assert "hf-mirror.com" not in loaded["model_id"]
     assert not loaded["model_id"].startswith("Qwen/")
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_isolated_hf_modules_cache_preserves_real_relative_imports(tmp_path, raises, monkeypatch):
+    from transformers import dynamic_module_utils as dynamic_modules
+
+    get_class = dynamic_modules.get_class_from_dynamic_module
+    previous_cache, previous_path = dynamic_modules.HF_MODULES_CACHE, list(sys.path)
+    unrelated_name = "transformers_modules_extra"
+    unrelated = ModuleType(unrelated_name)
+    monkeypatch.setitem(sys.modules, unrelated_name, unrelated)
+
+    models = []
+    for name, value in (("first", 1), ("second", 2)):
+        model = tmp_path / name
+        model.mkdir()
+        (model / "shared.py").write_text(f"VALUE = {value}\n", encoding="utf-8")
+        (model / "configuration.py").write_text(
+            "from .shared import VALUE\nclass Config:\n    value = VALUE\n", encoding="utf-8"
+        )
+        models.append(str(model))
+
+    with model_assets.isolated_hf_modules_cache(tmp_path / "outer-cache"):
+        first = get_class("configuration.Config", models[0])
+        assert first.value == 1
+        parent = sys.modules["transformers_modules"]
+        outer_cache, outer_path = dynamic_modules.HF_MODULES_CACHE, list(sys.path)
+        with pytest.raises(RuntimeError, match="test failure") if raises else nullcontext():
+            with model_assets.isolated_hf_modules_cache(tmp_path / "inner-cache") as inner:
+                assert sys.path[0] == dynamic_modules.HF_MODULES_CACHE == str(inner)
+                assert "transformers_modules" not in sys.modules
+                assert get_class("configuration.Config", models[1]).value == 2
+                sys.modules["transformers_modules.temporary"] = ModuleType("transformers_modules.temporary")
+                sys.path.append("temporary-import-path")
+                if raises:
+                    raise RuntimeError("test failure")
+        assert sys.modules["transformers_modules"] is parent
+        assert dynamic_modules.HF_MODULES_CACHE == outer_cache and sys.path == outer_path
+        assert "transformers_modules.temporary" not in sys.modules
+        assert get_class("configuration.Config", models[0]) is first
+        assert get_class("configuration.Config", models[1]).value == 2
+    assert dynamic_modules.HF_MODULES_CACHE == previous_cache and sys.path == previous_path
+    assert sys.modules[unrelated_name] is unrelated
+
+
+def test_isolated_hf_modules_cache_restores_state_when_initialization_fails(tmp_path, monkeypatch):
+    import transformers.dynamic_module_utils as dynamic_modules
+
+    previous_cache = dynamic_modules.HF_MODULES_CACHE
+    previous_path = list(sys.path)
+    previous_modules = {
+        name: module
+        for name, module in tuple(sys.modules.items())
+        if name == "transformers_modules" or name.startswith("transformers_modules.")
+    }
+
+    def fail_initialization():
+        raise OSError("cache initialization failed")
+
+    monkeypatch.setattr(dynamic_modules, "init_hf_modules", fail_initialization)
+    with pytest.raises(OSError, match="cache initialization failed"):
+        with model_assets.isolated_hf_modules_cache(tmp_path / "hf"):
+            pytest.fail("initialization must fail before yielding")
+    assert dynamic_modules.HF_MODULES_CACHE == previous_cache
+    assert sys.path == previous_path
+    assert all(sys.modules[name] is module for name, module in previous_modules.items())

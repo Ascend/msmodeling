@@ -1515,8 +1515,8 @@ def _resolve_bailing_v3_kda_cache_bytes(attention_layer, model_config, parallel_
     request_batch_size = int(batch_size or 1)
 
     # FLA KDA keeps its final recurrent state in FP32 regardless of the
-    # activation dtype. Its Q/K/V short-convolution states retain the model
-    # working dtype.
+    # activation dtype. Its Q/K/V short-convolution states retain kernel_size
+    # entries in the model working dtype, including the current position.
     recurrent_state_element_size = torch.empty((), dtype=torch.float32).element_size()
     recurrent_state_bytes = request_batch_size * local_heads * head_dim * head_dim * recurrent_state_element_size
     conv_state_bytes = (
@@ -1524,7 +1524,7 @@ def _resolve_bailing_v3_kda_cache_bytes(attention_layer, model_config, parallel_
         * request_batch_size
         * local_heads
         * head_dim
-        * (conv_kernel_size - 1)
+        * conv_kernel_size
         * torch.empty((), dtype=model_config.dtype).element_size()
     )
     return recurrent_state_bytes + conv_state_bytes

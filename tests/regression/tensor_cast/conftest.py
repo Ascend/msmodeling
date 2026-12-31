@@ -70,6 +70,38 @@ def _restore_memory_tracker_zero_storage_inputs():
         MemoryTracker.restore_default_zero_storage_inputs()
 
 
+@pytest.fixture
+def isolated_hf_modules_cache(tmp_path):
+    from tests.helpers.model_assets import isolated_hf_modules_cache as isolate_cache
+
+    with isolate_cache(tmp_path / "hf") as cache_dir:
+        yield cache_dir
+
+
+@pytest.fixture
+def isolated_compiler_cache():
+    # Independent graph cases must not share Dynamo's recompile budget.
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+@pytest.fixture(scope="module")
+def bailing_vl_mlp_class(tmp_path_factory):
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    from tests.helpers.model_assets import isolated_hf_modules_cache, vendored_model_config_path
+
+    # The module's test cases build fresh experts and monkeypatch class methods
+    # only for individual cases; reuse the same verified HF class and cache.
+    with isolated_hf_modules_cache(tmp_path_factory.mktemp("bailing-mlp-hf")):
+        yield get_class_from_dynamic_module(
+            "modeling_bailing_moe_v3_vl.BailingMoeV3MLP",
+            vendored_model_config_path("inclusionAI/Ling-3.0-flash-VL"),
+            trust_remote_code=True,
+        )
+
+
 def get_session_model(user_config: UserInputConfig) -> TransformerModel:
     """Cross-file session-level build_model cache for unittest TestCase usage."""
     return get_built_model(user_config)

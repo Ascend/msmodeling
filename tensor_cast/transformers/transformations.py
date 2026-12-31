@@ -490,6 +490,9 @@ def maybe_reuse_layers(model: "ModelWrapperBase") -> "ModelWrapperBase":
         for name, sub_module in module.named_modules():
             submodule_types.append(name)
             submodule_types.append(".".join([type(sub_module).__module__, type(sub_module).__name__]))
+            if hasattr(sub_module, "swiglu_limit"):
+                # Equal module types can still execute different activation paths.
+                submodule_types.append(f"swiglu_limit:{sub_module.swiglu_limit!r}")
             submodule_types.extend(
                 f"buffer:{buffer_name}" for buffer_name, _ in sub_module.named_buffers(recurse=False)
             )

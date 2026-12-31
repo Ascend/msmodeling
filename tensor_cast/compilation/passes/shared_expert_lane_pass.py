@@ -141,6 +141,9 @@ _COMM_TARGETS = _targets(
 )
 
 _ALL_TO_ALL_TARGETS = _targets(("tensor_cast", "all_to_all"))
+_LOCAL_DISPATCH = _op("tensor_cast", "moe_local_dispatch")
+_LOCAL_COMBINE = _op("tensor_cast", "moe_local_combine")
+_LOCAL_CUBES = _GEMM_TARGETS | _targets(("tensor_cast", "grouped_matmul_swiglu"))
 
 _ROUTER_TARGET_TAGS = ("moe_gating_top_k", "moe_gating", "init_routing")
 
@@ -178,6 +181,9 @@ class _Anchors:
     A_tail: Optional[fx.Node] = None
     combine_start: Optional[fx.Node] = None
     join: Optional[fx.Node] = None
+    local_dispatch: Optional[fx.Node] = None
+    local_combine: Optional[fx.Node] = None
+    gmm2_input: Optional[fx.Node] = None
 
     def get(self, name: str) -> Optional[fx.Node]:
         return getattr(self, name, None)
@@ -427,16 +433,34 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
         join = self._join_point(region)
         sliced = self._routed_slice(region, router, join, boundary) if router and join else []
         self._current_routed_slice = sliced
-        self._current_anchors = _Anchors(A_up=a_up, A_tail=a_tail, combine_start=None, join=join)
-        combine_start = self._combine_start(sliced)
-        return _Anchors(A_up=a_up, A_tail=a_tail, combine_start=combine_start, join=join)
+        local = router is not None and router.target == _LOCAL_DISPATCH
+        combine = next((node for node in sliced if node.target == _LOCAL_COMBINE), None) if local else None
+        gmm2_input = None
+        if combine is not None:
+            # AllGather's activation-start event is immediately before GMM2.
+            # Record its activation producer, not the GMM2 output or weight.
+            down = next((node for node in reversed(sliced) if node.target in _LOCAL_CUBES), None)
+            if down is not None:
+                activations = down.args[1 if down.target == torch.ops.aten.addmm.default else 0]
+                gmm2_input = activations[-1] if isinstance(activations, (tuple, list)) else activations
+        anchors = _Anchors(
+            A_up=a_up,
+            A_tail=a_tail,
+            combine_start=combine.args[0] if combine is not None else self._combine_start(sliced),
+            join=join,
+            local_dispatch=router if local else None,
+            local_combine=combine,
+            gmm2_input=gmm2_input,
+        )
+        self._current_anchors = anchors
+        return anchors
 
     @staticmethod
     def _is_router_candidate(node: fx.Node) -> bool:
         if node.op != "call_function":
             return False
         name = str(node.target)
-        return any(tag in name for tag in _ROUTER_TARGET_TAGS)
+        return node.target == _LOCAL_DISPATCH or any(tag in name for tag in _ROUTER_TARGET_TAGS)
 
     def _last_gemm_before(self, router: fx.Node, boundary: int = 0) -> Optional[fx.Node]:
         """Reverse-DFS from the router and keep the last GEMM in program order.
@@ -602,6 +626,8 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
     def _anchor_name_for(kind: str, anchors: _Anchors, mode: str) -> str:
         if mode != "staged":
             return "none"
+        if kind == "act" and anchors.local_combine is not None:
+            return "gmm2_input" if anchors.gmm2_input is not None else "local_dispatch"
         for name in _STAGED_DEPENDENCIES.get(kind, ()):
             if anchors.get(name) is not None:
                 return name
@@ -704,14 +730,22 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
         if stage.kind == "prep":
             return anchors.A_up
         if stage.kind == "gate_up":
+            if anchors.local_dispatch is not None:
+                return anchors.local_dispatch
             return all_to_all[0] if all_to_all else anchors.A_up
         if stage.kind == "act":
+            if anchors.local_combine is not None and anchors.gmm2_input is None:
+                # No routed GMM2 window on this rank: the activation window
+                # opens and closes at the same local-dispatch milestone.
+                return anchors.local_dispatch
             if all_to_all:
                 first_combine = all_to_all[-1]
                 before = [node for node in cubes if self._order.get(node, 0) < self._order.get(first_combine, 0)]
                 return before[-1] if before else first_combine
             return cubes[-1] if cubes else anchors.A_up
         if stage.kind == "down":
+            if anchors.local_combine is not None:
+                return anchors.local_combine
             return all_to_all[-1] if all_to_all else anchors.A_tail
         return anchors.A_tail
 
@@ -830,7 +864,12 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
                 # Close the binding domain immediately: the routed node after the spill
                 # inherits the delay through the stream, not through an extra dependency.
                 spill_token = graph.call_function(_RECORD, args=(spill, 0))
-            self._rewire_first_tensor_arg(target, spill)
+            if anchors.local_dispatch is not None and isinstance(target.args[0], (tuple, list)):
+                # Grouped matmul takes a list of activation chunks. Bind its
+                # first chunk, never a static weight or unrelated route tensor.
+                target.args = ([spill, *target.args[0][1:]], *target.args[1:])
+            else:
+                self._rewire_first_tensor_arg(target, spill)
             if spill_roles is not None:
                 spill_roles[stage.kind] = target.name
             spills.append(spill_token)
@@ -855,6 +894,12 @@ class SharedExpertLanePass(TensorCastGraphModulePass):
         sliced = getattr(self, "_current_routed_slice", [])
         if stage.kind in ("down", "mixed") or anchors.join is None:
             return anchors.join
+        if anchors.local_combine is not None:
+            if stage.kind == "act":
+                return anchors.local_combine
+            if stage.kind == "gate_up":
+                return next((node for node in sliced if node.target in _LOCAL_CUBES), anchors.local_combine)
+            return anchors.local_dispatch
         if stage.kind == "gate_up":
             candidates = self._after_all_to_all(sliced, last=False)
         elif stage.kind == "act":

@@ -19,6 +19,22 @@ import torch
 from ..utils import register_tensor_cast_op
 
 
+@register_tensor_cast_op("bailing_kda_gate")
+def _(
+    g: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float | None = None,
+) -> torch.Tensor:
+    if g.ndim != 4 or a_log.shape != (g.shape[-2],) or dt_bias.numel() != g.shape[-2] * g.shape[-1]:
+        raise ValueError("Bailing KDA gate requires per-head A_log and per-channel dt_bias")
+    shifted = g.float() + dt_bias.float().view(g.shape[-2:])
+    rate = a_log.float().exp().view(-1, 1)
+    if lower_bound is None:
+        return -rate * torch.nn.functional.softplus(shifted)
+    return lower_bound * torch.sigmoid(rate * shifted)
+
+
 @register_tensor_cast_op("kimi_delta_attention_core", mutates_args=("state",))
 def _(
     q: torch.Tensor,

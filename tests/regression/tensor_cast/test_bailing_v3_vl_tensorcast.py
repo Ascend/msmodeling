@@ -29,7 +29,7 @@ from tensor_cast.transformers.module_omission import LanguageModelOnlyModule, om
 from tests.helpers.model_assets import vendored_model_config_path
 
 
-def test_text_only_request_keeps_full_vl_weight():
+def test_text_only_request_keeps_full_vl_weight(isolated_hf_modules_cache):
     runner = ModelRunner(
         UserInputConfig(
             device="TEST_DEVICE",
@@ -47,7 +47,7 @@ def test_text_only_request_keeps_full_vl_weight():
     assert result.model_weight_size_gb == pytest.approx(full_vl_weight_size_gb)
 
 
-def test_vl_model_rejects_invalid_visual_profile_path(monkeypatch):
+def test_vl_model_rejects_invalid_visual_profile_path(monkeypatch, isolated_hf_modules_cache):
     profile = get_model_profile("bailing_moe_v3_vl")
     monkeypatch.setattr(profile, "visual_module_path", "model.missing_visual")
 

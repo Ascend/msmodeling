@@ -23,6 +23,19 @@ from ..quantize_utils import validate_hif8_kv_payload
 from ..utils import is_fp8_dtype, register_tensor_cast_op
 
 
+@register_tensor_cast_op("bailing_mla_output_gate")
+def _(output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Apply Bailing's FP32 sigmoid and activation-dtype head/element gate."""
+    if output.ndim != 3 or gate.shape not in (output.shape[:2], output.shape):
+        raise ValueError("Bailing MLA gate must match local token/head or token/head/value dimensions")
+    if not output.is_floating_point() or gate.dtype != output.dtype:
+        raise ValueError("Bailing MLA gate and output must share a floating activation dtype")
+    weights = gate.float().sigmoid().to(output.dtype)
+    if gate.ndim == 2:
+        weights = weights.unsqueeze(-1)
+    return output * weights
+
+
 def local_mla_phase_token_counts(local_tokens: int, num_prefill_tokens: int, num_decode_tokens: int) -> tuple[int, int]:
     """Split rank-local tokens across Prefill and Decode without independent clamps.
 

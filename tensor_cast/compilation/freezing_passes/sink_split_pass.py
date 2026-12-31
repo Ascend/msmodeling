@@ -24,6 +24,7 @@ import torch.fx as fx
 from torch.fx.node import Argument, Node, Target
 
 from ... import ops  # noqa: F401
+from ...ops.swiglu import is_valid_swiglu_step_limit
 from ..pass_base import TensorCastGraphModulePass
 from ..topo_sort import stable_topo_sort
 from ..utils import get_node_shape, is_non_scalar_tensor_node, maybe_copy_meta
@@ -56,6 +57,24 @@ def _is_cat_node(node: Node) -> bool:
         torch.ops.aten.cat.default,
         torch.ops.tensor_cast.cat.default,
     )
+
+
+def _is_leading_token_split(node: Node) -> bool:
+    # Re-splitting a contiguous batched output must leave each partition
+    # contiguous, just like the original activation output.
+    return not node.kwargs and (len(node.args) == 2 or (len(node.args) == 3 and node.args[2] == 0))
+
+
+def _required_swiglu_step_indices(split_node: Node) -> List[int]:
+    # Only literal zero-size partitions may lack a consuming expert; unknown
+    # sizes must still be represented. The output rewrite skips zero sizes.
+    return [index for index, size in enumerate(split_node.args[1]) if type(size) is not int or size != 0]
+
+
+def _same_swiglu_step_limit(nodes: List[Node]) -> bool:
+    if not all(len(node.args) == 3 and not node.kwargs and is_valid_swiglu_step_limit(node.args[2]) for node in nodes):
+        return False
+    return all(node.args[2] == nodes[0].args[2] for node in nodes)
 
 
 @dataclass
@@ -257,6 +276,26 @@ class SinkSplitPass(TensorCastGraphModulePass):
         ]
         for op in binary_ops:
             add_config(op, {0, 1}, {0})
+
+        def swiglu_step_extra_check(split_node, source_op_group, split_args, uniform_args, template_kwargs):
+            # A pointwise activation may only be batched when both operands carry
+            # identical token partitions, paired in expert-index order.
+            if split_args.keys() != {0, 1}:
+                return False
+            gate_split, up_split = split_args[0], split_args[1]
+            if not (
+                _is_leading_token_split(gate_split)
+                and _is_leading_token_split(up_split)
+                and gate_split.args[1:] == up_split.args[1:]
+            ):
+                return False
+            required_indices = _required_swiglu_step_indices(gate_split)
+            return len(required_indices) == len(source_op_group) and all(
+                node.args[0].args[1] == node.args[1].args[1] == index
+                for index, node in zip(required_indices, source_op_group)
+            )
+
+        add_config(torch.ops.tensor_cast.swiglu_step.default, {0, 1}, {0}, None, None, swiglu_step_extra_check)
 
         # Quantization ops
         add_config(torch.ops.tensor_cast.quantize.default, {0}, {0})
@@ -710,9 +749,11 @@ class SinkSplitPass(TensorCastGraphModulePass):
 
         matches = []
         for node in graph.nodes:
-            if node.target not in (torch.ops.tensor_cast.swiglu.default, torch.ops.tensor_cast.clamped_swiglu.default):
-                continue
-            if len(node.args) < 2:
+            if not (
+                (node.target == torch.ops.tensor_cast.swiglu.default and len(node.args) == 2)
+                or (node.target == torch.ops.tensor_cast.swiglu_step.default and len(node.args) == 3)
+                or (node.target == torch.ops.tensor_cast.clamped_swiglu.default and len(node.args) >= 2)
+            ):
                 continue
             gate_getitem, up_getitem = node.args[:2]
             if not (
@@ -752,6 +793,16 @@ class SinkSplitPass(TensorCastGraphModulePass):
         matched_indices = {match.expert_index for match in matches}
         if split_indices != sibling_indices or matched_indices != split_indices:
             return None
+        if any(match.swiglu_node.target == torch.ops.tensor_cast.swiglu_step.default for match in matches):
+            if not (
+                _is_leading_token_split(split_node)
+                and _is_leading_token_split(sibling_split)
+                and all(match.swiglu_node.target == torch.ops.tensor_cast.swiglu_step.default for match in matches)
+                and matched_indices == set(_required_swiglu_step_indices(split_node))
+                and len(matches) == len(matched_indices)
+                and _same_swiglu_step_limit([match.swiglu_node for match in matches])
+            ):
+                return None
         return matches
 
     @staticmethod
@@ -873,6 +924,10 @@ class SinkSplitPass(TensorCastGraphModulePass):
         for source_op_group in source_op_groups:
             source_op_target = source_op_group[0].target
             if source_op_target not in op_registry:
+                continue
+            if source_op_target == torch.ops.tensor_cast.swiglu_step.default and not _same_swiglu_step_limit(
+                source_op_group
+            ):
                 continue
 
             op_config = op_registry[source_op_target]
@@ -1031,6 +1086,9 @@ class SinkSplitPass(TensorCastGraphModulePass):
         getitem_sizes = _get_getitem_sizes(split_node)
 
         op_config = match.op_config
+        if op_config.source_op == torch.ops.tensor_cast.swiglu_step.default:
+            # Match order is by expert index, not FX user creation order.
+            getitem_sizes = dict(sorted(getitem_sizes.items()))
         num_outputs = len(op_config.rewrite_output_types)
 
         for i in range(num_outputs):

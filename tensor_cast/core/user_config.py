@@ -186,11 +186,12 @@ class UserInputConfig:
     """Place external shared experts on the host (CPU) side instead of device.
     """
     moe_allgather_token_threshold: int = 0
-    """vLLM-Ascend ``moe_allgather_token_threshold``: when the per-rank input
-    token count is at or below this threshold, MoE dispatch/combine
-    communication is modeled on the AllGather fast path instead of all_to_all
-    (small messages are latency dominated). 0 keeps the plain all_to_all
-    modeling (default). Requires expert_parallel_size > 1.
+    """Token threshold for AllGather modeling in eligible MoE dispatch/combine
+    paths (EP > 1). Supported copied-input backends use the positive full input
+    token count before TP slicing. Other eligible paths retain their per-rank
+    token-count check and AllGather communication proxy. Counts at or below
+    the threshold select the corresponding fast path. Quantized dispatch is
+    unaffected. 0 (default) disables threshold-based switching.
     """
     moe_critical_rank_load: int = 0
     """Override the busiest EP rank's routed (token, expert) pair count. 0 uses automatic estimation."""

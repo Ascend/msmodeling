@@ -58,6 +58,49 @@ from .test_common import (
 # Core runtime quantization zero-size assertions were moved to the unified entry in test_dtype.py.
 
 
+@pytest.mark.parametrize("num_q_heads", [2, 4])
+@pytest.mark.parametrize("channel_gate", [False, True])
+def test_chunk_delta_rule_gqa_preserves_value_shape(num_q_heads, channel_gate):
+    query = torch.empty(1, 6, num_q_heads, 8, dtype=torch.bfloat16, device="meta")
+    key = torch.empty_like(query)
+    value = torch.empty(1, 6, 4, 16, dtype=query.dtype, device=query.device)
+    beta = torch.empty(1, 6, 4, dtype=query.dtype, device=query.device)
+    gate_shape = (1, 6, 4, 8) if channel_gate else (1, 6, 4)
+    gate = torch.empty(gate_shape, dtype=torch.float32, device=query.device)
+    state = torch.empty(2, 4, 8, 16, dtype=torch.float32, device=query.device)
+
+    output, final_state = torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(
+        query, key, value, beta, gate, 64, 0, 0, initial_state=state
+    )
+
+    assert output.shape == value.shape
+    assert output.dtype == query.dtype
+    assert output.device == query.device
+    assert final_state.shape == state.shape
+    assert final_state.dtype == state.dtype
+
+
+@pytest.mark.parametrize(
+    ("num_v_heads", "gate_heads", "message"),
+    [
+        (3, 3, "head counts"),
+        (4, 2, "beta and g"),
+    ],
+)
+def test_chunk_delta_rule_gqa_rejects_invalid_heads(num_v_heads, gate_heads, message):
+    query = torch.empty(1, 6, 2, 8, dtype=torch.bfloat16, device="meta")
+    key = torch.empty_like(query)
+    value = torch.empty(1, 6, num_v_heads, 16, dtype=query.dtype, device=query.device)
+    beta = torch.empty(1, 6, num_v_heads, dtype=query.dtype, device=query.device)
+    gate = torch.empty(1, 6, gate_heads, dtype=torch.float32, device=query.device)
+    state = torch.empty(2, num_v_heads, 8, 16, dtype=torch.float32, device=query.device)
+
+    with pytest.raises(ValueError, match=message):
+        torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule(
+            query, key, value, beta, gate, 64, 0, 0, initial_state=state
+        )
+
+
 def test_runtime_region_v2_tracks_distinct_real_input_and_output():
     region_id = 11
     representative_input = torch.empty(1, 8, 16, device="meta")

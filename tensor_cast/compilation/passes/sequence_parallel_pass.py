@@ -85,6 +85,7 @@ _UNFUSED_MLA_METADATA_TARGETS = {
 _MOE_TOPK_OPS = {
     torch.ops.tensor_cast.moe_gating_top_k_softmax.default,
     torch.ops.tensor_cast.moe_gating_top_k_sigmoid.default,
+    torch.ops.tensor_cast.moe_gating_top_k_grouped_sigmoid.default,
 }
 _INIT_ROUTING = torch.ops.tensor_cast.init_routing_v2.default
 _UNPERMUTE_TOKENS = torch.ops.tensor_cast.unpermute_tokens.default

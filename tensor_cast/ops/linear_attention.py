@@ -78,6 +78,31 @@ def _(
     return torch.empty_like(mixed_qkv).contiguous()
 
 
+@register_tensor_cast_op("linear_attn_causal_conv_state_io.packed", mutates_args=("packed_state",))
+def _(
+    output: torch.Tensor,
+    packed_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_initial_states: int,
+    state_capacity: int,
+    conv_history: int,
+) -> None:
+    """Record selected-row traffic on a packed root, not a mutated cache subview."""
+    if output.ndim != 3 or not output.is_floating_point() or state_indices.ndim != 1:
+        raise ValueError("Packed convolution state I/O expects 3D floating output and 1D indices")
+    if state_capacity < 0 or conv_history <= 0:
+        raise ValueError("Packed convolution state capacity must be non-negative and history positive")
+    if state_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Convolution state I/O indices must have integer dtype")
+    if not 0 <= num_initial_states <= state_indices.numel():
+        raise ValueError("Convolution state initial-state count is invalid")
+    if state_indices.numel() > state_capacity:
+        raise ValueError("Convolution state capacity is smaller than the active request count")
+    state_bytes = state_capacity * output.shape[1] * conv_history * output.element_size()
+    if not packed_state.is_contiguous() or packed_state.numel() * packed_state.element_size() < state_bytes:
+        raise ValueError("Packed convolution state storage must be contiguous and contain the declared state rows")
+
+
 @register_tensor_cast_op("linear_attn_fused_gdn_gating")
 def _(
     query: torch.Tensor,
@@ -101,12 +126,15 @@ def _(
     state: torch.Tensor,
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor,
+    num_initial_states: int = -1,
 ) -> torch.Tensor:
     """Select recurrent-state rows without materializing cache contents."""
     if state.ndim != 4 or state_indices.ndim != 1 or has_initial_state.ndim != 1:
         raise ValueError("Linear-attention state gather expects a 4D cache and 1D metadata")
     if state_indices.numel() != has_initial_state.numel():
         raise ValueError("State indices and initial-state flags must have the same length")
+    if not -1 <= num_initial_states <= state_indices.numel():
+        raise ValueError("State gather initial-state count is invalid")
     return torch.empty(
         (state_indices.numel(), *state.shape[1:]),
         dtype=state.dtype,
@@ -132,10 +160,13 @@ def _(
     output: torch.Tensor,
     state: torch.Tensor,
     state_indices: torch.Tensor,
+    num_initial_states: int = -1,
 ) -> torch.Tensor:
     """Keep fused recurrent-state traffic dependent on the recurrent output."""
     if state.ndim < 1 or state_indices.ndim != 1:
         raise ValueError("Linear-attention recurrent state I/O expects a row-based cache and 1D indices")
+    if not -1 <= num_initial_states <= state_indices.numel():
+        raise ValueError("Recurrent state initial-state count is invalid")
     return torch.empty_like(output)
 
 

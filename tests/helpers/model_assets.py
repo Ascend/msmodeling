@@ -18,10 +18,48 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+import importlib
 from pathlib import Path
+import sys
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _MODEL_CONFIG_ROOT = _REPO_ROOT / "assets" / "model_config"
+
+
+@contextmanager
+def isolated_hf_modules_cache(cache_dir: Path) -> Iterator[Path]:
+    """Isolate a test's remote modules and restore their import roots on exit."""
+    import transformers.dynamic_module_utils as dynamic_modules
+
+    cache_dir = cache_dir.resolve()
+    previous_cache = dynamic_modules.HF_MODULES_CACHE
+    previous_path = list(sys.path)
+    previous_modules = {
+        name: module
+        for name, module in tuple(sys.modules.items())
+        if name == "transformers_modules" or name.startswith("transformers_modules.")
+    }
+    try:
+        for name in previous_modules:
+            del sys.modules[name]
+        dynamic_modules.HF_MODULES_CACHE = str(cache_dir)
+        dynamic_modules.init_hf_modules()
+        # Existing cache roots must not win the import of the temporary package.
+        sys.path.remove(str(cache_dir))
+        sys.path.insert(0, str(cache_dir))
+        importlib.invalidate_caches()
+        yield cache_dir
+    finally:
+        for name in tuple(sys.modules):
+            if name == "transformers_modules" or name.startswith("transformers_modules."):
+                del sys.modules[name]
+        sys.modules.update(previous_modules)
+        sys.path[:] = previous_path
+        dynamic_modules.HF_MODULES_CACHE = previous_cache
+        importlib.invalidate_caches()
+
 
 # Hub repo id -> directory name containing a vendored ``config.json``.
 # Only Wave A models that already have fixtures and actually load configs.

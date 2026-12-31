@@ -21,6 +21,8 @@ owns the algorithmic KDA costs shared by Qwen, Kimi, Bailing, and GLM.  Model
 specific estimators supply their gate semantics and persistent-state layout.
 """
 
+from math import prod
+
 import torch
 
 from .cost_utils import (
@@ -44,8 +46,11 @@ CHUNK_EXTRA_STATIC_KERNELS = 8
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.linear_attn_state_gather.default)
-def _state_gather_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
-    state = op_invoke_info.args[0]
+def _state_gather_properties(
+    op_invoke_info: OpInvokeInfo,
+) -> OpInvokeInfo.PerformanceProperties:
+    named = get_named_args(op_invoke_info)
+    state = named["state"]
     output = op_invoke_info.out
     assert isinstance(state, torch.Tensor)
     assert isinstance(output, torch.Tensor)
@@ -53,7 +58,36 @@ def _state_gather_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.Perfo
     # Read only selected rows, not the complete persistent state cache.  Index
     # and flag metadata are accounted by the default input walk.
     properties = op_invoke_info.get_memory_access_properties(exclude_input_ids={0})
-    properties.memory_read_bytes += byte_count(output.numel(), state.dtype)
+    initial = named.get("num_initial_states", -1)
+    rows = output.shape[0] if initial == -1 else initial
+    properties.memory_read_bytes += byte_count(rows * prod(state.shape[1:]), state.dtype)
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.bailing_kda_gate.default)
+def _bailing_gate_properties(info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    named = get_named_args(info)
+    g, a_log = named["g"], named["a_log"]
+    bound = named.get("lower_bound")
+    properties = info.get_memory_access_properties()
+    gate_ops = elementwise_softplus_ops(g.numel()) if bound is None else elementwise_sigmoid_ops(g.numel())
+    # Bias, rate scaling, then bounded scaling (or rate negation in the unbounded path).
+    gp_ops = a_log.numel() + g.numel() + gate_ops + g.numel()
+    gp_ops += a_log.numel() if bound is None else g.numel()
+    accumulate_compute_ops(properties, torch.float32, gp_ops=gp_ops)
+    return properties
+
+
+@OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.linear_attn_causal_conv_state_io.packed)
+def _packed_conv_state_io_properties(info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
+    named = get_named_args(info)
+    output, indices = named["output"], named["state_indices"]
+    # The root is the mutation owner, not a whole-pool read/write. The output
+    # anchors this marker after its convolution without copying the activation.
+    properties = info.get_memory_access_properties(exclude_input_ids={0, 1})
+    row_bytes = byte_count(output.shape[1] * named["conv_history"], output.dtype)
+    properties.memory_read_bytes += named["num_initial_states"] * row_bytes
+    properties.memory_write_bytes += indices.numel() * row_bytes
     return properties
 
 
@@ -72,9 +106,12 @@ def _state_scatter_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.Perf
 
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.linear_attn_recurrent_state_io.default)
-def _recurrent_state_io_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
-    state = op_invoke_info.args[1]
-    state_indices = op_invoke_info.args[2]
+def _recurrent_state_io_properties(
+    op_invoke_info: OpInvokeInfo,
+) -> OpInvokeInfo.PerformanceProperties:
+    named = get_named_args(op_invoke_info)
+    state = named["state"]
+    state_indices = named["state_indices"]
     assert isinstance(state, torch.Tensor)
     assert isinstance(state_indices, torch.Tensor)
 
@@ -85,8 +122,10 @@ def _recurrent_state_io_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo
         exclude_input_ids={0, 1},
         exclude_output_ids={0},
     )
-    selected_state_bytes = byte_count(state_indices.numel() * state[0].numel(), state.dtype)
-    properties.memory_read_bytes += selected_state_bytes
+    selected_state_bytes = byte_count(state_indices.numel() * prod(state.shape[1:]), state.dtype)
+    initial = named.get("num_initial_states", -1)
+    rows = state_indices.numel() if initial == -1 else initial
+    properties.memory_read_bytes += byte_count(rows * prod(state.shape[1:]), state.dtype)
     properties.memory_write_bytes += selected_state_bytes
     properties.extra_static_cost_count = -1
     return properties
@@ -284,8 +323,9 @@ def _padding_mask_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.Perfo
 
 
 def _causal_conv_properties(op_invoke_info: OpInvokeInfo, include_state: bool) -> OpInvokeInfo.PerformanceProperties:
-    mixed_qkv = op_invoke_info.args[0]
-    conv_kernel_size = op_invoke_info.args[1]
+    named = get_named_args(op_invoke_info)
+    mixed_qkv = named["mixed_qkv"]
+    conv_kernel_size = named["conv_kernel_size"]
     batch_size = mixed_qkv.size(0)
     conv_dim = mixed_qkv.size(1)
     seq_len = mixed_qkv.size(2)
@@ -346,11 +386,10 @@ def _gdn_gating_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.Perform
 
 @OpInvokeInfo.register_op_properties(torch.ops.tensor_cast.linear_attn_chunk_gated_delta_rule.default)
 def _chunk_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpInvokeInfo.PerformanceProperties:
-    query = op_invoke_info.args[0]
-    value = op_invoke_info.args[2]
-    chunk_size = op_invoke_info.args[5]
-    state_read_passes = op_invoke_info.args[6]
-    state_write_passes = op_invoke_info.args[7]
+    named = get_named_args(op_invoke_info)
+    query, value = named["query"], named["value"]
+    chunk_size = named["chunk_size"]
+    state_read_passes, state_write_passes = named["state_read_passes"], named["state_write_passes"]
 
     batch_size = query.size(0)
     seq_len = query.size(1)
@@ -369,14 +408,7 @@ def _chunk_gated_delta_rule_properties(op_invoke_info: OpInvokeInfo) -> OpInvoke
         state_write_passes,
     )
     _add_chunk_scratch_memory(
-        properties,
-        batch_size,
-        seq_len,
-        num_v_heads,
-        head_k_dim,
-        head_v_dim,
-        chunk_size,
-        query.dtype,
+        properties, batch_size, seq_len, num_v_heads, head_k_dim, head_v_dim, chunk_size, query.dtype
     )
     attn_mma_ops, hidden_gp_ops, fp32_gp_ops = chunk_gated_delta_rule_ops(
         batch_size,

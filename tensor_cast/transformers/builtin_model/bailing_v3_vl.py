@@ -36,14 +36,19 @@ meta-mode placeholder/M-RoPE guards - see
 """
 
 import logging
+import sys
 import types
+from dis import COMPILER_FLAG_NAMES
 
 import torch
 import torch.nn.functional as F
+from torch import nn
+from transformers.activations import SiLUActivation
 
 from ... import config
 from ...layers import COLWISE_LINEAR, ROWWISE_LINEAR
 from ...layers.rotary_embedding import CachingMRotaryEmb
+from ...ops.swiglu import is_valid_swiglu_step_limit
 from ..model import _EXTRA_TC_KWARGS_KEYS
 from ..custom_model_registry import ModelProfile, register_model_profile
 from .bailing_v3 import (
@@ -65,38 +70,43 @@ def _route_bailing_v3_vl_gate(
     tp_size=1,
     tp_rank=0,
 ):
-    """Route Bailing MoE gating through the fused tensor_cast op.
-
-    The Bailing gate scores with sigmoid, adds ``expert_bias`` and applies a
-    group-limited top-k before normalizing with ``routed_scaling_factor``.
-    The fused ``moe_gating_top_k_sigmoid`` op carries the sigmoid+bias+scale
-    contract (mirroring ``route_minimax_m3_gate``) so the gating call count
-    is visible to run-through verification; the group-limited selection
-    refinement belongs to the Phase 3 measured-B2B scope.
-    """
+    """FP32 projection and group-limited selection with unbiased output weights."""
     del input_ids, moe_layer_idx
     gate_weight = gate.weight
     router_input = torch.ops.aten.alias.default(hidden_states.view(-1, hidden_states.shape[-1]))
-    router_logits = F.linear(router_input.to(gate_weight.dtype), gate_weight).float()
-
+    router_logits = F.linear(router_input.float(), gate_weight.float())
+    padding_tokens = 0
     if tp_size > 1:
         if tp_rank < 0 or tp_rank >= tp_size:
             raise ValueError(f"tp_rank must be in [0, {tp_size}), got {tp_rank}")
         num_tokens = router_logits.shape[0]
-        padding_tokens = (-num_tokens) % tp_size
+        local_tokens = (num_tokens + tp_size - 1) // tp_size
+        start = tp_rank * local_tokens
+        # Keep the full projection, but do not copy other ranks' logits to pad.
+        router_logits = router_logits[start : min(num_tokens, start + local_tokens)]
+        valid_tokens = router_logits.shape[0]
+        padding_tokens = local_tokens - valid_tokens
         if padding_tokens:
-            # Keep router rows aligned with the hidden-state padding used
-            # by the fused MoE layer; padded rows contribute zero.
             router_logits = F.pad(router_logits, (0, 0, 0, padding_tokens))
-        router_logits = torch.tensor_split(router_logits, tp_size, dim=0)[tp_rank]
-
-    topk_weights, topk_indices = torch.ops.tensor_cast.moe_gating_top_k_sigmoid(
+    topk_weights, topk_indices = torch.ops.tensor_cast.moe_gating_top_k_grouped_sigmoid(
         router_logits,
         top_k,
+        getattr(gate, "n_group", 1),
+        getattr(gate, "topk_group", 1),
         getattr(gate, "routed_scaling_factor", 1.0),
-        getattr(gate, "expert_bias", None),
+        gate.expert_bias,
     )
-    return topk_indices, topk_weights.to(hidden_states.dtype)
+
+    if padding_tokens:
+        # Selecting experts for zero logits still produces nonzero weights.
+        # Keep padded rows aligned with hidden states but contributing zero.
+        topk_weights = F.pad(topk_weights[:valid_tokens], (0, 0, 0, padding_tokens))
+        topk_indices = F.pad(topk_indices[:valid_tokens], (0, 0, 0, padding_tokens))
+    return topk_indices, topk_weights
+
+
+# At tp_size=1 this callback returns unsliced routing for the full input.
+_route_bailing_v3_vl_gate.supports_replicated_tokens = True
 
 
 def _ensure_transformers_compat_symbols():
@@ -496,12 +506,197 @@ def _patch_bailing_v3_vl_official_runtime(decoder):
         vl_model_cls._bailing_vl_tc_positions_patched = True
 
 
+class BailingV3SwigluStepMLP(nn.Module):
+    """Select the compiled Bailing VL activation without changing projection paths."""
+
+    def __init__(self, module):
+        super().__init__()
+        self.config = module.config
+        self.hidden_size = module.hidden_size
+        self.intermediate_size = module.intermediate_size
+        self.swiglu_limit = module.swiglu_limit
+        self.gate_proj = module.gate_proj
+        self.up_proj = module.up_proj
+        self.down_proj = module.down_proj
+        self.act_fn = module.act_fn
+        self.training = module.training
+
+    def forward(self, x):
+        gate = self.gate_proj(x)
+        # The selected Ascend fused kernel requires 32-byte output rows. Test
+        # the actual projection width after TP, not the unsharded config width.
+        # Keep activation callbacks that are present when the graph is captured.
+        fused = (
+            torch.compiler.is_compiling()
+            and config.compilation.fusion_patterns.enable_swiglu
+            and config.compilation.passes.enable_merge_linear
+            and gate.dtype in (torch.bfloat16, torch.float16)
+            and gate.shape[-1] * gate.element_size() % 32 == 0
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and not self.act_fn._forward_hooks
+            and not self.act_fn._forward_pre_hooks
+        )
+        if not fused:
+            gate = self.act_fn(gate)
+        up = self.up_proj(x)
+        limit = self.swiglu_limit
+        if fused:
+            activation = torch.ops.tensor_cast.swiglu_step(gate, up, limit)
+        else:
+            activation = gate.clamp(max=limit) * up.clamp(min=-limit, max=limit)
+        return self.down_proj(activation)
+
+
+# Same-runtime reference for the supported vendored Bailing VL forward. Keep
+# the body exact; the selector checks the call contract, not code provenance.
+def _bailing_v3_native_mlp_reference(self, x):
+    gate = self.act_fn(self.gate_proj(x))
+    up = self.up_proj(x)
+    if self.swiglu_limit is not None:
+        gate = gate.clamp(max=self.swiglu_limit)
+        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+    return self.down_proj(gate * up)
+
+
+_VARIADIC_ARGUMENT_FLAGS = sum(flag for flag, name in COMPILER_FLAG_NAMES.items() if name in ("VARARGS", "VARKEYWORDS"))
+
+
+def _matches_bailing_v3_native_forward(forward):
+    if not isinstance(forward, types.FunctionType) or forward.__defaults__ or forward.__kwdefaults__:
+        return False
+    actual = forward.__code__
+    known = _bailing_v3_native_mlp_reference.__code__
+    # Preserve the native binding contract without comparing unrelated flags
+    # or names of internal locals. A supported function has no keyword-only or variadic arguments.
+    if actual.co_flags & _VARIADIC_ARGUMENT_FLAGS:
+        return False
+    if actual.co_varnames[: actual.co_argcount] != known.co_varnames[: known.co_argcount]:
+        return False
+    return all(
+        getattr(actual, field) == getattr(known, field)
+        for field in (
+            "co_argcount",
+            "co_posonlyargcount",
+            "co_kwonlyargcount",
+            "co_code",
+            "co_consts",
+            "co_names",
+            "co_freevars",
+            "co_cellvars",
+        )
+    )
+
+
+def _has_standard_bailing_module_call(module, forward):
+    bound_forward = getattr(module, "forward", None)
+    bound_call = getattr(module, "_call_impl", None)
+    return (
+        isinstance(bound_forward, types.MethodType)
+        and bound_forward.__self__ is module
+        and bound_forward.__func__ is forward
+        and type(module).__call__ is nn.Module.__call__
+        and "__call__" not in vars(module)
+        and isinstance(bound_call, types.MethodType)
+        and bound_call.__self__ is module
+        and bound_call.__func__ is nn.Module._call_impl
+        and module._compiled_call_impl is None
+        and not (
+            module._forward_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+        )
+    )
+
+
+def _has_bailing_v3_native_mlp_contract(expert, forward):
+    if not _has_standard_bailing_module_call(expert, forward):
+        return False
+    # Unlike the reused projections and activation, the expert container's
+    # own state is not transferred to the adapter.
+    if (
+        expert._modules.keys() != {"act_fn", "gate_proj", "up_proj", "down_proj"}
+        or expert._parameters
+        or expert._buffers
+        or expert._state_dict_pre_hooks
+        or expert._state_dict_hooks
+        or expert._load_state_dict_pre_hooks
+        or expert._load_state_dict_post_hooks
+        or type(expert).get_extra_state is not nn.Module.get_extra_state
+        or type(expert).set_extra_state is not nn.Module.set_extra_state
+    ):
+        return False
+    activation = getattr(expert, "act_fn", None)
+    activation_type = type(activation)
+    if activation_type is not SiLUActivation and (activation_type is not nn.SiLU or activation.inplace is not False):
+        return False
+    if activation is not expert._modules["act_fn"] or not _has_standard_bailing_module_call(
+        activation, activation_type.forward
+    ):
+        return False
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        projection = getattr(expert, name, None)
+        if (
+            type(projection) is not nn.Linear
+            or projection is not expert._modules[name]
+            # The supported layout is bias-free; mixed gate/up bias would
+            # also prevent packing those projections in MergeLinearPass.
+            or projection.bias is not None
+            or not _has_standard_bailing_module_call(projection, nn.Linear.forward)
+        ):
+            return False
+    return True
+
+
+def _replace_bailing_v3_vl_swiglu_step_mlps(decoder):
+    if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
+        return
+    # The checkpoint already loaded its modeling code. Do not import anything
+    # new or infer identity from a class name.
+    modeling = sys.modules.get(type(decoder).__module__)
+    if not isinstance(modeling, types.ModuleType):
+        return
+    mlp_type = vars(modeling).get("BailingMoeV3MLP")
+    block_type = vars(modeling).get("BailingMoeV3SparseMoeBlock")
+    if not isinstance(mlp_type, type) or not isinstance(block_type, type):
+        return
+    forward = vars(mlp_type).get("forward")
+    if not _matches_bailing_v3_native_forward(forward):
+        return
+    for block in list(decoder.modules()):
+        if type(block) is not block_type:
+            continue
+        experts = getattr(block, "experts", None)
+        if type(experts) is not nn.ModuleList:
+            continue
+        shared = getattr(block, "shared_experts", None)
+        if type(shared) is mlp_type and _has_bailing_v3_native_mlp_contract(shared, forward):
+            # The whole native forward ends at down_proj. Record function
+            # identities, not merely child projection names or a boolean.
+            shared._replicated_moe_forward = forward
+            shared._replicated_moe_activation_forward = type(shared.act_fn).forward
+        # Only the routed caller is known to select the fused activation.
+        for index, expert in enumerate(experts):
+            if type(expert) is not mlp_type:
+                continue
+            clipped = is_valid_swiglu_step_limit(getattr(expert, "swiglu_limit", None))
+            if (
+                getattr(getattr(expert, "config", None), "hidden_act", None) == "silu"
+                and hasattr(expert, "hidden_size")
+                and hasattr(expert, "intermediate_size")
+                and _has_bailing_v3_native_mlp_contract(expert, forward)
+            ):
+                if clipped:
+                    expert = experts[index] = BailingV3SwigluStepMLP(expert)
+                expert._replicated_moe_forward = type(expert).forward
+                expert._replicated_moe_activation_forward = type(expert.act_fn).forward
+
+
 def _patch_bailing_v3_vl_model(model):
     """Runtime patch for the loaded Bailing V3 VL model.
 
     - Force the flash-attention-2 style 2D-mask contract on the decoder.
     - Replace every ``BailingMoeV3KimiDeltaAttention`` with the TensorCast
       KDA wrapper (visual subtree has none).
+    - Select the explicit compiled SwigluStep for supported clipped routed experts.
     - Propagate TensorCast runtime metadata (attention_meta,
       kv_cache_by_layers, ...) into the attention wrappers.
     """
@@ -533,6 +728,7 @@ def _patch_bailing_v3_vl_model(model):
             )
 
         _replace_bailing_v3_kda_modules(decoder)
+        _replace_bailing_v3_vl_swiglu_step_mlps(decoder)
         _patch_bailing_v3_vl_official_runtime(decoder)
         decoder._bailing_v3_tc_patched = True
 
