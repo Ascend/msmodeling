@@ -37,6 +37,10 @@ others = "--dataset_type prefix_cache --prefix_test --repeat 1 --repeat_rate 50%
 
 模型路径、数据生成、前缀预热、鉴权和工具依赖在原工具侧配置。普通寻优及 P/D 单侧搜索使用工具 `config.py` 中的服务地址；完整服务阶段自动切换到 Proxy，具体规则见下文。插件不复制工具源码。
 
+> **说明（残留符号链接）**：原工具 `aisbench_test.py` 每次运行都会在其 `config.py` 的 `WORK_PATH` 下创建两个符号链接：`ais_bench/datasets/gsm8k/test.jsonl`（指向本次数据集）和 `ais_bench/benchmark/configs/models/vllm_api/vllm_api_chat_temp.py`（指向运行目录下的 `temp_api.py`），脚本退出时不会删除。插件不修改原工具源码，也不会自动清理这两个符号链接及工作目录下的 `temp_api.py`，寻优结束后需要用户自行确认并手动删除（仅在确认是符号链接后删除，例如 `unlink`，不要删除其指向的目标文件）。
+>
+> **免责说明**：上述残留属于原工具自身行为，插件不对其产生的残留文件、悬空链接或对共享目录（如 `site-packages`）的影响负责。`WORK_PATH` 可能指向多个任务共用的 AISBench 安装目录，删除前请确认不会影响其他任务；若原工具版本升级后改变内部路径，本说明也可能与实际行为不一致，请以实际脚本为准。
+
 ## PD 分离搜索与完整服务微调
 
 P 搜索、D 搜索及其候选微调均可设置 `benchmark_policy = "aisbench_auto"`。开启 `pd_disagg.full_service.enabled = true` 后，完整服务负载微调也支持相同插件。各阶段通过 `benchmark_command_overrides.others` 分别配置原工具参数；它会整段替换全局 `others`，不会合并。可合并的示例见 [config.pd.example.toml](config.pd.example.toml)，服务参数、资源池和 SSH 配置仍沿用已有 PD 配置。
